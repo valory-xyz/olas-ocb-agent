@@ -31,6 +31,10 @@ INVOKE_RE = re.compile(
 
 # A bash fence the model closed with its tool-call markup instead of ``` (DeepSeek V4.1 does this, in OnchainBench).
 MIXED_RE = re.compile(r"```(?:bash|sh)[ \t]*\n(.*?)</[^>]*parameter>", re.S)
+# A line holding nothing but closing tool-call tags (`</code>`, `</parameter>`, `</invoke>`, `</｜DSML｜ calls>`...):
+# markup the model wrote around its command, never part of it.
+_CLOSING_TAG = r"</(?:[^<>\n]*[^A-Za-z<>\n])?(?:invoke|parameter|code|calls|function_calls|tool_calls?)\s*>"
+CLOSING_TAG_LINE_RE = re.compile(rf"[ \t]*(?:{_CLOSING_TAG}[ \t]*)+\r?\n?")
 
 
 def fenced_action(text: str) -> tuple[int, str, int] | None:
@@ -55,21 +59,36 @@ def fenced_action(text: str) -> tuple[int, str, int] | None:
     return (m.start(), old.group(1), old.end()) if old else None
 
 
-def text_action(text: str) -> tuple[str | None, int]:
-    """(command, end offset) of the first action in plain text: a fenced bash block, else tool-call markup,
-    else a bash fence closed by tool-call markup."""
+def strip_closing_tags(cmd: str) -> str:
+    """The command without its leading and trailing lines that hold only closing tool-call tags. Lines inside it
+    are kept (a heredoc may legitimately hold `</code>`)."""
+    lines = cmd.splitlines(keepends=True)
+    while lines and CLOSING_TAG_LINE_RE.fullmatch(lines[-1]):
+        lines.pop()
+    while lines and CLOSING_TAG_LINE_RE.fullmatch(lines[0]):
+        lines.pop(0)
+    return "".join(lines)
+
+
+def text_action(text: str) -> tuple[str | None, int, bool]:
+    """(command, end offset, recovered) of the first action in plain text: a fenced bash block, else tool-call
+    markup, else a bash fence closed by tool-call markup. `recovered` says the command was read from tool-call
+    markup (the provider didn't parse the model's tool call). Lines that are only closing tags are stripped from
+    the command; a command that is blank after that is no action: (None, -1, False)."""
     m = fenced_action(text)
     n = INVOKE_RE.search(text)
     if m and (not n or m[0] < n.start()):
-        return m[1], m[2]
-    if n:
+        cmd, end, recovered = m[1], m[2], False
+    elif n:
         end = text.find(">", text.find("invoke>", n.end()))
-        return n.group(1), (end + 1 if end > 0 else n.end())
-    x = MIXED_RE.search(text)
-    if x:
+        cmd, end, recovered = n.group(1), (end + 1 if end > 0 else n.end()), True
+    elif x := MIXED_RE.search(text):
         end = text.find(">", text.find("invoke>", x.end()))
-        return x.group(1), (end + 1 if end > 0 else x.end())
-    return None, -1
+        cmd, end, recovered = x.group(1), (end + 1 if end > 0 else x.end()), True
+    else:
+        return None, -1, False
+    cmd = strip_closing_tags(cmd)
+    return (cmd, end, recovered) if cmd.strip() else (None, -1, False)
 
 
 NUDGE_EMPTY = "Your reply was empty. Run the next command in one ```bash block, or answer."
@@ -201,6 +220,7 @@ class Agent:
     n_calls: int = 0
     n_compactions: int = 0
     n_truncated: int = 0  # replies cut after their first bash block (the model ran ahead, e.g. invented output)
+    n_markup_recovered: int = 0  # steps read from tool-call markup in the reply text (the provider didn't parse it)
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0  # prompt tokens the provider served from its cache (part of prompt_tokens), where reported
@@ -236,6 +256,8 @@ class Agent:
             completion_tokens=int(state.get("completion_tokens") or 0),
             cached_tokens=int(state.get("cached_tokens") or 0),
             n_compactions=int(state.get("n_compactions") or 0),
+            n_truncated=int(state.get("n_truncated") or 0),
+            n_markup_recovered=int(state.get("n_markup_recovered") or 0),
             n_turns=int(state.get("n_turns") or count_turns(messages)),
             last_request=str(state.get("last_request") or ""),
         )
@@ -300,6 +322,8 @@ class Agent:
                 "completion_tokens": self.completion_tokens,
                 "cached_tokens": self.cached_tokens,
                 "n_compactions": self.n_compactions,
+                "n_truncated": self.n_truncated,
+                "n_markup_recovered": self.n_markup_recovered,
                 "n_turns": self.n_turns,
                 "last_request": self.last_request,
                 **(self.ledger.snapshot() if self.ledger else {}),
@@ -365,7 +389,8 @@ class Agent:
                     )
                 self._save_state()
                 continue
-            cmd, end = text_action(text)
+            cmd, end, recovered = text_action(text)
+            self.n_markup_recovered += recovered
             dropped = cmd is not None and bool(text[end:].strip())
             message = {"role": "assistant", "content": text}
             if dropped:
