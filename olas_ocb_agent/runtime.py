@@ -16,7 +16,7 @@ from .broker import Broker
 from .chains import STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
 from .interim.facilitator_assets import facilitator_asset, facilitator_symbol
-from .model import LitellmModel, MechModel
+from .model import LitellmModel, MechModel, parse_spec
 from .policy import CALL_DEADLINE_S, Policy, SessionCaps, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .shell import PersistentShell
@@ -83,6 +83,8 @@ def make_model(
     if not isinstance(spec, str):
         return spec
     kind, _, rest = spec.partition(":")
+    if kind in NEEDS_CONNECT and "reasoning_effort" in parse_spec(rest)[1]:
+        raise ValueError(f"reasoning_effort is for a litellm: model; a {kind} model can't set it")
     if kind in NEEDS_CONNECT and upstream is None:
         raise ValueError(NEEDS_CONNECT[kind])
     if kind == "mech":
@@ -98,7 +100,7 @@ def make_model(
             budget=model_budget,
             max_deposit=max_deposit or 0,
         )
-    if kind == "litellm":  # litellm:<model>[?tools=1&provider=<openrouter provider>]
+    if kind == "litellm":  # litellm:<model>[?tools=1&provider=<openrouter provider>&reasoning_effort=<level>]
         return LitellmModel.from_spec(rest)
     raise ValueError(f"unknown model spec {spec!r}")
 

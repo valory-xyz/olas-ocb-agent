@@ -196,11 +196,21 @@ def model_spend(rt) -> str:
     return f"{_of(a.cost, a.config.cost_limit)} (session cost limit)"
 
 
+def token_counts(a) -> str:
+    """'120 prompt (40 cached), 30 completion (12 reasoning)': session totals; the parts in brackets only where
+    the provider reported them."""
+    prompt = f"{a.prompt_tokens} prompt" + (f" ({a.cached_tokens} cached)" if a.cached_tokens else "")
+    completion = f"{a.completion_tokens} completion" + (
+        f" ({a.reasoning_tokens} reasoning)" if a.reasoning_tokens else ""
+    )
+    return f"{prompt}, {completion}"
+
+
 def cost_report(rt) -> str:
-    """/cost: model spend, each limit and what's left of it, the facilitator pre-deposit, and blocked calls."""
+    """/cost: model spend and tokens, each limit and what's left, the facilitator pre-deposit, and blocked calls."""
     a, p, m = rt.agent, rt.policy, rt.agent.model
     c = p.caps
-    lines = [f"model: {count(a.n_calls, 'call')}, {model_spend(rt)}"]
+    lines = [f"model: {count(a.n_calls, 'call')}, {model_spend(rt)}", f"tokens: {token_counts(a)}"]
     if getattr(m, "max_deposit", 0) or getattr(m, "deposited", 0):
         lines.append(
             f"facilitator pre-deposit: {m.amount(m.deposited)} moved from the safe, of a "
@@ -406,6 +416,7 @@ def turn_report(
         "prompt_tokens": a.prompt_tokens,
         "completion_tokens": a.completion_tokens,
         "cached_tokens": a.cached_tokens,
+        "reasoning_tokens": a.reasoning_tokens,
         "cost_usd": a.cost,
         "cost_sources": dict(a.cost_sources),  # billed: what the provider charged; estimate: tokens x price
         "compactions": a.n_compactions,
@@ -424,7 +435,9 @@ def main(argv=None) -> int:
         "--model",
         default=f"facilitator:{DEFAULT_MODEL}",
         help="facilitator:<gemini model>[@chain] | mech:<tool>[@mech] | litellm:<model> (default: %(default)s; "
-        "litellm: needs the [litellm] extra)",
+        "litellm: needs the [litellm] extra). A litellm model takes options after '?', joined by '&': tools=1, "
+        "provider=<openrouter provider>, reasoning_effort=none|low|medium|high (litellm only; unset: the "
+        "provider's default)",
     )
     ap.add_argument(
         "--approval",

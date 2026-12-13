@@ -83,6 +83,10 @@ ocb-agent --version
   prepaid balance that the session tops up from the Safe, up to `--facilitator-deposit` (base units:
   `50000000000000000` is 0.05 xDAI, about 50 calls; default 0, never). Each deposit is printed when it happens and
   listed in `/cost`. In a plain `--dir` without Connect, use `--model litellm:<model>`.
+- **LiteLLM model options** go after `?`, joined by `&`: `tools=1` (native tool calling), `provider=<slug>` (pin one
+  OpenRouter provider) and `reasoning_effort=none|low|medium|high`, sent as LiteLLM's `reasoning_effort` (e.g.
+  `--model 'litellm:openai/<model>?reasoning_effort=high'`). Without it, requests carry no reasoning setting and the
+  provider's default applies. The facilitator and mech models can't set it and refuse the option.
 - **Approval** defaults to `--approval ask`: every value call shows a one-line summary (amounts in the token's units
   and USD, and what the session has left) and waits for y/N. A call nobody could answer (no terminal, end of input,
   the 10-minute timeout, Ctrl-C at the prompt) is refused as unanswered, not as declined.
@@ -163,8 +167,8 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
     API or the network failed, after retries), `"harness"` (anything else, including a bad `--resume`),
     `"timeout"` (`--turn-seconds`) or `"terminated"` (SIGTERM). Any error exits non-zero.
   - session totals, restored across `--resume`: `model_calls`, `prompt_tokens`, `completion_tokens`, `cached_tokens`
-    (0 where the provider doesn't report them), `cost_usd` (the agent's own figure: what OpenRouter billed, else
-    tokens x price), `cost_sources` and `compactions`.
+    and `reasoning_tokens` (part of `completion_tokens`; both 0 where the provider doesn't report them), `cost_usd`
+    (the agent's own figure: what OpenRouter billed, else tokens x price), `cost_sources` and `compactions`.
   - this turn only: `steps` (model calls), `policy_refusals`, `broker_refusals` and `tools_listed`, plus
     `session_file` and `events` (the session events this turn logged; a new session's start with the system
     prompt).
