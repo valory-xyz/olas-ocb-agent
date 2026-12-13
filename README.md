@@ -23,8 +23,8 @@ Pearl Connect installs and launches the agent for you when you pick it; nothing 
 To install it yourself, from PyPI with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv tool install 'olas-ocb-agent[facilitator]'           # the default model (Gemini through the mech facilitator)
-uv tool install 'olas-ocb-agent[facilitator,litellm]'   # also --model litellm:<model>, with your own API key
+uv tool install olas-ocb-agent                          # the default model (Gemini through the mech facilitator)
+uv tool install 'olas-ocb-agent[litellm]'               # also --model litellm:<model>, with your own API key
 ```
 
 Or with the install script (macOS, Linux, WSL2), fetched from the repo, without a checkout:

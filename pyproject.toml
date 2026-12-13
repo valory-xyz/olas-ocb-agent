@@ -11,7 +11,8 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Valory" }]
 requires-python = ">=3.10"
-dependencies = []
+# the default model's backend (the mech facilitator) needs these, and the CLI imports it at start-up
+dependencies = ["eth-abi>=5", "eth-utils>=5", "eth-hash[pycryptodome]"]
 keywords = ["agent", "llm", "olas", "pearl", "ethereum", "safe", "mech"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -31,7 +32,7 @@ Issues = "https://github.com/valory-xyz/olas-ocb-agent/issues"
 
 [project.optional-dependencies]
 litellm = ["litellm>=1.60", "mcp", "tenacity"]  # tenacity: LiteLLM's num_retries path imports it lazily
-facilitator = ["eth-abi>=5", "eth-utils>=5", "eth-hash[pycryptodome]"]
+facilitator = []  # kept so existing `[facilitator]` installs still resolve; its packages are now base dependencies
 dev = ["pytest>=8", "pytest-cov>=5", "pytest-xdist>=3.6", "ruff>=0.17", "olas-ocb-agent[litellm,facilitator]"]
 
 [project.scripts]
