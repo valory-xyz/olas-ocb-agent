@@ -70,7 +70,8 @@ def parse_spec(spec: str) -> tuple[str, dict]:
     return name, opts
 
 
-REASONING_EFFORTS = ("none", "low", "medium", "high")  # the litellm spec's ?reasoning_effort= values
+# the litellm spec's ?reasoning_effort= values: LiteLLM's own, less "default" (leaving the option out is that)
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def billed_cost(chunks: list) -> float | None:

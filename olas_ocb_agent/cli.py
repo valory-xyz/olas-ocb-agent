@@ -436,8 +436,8 @@ def main(argv=None) -> int:
         default=f"facilitator:{DEFAULT_MODEL}",
         help="facilitator:<gemini model>[@chain] | mech:<tool>[@mech] | litellm:<model> (default: %(default)s; "
         "litellm: needs the [litellm] extra). A litellm model takes options after '?', joined by '&': tools=1, "
-        "provider=<openrouter provider>, reasoning_effort=none|low|medium|high (litellm only; unset: the "
-        "provider's default)",
+        "provider=<openrouter provider>, reasoning_effort=none|minimal|low|medium|high|xhigh|max "
+        "(litellm only; unset: the provider's default)",
     )
     ap.add_argument(
         "--approval",

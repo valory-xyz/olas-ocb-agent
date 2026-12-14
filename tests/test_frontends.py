@@ -69,11 +69,13 @@ def test_litellm_reasoning_effort_is_sent_only_when_set(monkeypatch):
     msgs = [{"role": "user", "content": "hi"}]
     LitellmModel.from_spec("openai/x").query(msgs)
     assert "reasoning_effort" not in calls[-1]  # the default request is unchanged
-    for level in ("none", "low", "medium", "high"):
+    for level in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
         LitellmModel.from_spec(f"openai/x?tools=1&reasoning_effort={level}").query(msgs)
         assert calls[-1]["reasoning_effort"] == level and calls[-1]["tools"]
-    for bad in ("openai/x?reasoning_effort=max", "openai/x?reasoning_effort"):
-        with pytest.raises(ValueError, match="reasoning_effort must be one of none, low, medium, high"):
+    for bad in ("openai/x?reasoning_effort=ultra", "openai/x?reasoning_effort"):
+        with pytest.raises(
+            ValueError, match="reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max"
+        ):
             LitellmModel.from_spec(bad)
 
 
