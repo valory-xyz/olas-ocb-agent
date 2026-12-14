@@ -23,8 +23,8 @@ Pearl Connect installs and launches the agent for you when you pick it; nothing 
 To install it yourself, from PyPI with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv tool install 'olas-ocb-agent[facilitator]'           # the default model (Gemini through the mech facilitator)
-uv tool install 'olas-ocb-agent[facilitator,litellm]'   # also --model litellm:<model>, with your own API key
+uv tool install olas-ocb-agent                          # the default model (Gemini through the mech facilitator)
+uv tool install 'olas-ocb-agent[litellm]'               # also --model litellm:<model>, with your own API key
 ```
 
 Or with the install script (macOS, Linux, WSL2), fetched from the repo, without a checkout:
@@ -49,8 +49,8 @@ Native Windows isn't supported by the script yet; on Windows, run it in WSL2.
   fails instead (see [The `pearl` command](#the-pearl-command)).
 - Another release: `sh install.sh X.Y.Z` (or `vX.Y.Z`), or `OCB_AGENT_VERSION`. `OCB_AGENT_SPEC` replaces the whole
   requirement, e.g. a GitHub archive
-  (`'olas-ocb-agent[facilitator] @ https://github.com/valory-xyz/olas-ocb-agent/archive/<ref>.tar.gz'`) or a
-  checkout (`'olas-ocb-agent[facilitator] @ file:///path/to/checkout'`). `XDG_DATA_HOME` and uv's own
+  (`'olas-ocb-agent @ https://github.com/valory-xyz/olas-ocb-agent/archive/<ref>.tar.gz'`) or a
+  checkout (`'olas-ocb-agent @ file:///path/to/checkout'`). `XDG_DATA_HOME` and uv's own
   `UV_TOOL_DIR`, `UV_TOOL_BIN_DIR`, `UV_PYTHON_INSTALL_DIR` move what it installs.
 - No prompts, and safe to rerun: when uv's olas-ocb-agent is already exactly that requirement (version, source and
   the facilitator extra) on a uv-managed Python 3.12 it changes nothing; otherwise it reinstalls in place (a custom
@@ -169,7 +169,9 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
     `"timeout"` (`--turn-seconds`) or `"terminated"` (SIGTERM). Any error exits non-zero.
   - session totals, restored across `--resume`: `model_calls`, `prompt_tokens`, `completion_tokens`, `cached_tokens`
     and `reasoning_tokens` (part of `completion_tokens`; both 0 where the provider doesn't report them), `cost_usd`
-    (the agent's own figure: what OpenRouter billed, else tokens x price), `cost_sources` and `compactions`.
+    (the agent's own figure: what OpenRouter billed, else tokens x price), `cost_sources`, `compactions`, `truncated`
+    (replies cut after their first action) and `markup_recovered` (steps read from tool-call markup in the reply text,
+    because the provider didn't parse the model's tool call).
   - this turn only: `steps` (model calls), `policy_refusals`, `broker_refusals` and `tools_listed`, plus
     `session_file` and `events` (the session events this turn logged; a new session's start with the system
     prompt).

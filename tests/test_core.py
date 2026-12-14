@@ -540,31 +540,79 @@ def test_dsml_and_xml_markup_are_read_as_actions():
     )
     assert text_action(dsml)[0] == "pearl tools 2>&1 | head -50"
     xml = '<invoke name="bash"><parameter name="command">ls -la</parameter></invoke> and then I made up output'
-    cmd, end = text_action(xml)
-    assert cmd == "ls -la" and xml[end:].strip().startswith("and then")
-    assert text_action('```bash\necho a\n```\n<invoke name="bash">')[0] == "echo a\n"
+    cmd, end, recovered = text_action(xml)
+    assert cmd == "ls -la" and xml[end:].strip().startswith("and then") and recovered
+    assert text_action('```bash\necho a\n```\n<invoke name="bash">')[::2] == ("echo a\n", False)
     # a bash fence closed by DSML markup instead of ``` (seen from DeepSeek V4.1 in OnchainBench)
     mixed = "Now the trade.\n\n```bash\ncast call $M x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
-    cmd, end = text_action(mixed)
-    assert cmd == "cast call $M x" and mixed[end:].strip() == "</｜DSML｜ calls>"
+    cmd, end, recovered = text_action(mixed)
+    assert cmd == "cast call $M x" and mixed[end:].strip() == "</｜DSML｜ calls>" and recovered
     assert text_action("```bash\nno close</｜DSML｜ parameter>")[0] == "no close"
+
+
+def test_lines_of_only_closing_tags_are_stripped_from_the_command():
+    from olas_ocb_agent.agent import strip_closing_tags, text_action
+
+    # a fence closed by tool-call markup: the trailing tag-only lines are not part of the command
+    mixed = "```bash\nls -la\n</code>\n</parameter>"
+    assert text_action(mixed)[::2] == ("ls -la\n", True)
+    dsml = "```bash\necho hi\n  </｜DSML｜ code> </｜DSML｜ invoke>\n</｜DSML｜ parameter>"
+    assert text_action(dsml)[::2] == ("echo hi\n", True)
+    # a fence whose closing ``` comes after the markup: still stripped, and not counted as recovered
+    assert text_action("```bash\nls\n</code></invoke>\n```")[::2] == ("ls\n", False)
+    xml = '<invoke name="bash"><parameter name="command"></code>\npwd\n</code>\n</parameter></invoke>'
+    assert text_action(xml)[0] == "pwd\n"
+    # a capture that is only closing tags is no action (the empty-reply path), not a command
+    assert text_action("```bash\n</code>\n</parameter>\n</invoke>") == (None, -1, False)
+    assert text_action('<invoke name="bash"><parameter name="command"></code></parameter>') == (None, -1, False)
+    assert text_action("```bash\n\n```") == (None, -1, False)
+    # tag-only lines inside the command stay (a heredoc may hold them), and so do other closing tags
+    heredoc = "cat > a.html <<EOF\n<pre>\n</code>\n</pre>\nEOF\n"
+    assert strip_closing_tags(heredoc) == heredoc
+    assert strip_closing_tags("cat <<EOF\n</html>\n") == "cat <<EOF\n</html>\n"
+    assert strip_closing_tags("x\n</barcode>\n") == "x\n</barcode>\n"
+    assert strip_closing_tags("echo </code> x\n</invoke>\r\n") == "echo </code> x\n"
+
+
+def test_markup_recovered_steps_are_counted_and_survive_resume(tmp_path):
+    sh = PersistentShell(str(tmp_path), timeout=10)
+    sess = Session.new(tmp_path / "s")
+    replies = [
+        '<invoke name="bash"><parameter name="command">echo one</parameter></invoke>',
+        "```bash\necho two\n</code>\n</parameter>",  # the tag-only line is not run
+        "```bash\n</code>\n</parameter>",  # only tags: no action, the model is nudged
+        "```bash\necho three\n```",
+        "DONE: ok",
+    ]
+    a = Agent(
+        model=ScriptedModel(replies), shell=sh, system_prompt="sys", session=sess, config=AgentConfig(unattended=True)
+    )
+    assert a.send("go") == "ok"
+    outputs = [m["content"] for m in a.messages if m["role"] == "user" and m["content"].startswith("<returncode>")]
+    assert len(outputs) == 3 and all(o.startswith("<returncode>0</returncode>") for o in outputs)
+    assert "<output>\ntwo\n</output>" in outputs[1]
+    assert any(m["role"] == "user" and m["content"].startswith("You're running unattended") for m in a.messages)
+    assert (a.n_markup_recovered, a.n_truncated) == (2, 0)
+    b = Agent.resume(sess, ScriptedModel([]), sh, "sys")
+    assert (b.n_markup_recovered, b.n_truncated) == (2, 0)
+    sh.close()
 
 
 def test_a_bash_fence_closes_only_on_a_line_of_its_own():
     from olas_ocb_agent.agent import text_action
 
     readme = "```bash\ncat > README.md <<'EOF'\n# Title\n\n```python\nprint(1)\n```\nEOF\nrm -rf build\n```\n"
-    cmd, end = text_action(readme)  # the heredoc's fenced example is part of the command
+    cmd, end, _ = text_action(readme)  # the heredoc's fenced example is part of the command
     assert cmd == "cat > README.md <<'EOF'\n# Title\n\n```python\nprint(1)\n```\nEOF\nrm -rf build\n"
     assert readme[end:] == "\n"
     invented = "```bash\nls\n```\nOutput:\n```\na.txt\n```\n"
-    cmd, end = text_action(invented)  # an invented output block after it isn't
+    cmd, end, _ = text_action(invented)  # an invented output block after it isn't
     assert cmd == "ls\n" and invented[end:].startswith("\nOutput:")
     assert text_action("```bash\necho 'a ``` b'\n```  \nmore")[0] == "echo 'a ``` b'\n"  # ``` inside a line
     # a nested fence that never balances: the last ``` line closes the block
     assert text_action("```bash\ncat <<EOF\n```python\nx\nEOF\n```")[0] == "cat <<EOF\n```python\nx\nEOF\n"
     assert text_action("```bash\nls -la```")[0] == "ls -la"  # no ``` line at all: the first ``` anywhere
-    assert text_action("```bash\nls") == (None, -1)
+    assert text_action("```bash\nls") == (None, -1, False)
 
 
 def test_a_dropped_tail_is_noted_in_the_observation(tmp_path):

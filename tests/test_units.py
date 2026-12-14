@@ -670,3 +670,17 @@ def test_windows_shell_is_git_bash_not_wsl_and_kills_the_tree(tmp_path, monkeypa
     monkeypatch.setattr(S.subprocess, "run", lambda argv, **kw: calls.append(argv))
     S._kill_tree(123)
     assert calls == [["taskkill", "/F", "/T", "/PID", "123"]]
+
+
+def test_import_litellm_silences_its_banner(monkeypatch):
+    """LiteLLM's "Give Feedback / Get Help" banner would print before the agent's one-line error."""
+    import sys
+    import types
+
+    from olas_ocb_agent.model import import_litellm
+
+    fake = types.ModuleType("litellm")
+    fake.suppress_debug_info = False
+    monkeypatch.setitem(sys.modules, "litellm", fake)
+    assert import_litellm() is fake
+    assert fake.suppress_debug_info is True

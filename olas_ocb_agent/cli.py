@@ -420,6 +420,8 @@ def turn_report(
         "cost_usd": a.cost,
         "cost_sources": dict(a.cost_sources),  # billed: what the provider charged; estimate: tokens x price
         "compactions": a.n_compactions,
+        "truncated": a.n_truncated,  # replies cut after their first action
+        "markup_recovered": a.n_markup_recovered,  # steps read from tool-call markup the provider didn't parse
         "policy_refusals": [e for e in list(rt.policy.log) if not e["allowed"]],  # this turn's
         "broker_refusals": list(rec.broker_refusals),  # this turn's: every call the broker refused, with its rule
         "tools_listed": rec.tools_listed,  # this turn's tool listings through the broker (`pearl tools`)

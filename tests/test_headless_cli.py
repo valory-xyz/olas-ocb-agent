@@ -98,6 +98,7 @@ def test_two_turn_attended_session(connect_ws, mock, monkeypatch, tmp_path, caps
     assert (one["prompt_tokens"], one["completion_tokens"], one["cached_tokens"]) == (20, 6, 8)
     assert one["reasoning_tokens"] == 4
     assert math.isclose(one["cost_usd"], 0.02) and one["cost_sources"] == {"billed": 2}
+    assert (one["truncated"], one["markup_recovered"]) == (0, 0)
     system = one["events"][0]["message"]
     assert system["role"] == "system" and "Running unattended" not in system["content"]  # attended: as the REPL
     assert [e["message"]["role"] for e in one["events"][1:]] == ["user", "assistant", "user", "assistant"]

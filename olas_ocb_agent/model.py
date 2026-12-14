@@ -43,6 +43,7 @@ def import_litellm():
         import litellm  # optional dependency
     except ImportError as e:
         raise _litellm_missing(str(e)) from e
+    litellm.suppress_debug_info = True  # no "Give Feedback / Get Help" banner on stdout before our one-line error
     return litellm
 
 
