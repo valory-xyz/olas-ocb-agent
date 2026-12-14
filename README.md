@@ -23,8 +23,8 @@ Pearl Connect installs and launches the agent for you when you pick it; nothing 
 To install it yourself, from PyPI with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv tool install 'olas-ocb-agent[facilitator]'           # the default model (Gemini through the mech facilitator)
-uv tool install 'olas-ocb-agent[facilitator,litellm]'   # also --model litellm:<model>, with your own API key
+uv tool install olas-ocb-agent                          # the default model (Gemini through the mech facilitator)
+uv tool install 'olas-ocb-agent[litellm]'               # also --model litellm:<model>, with your own API key
 ```
 
 Or with the install script (macOS, Linux, WSL2), fetched from the repo, without a checkout:
@@ -49,8 +49,8 @@ Native Windows isn't supported by the script yet; on Windows, run it in WSL2.
   fails instead (see [The `pearl` command](#the-pearl-command)).
 - Another release: `sh install.sh X.Y.Z` (or `vX.Y.Z`), or `OCB_AGENT_VERSION`. `OCB_AGENT_SPEC` replaces the whole
   requirement, e.g. a GitHub archive
-  (`'olas-ocb-agent[facilitator] @ https://github.com/valory-xyz/olas-ocb-agent/archive/<ref>.tar.gz'`) or a
-  checkout (`'olas-ocb-agent[facilitator] @ file:///path/to/checkout'`). `XDG_DATA_HOME` and uv's own
+  (`'olas-ocb-agent @ https://github.com/valory-xyz/olas-ocb-agent/archive/<ref>.tar.gz'`) or a
+  checkout (`'olas-ocb-agent @ file:///path/to/checkout'`). `XDG_DATA_HOME` and uv's own
   `UV_TOOL_DIR`, `UV_TOOL_BIN_DIR`, `UV_PYTHON_INSTALL_DIR` move what it installs.
 - No prompts, and safe to rerun: when uv's olas-ocb-agent is already exactly that requirement (version, source and
   the facilitator extra) on a uv-managed Python 3.12 it changes nothing; otherwise it reinstalls in place (a custom

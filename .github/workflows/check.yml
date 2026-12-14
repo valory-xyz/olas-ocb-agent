@@ -58,10 +58,26 @@ jobs:
           cd /tmp  # import the installed package, not the checkout
           /tmp/extras/bin/python -c "import tenacity"
           /tmp/extras/bin/python "$GITHUB_WORKSPACE/scripts/check_litellm_extra.py"
+  bare:  # a plain `pip install olas-ocb-agent`, no extras: the wheel alone must start
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+      - name: build the wheel and install it alone in a clean venv
+        run: |
+          uv build --wheel --out-dir /tmp/dist
+          uv venv /tmp/bare -p 3.12
+          VIRTUAL_ENV=/tmp/bare uv pip install /tmp/dist/*.whl
+      - name: the CLIs start
+        run: |
+          cd /tmp  # the installed package, not the checkout
+          /tmp/bare/bin/ocb-agent --version
+          /tmp/bare/bin/ocb-agent --help >/dev/null
+          /tmp/bare/bin/pearl --help >/dev/null
   all-checks-passed:  # the single required status check (Valory's repo policy)
     name: All checks passed
     if: always()
-    needs: [check, check-os, extras]
+    needs: [check, check-os, extras, bare]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any required job failed or was cancelled
