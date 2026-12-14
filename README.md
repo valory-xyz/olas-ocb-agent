@@ -164,7 +164,9 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
     `"timeout"` (`--turn-seconds`) or `"terminated"` (SIGTERM). Any error exits non-zero.
   - session totals, restored across `--resume`: `model_calls`, `prompt_tokens`, `completion_tokens`, `cached_tokens`
     (0 where the provider doesn't report them), `cost_usd` (the agent's own figure: what OpenRouter billed, else
-    tokens x price), `cost_sources` and `compactions`.
+    tokens x price), `cost_sources`, `compactions`, `truncated` (replies cut after their first action) and
+    `markup_recovered` (steps read from tool-call markup in the reply text, because the provider didn't parse the
+    model's tool call).
   - this turn only: `steps` (model calls), `policy_refusals`, `broker_refusals` and `tools_listed`, plus
     `session_file` and `events` (the session events this turn logged; a new session's start with the system
     prompt).
