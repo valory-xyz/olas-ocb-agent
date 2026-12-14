@@ -456,7 +456,7 @@ def test_the_agent_reports_its_package_version_to_connect(connect_ws, mock, monk
     from olas_ocb_agent import __version__
 
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
-    assert re.search(r'^version = "(.+)"$', pyproject, re.M).group(1) == __version__ == "0.1.0"
+    assert re.search(r'^version = "(.+)"$', pyproject, re.M).group(1) == __version__ == "0.1.1"
     seen = []
     real = ConnectClient._rpc
 
