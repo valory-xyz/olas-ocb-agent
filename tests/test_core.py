@@ -633,6 +633,7 @@ def test_resume_restores_the_call_and_token_counts(tmp_path):
             out = super().query(messages, on_token)
             log.append(out["content"])
             u = {"prompt_tokens": 10, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 4}}
+            u["completion_tokens_details"] = {"reasoning_tokens": 2}
             return {**out, "cost": 0.01, "usage": u}
 
     log = []  # every model call's reply, summaries included
@@ -656,6 +657,7 @@ def test_resume_restores_the_call_and_token_counts(tmp_path):
     b = Agent.resume(sess, ScriptedModel([]), sh, "sys", cfg)
     assert (b.n_calls, b.prompt_tokens, b.completion_tokens) == (n, 10 * n, 3 * n) and abs(b.cost - a.cost) < 1e-9
     assert (a.cached_tokens, b.cached_tokens, b.n_compactions) == (4 * n, 4 * n, a.n_compactions)
+    assert (a.reasoning_tokens, b.reasoning_tokens) == (2 * n, 2 * n)
     sh.close()
 
 

@@ -71,6 +71,10 @@ def parse_spec(spec: str) -> tuple[str, dict]:
     return name, opts
 
 
+# the litellm spec's ?reasoning_effort= values: LiteLLM's own, less "default" (leaving the option out is that)
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
 def billed_cost(chunks: list) -> float | None:
     """What the provider charged for a streamed call: OpenRouter's `usage.cost` on the stream's usage chunk."""
     for ch in reversed(chunks):
@@ -87,7 +91,8 @@ def billed_cost(chunks: list) -> float | None:
 
 class LitellmModel:
     """tools=True: native tool calling with one `bash` tool. provider=<slug>: pin an OpenRouter provider
-    (no fallbacks), as the harness leaderboard pins one provider per run."""
+    (no fallbacks), as the harness leaderboard pins one provider per run. reasoning_effort=<level>: sent as
+    LiteLLM's top-level `reasoning_effort` (left out of the request when not set)."""
 
     def __init__(self, name: str, tools: bool = False, provider: str | None = None, **kwargs):
         self.name = name
@@ -102,7 +107,13 @@ class LitellmModel:
     def from_spec(cls, spec: str) -> LitellmModel:
         require_litellm()
         name, opts = parse_spec(spec)
-        return cls(name, tools=bool(opts.get("tools")), provider=opts.get("provider"))
+        extra = {}
+        if "reasoning_effort" in opts:
+            effort = opts["reasoning_effort"]
+            if effort not in REASONING_EFFORTS:
+                raise ValueError(f"reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}, not {effort!r}")
+            extra["reasoning_effort"] = effort
+        return cls(name, tools=bool(opts.get("tools")), provider=opts.get("provider"), **extra)
 
     def query(self, messages: list[dict], on_token: Callable[[str], None] | None = None) -> dict:
         litellm = import_litellm()

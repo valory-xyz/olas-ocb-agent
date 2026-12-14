@@ -34,6 +34,7 @@ def _litellm(reply):
 
     def builder(chunks, messages):
         u = {"prompt_tokens": 10, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 4}}
+        u["completion_tokens_details"] = {"reasoning_tokens": 2}
         msg = types.SimpleNamespace(tool_calls=None)
         return types.SimpleNamespace(
             choices=[types.SimpleNamespace(message=msg)], usage=types.SimpleNamespace(model_dump=lambda: u)
@@ -95,6 +96,7 @@ def test_two_turn_attended_session(connect_ws, mock, monkeypatch, tmp_path, caps
     assert one["reply"] == "Listed. Which chain should I use?" and one["done"] is False and one["error"] is None
     assert (one["model_calls"], one["steps"], one["tools_listed"]) == (2, 2, 1)
     assert (one["prompt_tokens"], one["completion_tokens"], one["cached_tokens"]) == (20, 6, 8)
+    assert one["reasoning_tokens"] == 4
     assert math.isclose(one["cost_usd"], 0.02) and one["cost_sources"] == {"billed": 2}
     assert (one["truncated"], one["markup_recovered"]) == (0, 0)
     system = one["events"][0]["message"]
@@ -108,6 +110,7 @@ def test_two_turn_attended_session(connect_ws, mock, monkeypatch, tmp_path, caps
     assert two["session_id"] == sid and two["reply"] == "DONE: used gnosis" and two["done"] is True
     assert (two["model_calls"], two["steps"], two["tools_listed"]) == (3, 1, 0)  # restored, plus this turn's
     assert (two["prompt_tokens"], two["completion_tokens"], two["cached_tokens"]) == (30, 9, 12)
+    assert two["reasoning_tokens"] == 6  # restored across --resume
     assert math.isclose(two["cost_usd"], 0.03) and two["cost_sources"] == {"billed": 3}
     assert [e["message"]["content"] for e in two["events"]] == ["gnosis", "DONE: used gnosis"]
     sent = calls[-1]["messages"]  # the resumed model saw the whole first turn

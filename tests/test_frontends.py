@@ -63,6 +63,22 @@ def test_litellm_model_streams_tools_and_falls_back(monkeypatch):
     assert LitellmModel("x").query([{"role": "user", "content": "hi"}])["tool_calls"][0]["command"] == ""
 
 
+def test_litellm_reasoning_effort_is_sent_only_when_set(monkeypatch):
+    mod, calls = _fake_litellm(reject_stop=False)
+    monkeypatch.setitem(sys.modules, "litellm", mod)
+    msgs = [{"role": "user", "content": "hi"}]
+    LitellmModel.from_spec("openai/x").query(msgs)
+    assert "reasoning_effort" not in calls[-1]  # the default request is unchanged
+    for level in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+        LitellmModel.from_spec(f"openai/x?tools=1&reasoning_effort={level}").query(msgs)
+        assert calls[-1]["reasoning_effort"] == level and calls[-1]["tools"]
+    for bad in ("openai/x?reasoning_effort=ultra", "openai/x?reasoning_effort"):
+        with pytest.raises(
+            ValueError, match="reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max"
+        ):
+            LitellmModel.from_spec(bad)
+
+
 def test_parse_spec_options():
     assert parse_spec("m?tools=0&flag&provider=a") == ("m", {"tools": False, "flag": True, "provider": "a"})
 

@@ -429,6 +429,10 @@ def test_cost_report_with_no_caps(tmp_path):
     try:
         report = cli.cost_report(rt)
         assert "value calls: 0 no cap" in report and "$0.00 (no cap)" in report and "blocked calls: 0" in report
+        assert "tokens: 0 prompt, 0 completion\n" in report  # nothing in brackets the provider didn't report
+        a = rt.agent
+        a.prompt_tokens, a.cached_tokens, a.completion_tokens, a.reasoning_tokens = 120, 40, 30, 12
+        assert "tokens: 120 prompt (40 cached), 30 completion (12 reasoning)\n" in cli.cost_report(rt)
     finally:
         rt.close()
 

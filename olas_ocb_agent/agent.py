@@ -224,6 +224,7 @@ class Agent:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0  # prompt tokens the provider served from its cache (part of prompt_tokens), where reported
+    reasoning_tokens: int = 0  # completion tokens the model spent reasoning (part of completion_tokens), where reported
     cost_sources: dict = field(default_factory=dict)  # model calls per cost source: billed (by the provider), estimate
     n_turns: int = 0  # the user's requests this session (send calls)
     last_request: str = ""  # the latest of them (first 500 characters), for the recap on --resume
@@ -255,6 +256,7 @@ class Agent:
             prompt_tokens=int(state.get("prompt_tokens") or 0),
             completion_tokens=int(state.get("completion_tokens") or 0),
             cached_tokens=int(state.get("cached_tokens") or 0),
+            reasoning_tokens=int(state.get("reasoning_tokens") or 0),
             n_compactions=int(state.get("n_compactions") or 0),
             n_truncated=int(state.get("n_truncated") or 0),
             n_markup_recovered=int(state.get("n_markup_recovered") or 0),
@@ -308,6 +310,7 @@ class Agent:
         self.prompt_tokens += int(u.get("prompt_tokens") or 0)
         self.completion_tokens += int(u.get("completion_tokens") or 0)
         self.cached_tokens += int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+        self.reasoning_tokens += int((u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
         if src := reply.get("cost_source"):
             self.cost_sources[src] = self.cost_sources.get(src, 0) + 1
 
@@ -321,6 +324,7 @@ class Agent:
                 "prompt_tokens": self.prompt_tokens,
                 "completion_tokens": self.completion_tokens,
                 "cached_tokens": self.cached_tokens,
+                "reasoning_tokens": self.reasoning_tokens,
                 "n_compactions": self.n_compactions,
                 "n_truncated": self.n_truncated,
                 "n_markup_recovered": self.n_markup_recovered,

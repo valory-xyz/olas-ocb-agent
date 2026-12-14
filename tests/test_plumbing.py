@@ -204,6 +204,9 @@ def test_make_model_errors_and_kinds(mock):
     assert make_model("litellm:openrouter/x?tools=1&provider=fireworks", None).tools is True
     assert make_model("mech:chat@0xabc", up).priority_mech == "0xabc"
     assert make_model("facilitator:gemini-2.5-flash@base", up, model_budget=5).budget == 5
+    for spec in ("mech:chat?reasoning_effort=high", "facilitator:gemini-2.5-flash?reasoning_effort=low"):
+        with pytest.raises(ValueError, match="reasoning_effort is for a litellm: model"):
+            make_model(spec, up)
 
 
 def test_build_budget_conversion_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
