@@ -176,6 +176,10 @@ class MechModel:
     approving each call. The prompt is the messages list as JSON, for mech tools that take a chat.
     """
 
+    # the chat mech caps a request at 100,000 bytes: the agent compacts the serialized messages (ASCII JSON, so a
+    # multibyte character counts as its escape) well below it, leaving room for one more step and the summary call
+    context_chars = 80_000
+
     def __init__(
         self,
         client: ConnectClient,

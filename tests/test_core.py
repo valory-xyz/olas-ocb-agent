@@ -397,6 +397,38 @@ def test_agent_runs_actions_and_ends_turn(tmp_path):
     sh.close()
 
 
+def test_a_long_mech_session_stays_under_the_chat_mechs_request_cap():
+    # every request a mech model sends, the summary call included, stays under the chat mech's 100,000-byte cap,
+    # measured as the whole serialized mech_request (multibyte text and JSON escapes counted)
+    sizes = []
+
+    class Client:
+        def call_tool(self, name, args):
+            sizes.append(len(json.dumps(args).encode()))
+            last = json.loads(args["prompt"])[-1]["content"]
+            text = "SUMMARY: kept" if "Summarise the conversation" in last else "```bash\ncat big\n```"
+            return {"delivery_results": {"r": {"result": text}}, "payment": 1}
+
+    class Shell:
+        cwd = "/"
+
+        def run(self, cmd):
+            return {"output": ("x" * 70 + ' "q" €\n') * 120, "returncode": 0}  # ~9,500 chars, quotes and multibyte
+
+    a = Agent(model=MechModel(Client(), tool="chat"), shell=Shell(), system_prompt="sys " * 2000)
+    a.config.step_limit = 60
+    a.send("go")
+    assert a.n_compactions >= 2 and len(sizes) > 60
+    assert max(sizes) < 100_000, max(sizes)
+
+
+def test_backends_without_a_request_cap_keep_the_configured_context():
+    a = Agent(model=ScriptedModel([]), shell=None, system_prompt="s" * 290_000)
+    assert a._chars() == 290_002 and AgentConfig().context_chars == 400_000  # content, plus '""' for no tool calls
+    a._maybe_compact(None)  # under 0.75 x 400,000 characters: no compaction (it would need a model call)
+    assert a.n_compactions == 0
+
+
 def test_compaction_and_resume(tmp_path):
     sh = PersistentShell(str(tmp_path), timeout=10)
 

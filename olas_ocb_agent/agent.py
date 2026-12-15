@@ -468,10 +468,14 @@ class Agent:
         return OBSERVATION.format(rc=out["returncode"], timeout=timeout, output=out["output"].rstrip("\n"))
 
     def _chars(self) -> int:
+        if getattr(self.model, "context_chars", None):  # a capped request: its serialized size (escapes counted)
+            return len(json.dumps(self.messages))
         return sum(len(m.get("content") or "") + len(json.dumps(m.get("tool_calls", ""))) for m in self.messages)
 
     def _maybe_compact(self, ui: UI) -> None:
-        if self._chars() > self.config.compact_at * self.config.context_chars:
+        # a backend with a request size cap sets its own context size; every other backend uses the config's
+        limit = getattr(self.model, "context_chars", None) or self.config.context_chars
+        if self._chars() > self.config.compact_at * limit:
             self.compact(ui)
 
     def _add(self, message: dict, timing: dict | None = None) -> None:
