@@ -331,7 +331,9 @@ def test_sandbox_auto_refuses_to_start_on_linux_without_bubblewrap(tmp_path, mon
     """The CLI's default --sandbox auto fails closed: one line on stderr in text mode, the JSON error report in
     --output json (as a benchmark reads it), never a traceback. An explicit --sandbox none still runs."""
     monkeypatch.setattr(sandbox.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(sandbox.shutil, "which", lambda name: None)  # bwrap not installed
+    which = shutil.which  # the same module object the shell uses to find bash: only the sandbox tools go missing
+    tools = ("bwrap", "sandbox-exec")
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name, *a, **k: None if name in tools else which(name, *a, **k))
     real = cli.build
     monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])}))
     d = ["--dir", str(tmp_path), "--model", "litellm:x", "-p", "hi"]
