@@ -97,6 +97,14 @@ def test_mech_chat_without_an_address_uses_the_chains_chat_mech(connect_ws, mock
         rt.close()
 
 
+def test_mech_chat_on_a_chain_without_a_chat_mech_says_what_to_pass(connect_ws, mock, monkeypatch):
+    from olas_ocb_agent import runtime
+
+    monkeypatch.setattr(runtime, "CHAT_MECHS", {})  # the session's chain (gnosis) has none
+    with pytest.raises(ValueError, match=r"^no chat mech on gnosis; pass --model mech:chat@<address>$"):
+        build(connect_ws, model="mech:chat", approval="auto", sandbox="none")
+
+
 def test_cli_accepts_native_prices(connect_ws, mock, monkeypatch):
     seen = {}
     real = cli.build

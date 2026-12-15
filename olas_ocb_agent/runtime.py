@@ -172,7 +172,9 @@ def build(
         shell.on_kill = broker.command_killed  # its calls not yet sent are refused
     system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
     budget = asset = None
-    if model == "mech:chat" and policy.default_chain in CHAT_MECHS:  # no address: the session chain's chat mech
+    if model == "mech:chat":  # no address: the session chain's chat mech
+        if policy.default_chain not in CHAT_MECHS:
+            raise ValueError(f"no chat mech on {policy.default_chain}; pass --model mech:chat@<address>")
         model = f"mech:chat@{CHAT_MECHS[policy.default_chain]}"
     if model_budget is not None and kind == "mech":
         chain, mech = policy.default_chain, model.partition("@")[2]
