@@ -2,8 +2,7 @@
 
 - MechModel: buys each completion from an Olas marketplace mech through
   Connect's off-chain flow (signed digest, prepaid balance; no transaction,
-  no API key). The intended default once chat models are served as marketplace mechs that Connect can pay;
-  until then the CLI defaults to FacilitatorModel (olas_ocb_agent/interim/facilitator.py).
+  no API key). The CLI's default, on the chat mech.
 - LitellmModel: any provider litellm supports (bring-your-own-key, evals); needs the [litellm] extra.
 - ScriptedModel: deterministic replies for tests and oracle runs.
 """
@@ -176,6 +175,13 @@ class MechModel:
     approving each call. The prompt is the messages list as JSON, for mech tools that take a chat.
     """
 
+    # The chat mech refuses (and still charges for) a prompt over 100,000 UTF-8 bytes: MAX_PROMPT_BYTES in the mech's
+    # `chat` custom tool (customs/chat/chat.py, parse_prompt). The prompt is json.dumps(messages),
+    # ASCII, so the agent measures the history as that string and compacts at 0.75 of 80,000: well below the limit,
+    # leaving room for one more step and for the summary call.
+    context_chars = 80_000
+    max_prompt_bytes = 100_000  # a longer prompt is refused here, before it is paid for
+
     def __init__(
         self,
         client: ConnectClient,
@@ -198,6 +204,11 @@ class MechModel:
             if cap <= 0:
                 raise ModelError(f"model budget exhausted ({self.spent} of {self.budget} base units spent)")
         prompt = json.dumps(messages)
+        if (size := len(prompt.encode())) > self.max_prompt_bytes:
+            raise ModelError(
+                f"the request is {size} bytes, over the chat mech's {self.max_prompt_bytes}-byte limit: not sent "
+                "(nothing paid); /compact, or start a new session"
+            )
         args = {
             "prompt": prompt,
             "tool": self.tool,

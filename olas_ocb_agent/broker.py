@@ -13,13 +13,12 @@ import contextlib
 import json
 import secrets
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from . import __version__
 from .connect_client import ConnectClient, ConnectError
-from .policy import CALL_DEADLINE_S, REST_READ_ROUTES, REST_VALUE_ROUTES, Policy
+from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, Policy
 
 KILLED = "broker: the command that made this call was stopped (timed out) before it was sent; not sent"
 
@@ -39,11 +38,10 @@ class Broker:
         self.upstream = upstream
         self.policy = policy
         self.token = secrets.token_urlsafe(24)
-        self.gate = None  # MarketplaceGate: serialises agent mech requests with facilitator model calls
         self._lock = threading.Lock()  # one upstream MCP session; serialize calls on it
         self.epoch = 0  # bumped when the shell kills a command: its calls not yet sent are refused
         self._sending = None  # (tool, request_id) of the MCP call being sent upstream, if any
-        self.in_flight = 0  # POSTs being handled (approvals, gate waits, upstream calls); see busy()
+        self.in_flight = 0  # POSTs being handled (approvals, upstream calls); see busy()
         self._count_lock = threading.Lock()
         self.on_refusal = None  # called (tool, args, rule) when policy refuses a call; the eval logs these
         self.on_list = None  # called (tools) when the agent lists tools: the eval records what it saw
@@ -147,32 +145,22 @@ class Broker:
                         return ok({"tools": tools})
                     if method == "tools/call":
                         name, args = params.get("name", ""), params.get("arguments") or {}
-                        deadline, epoch = time.time() + CALL_DEADLINE_S, broker.epoch
-                        d = broker.policy.check(name, args)
+                        epoch = broker.epoch
+                        meta = params.get("_meta")  # the agent's reason, for the approval prompt; never forwarded
+                        reason = meta.get("reason") if isinstance(meta, dict) else None
+                        d = broker.policy.check(name, args, reason)
                         if not d.allowed:
                             broker.refused(name, args, d.rule)
                             return ok({"content": [{"type": "text", "text": d.rule}], "isError": True})
-                        gated = name == "mech_request" and broker.gate is not None
-                        if gated:
-                            broker.gate.before_agent_mech_request(deadline)
-                        sent = True  # if the call raises, it may still have been sent and paid: wait for it
-                        try:
-                            forwarded, res = broker._forward(
-                                epoch, name, args, lambda: broker.upstream.call_tool_raw(name, args), gated
-                            )
-                            if not forwarded:  # killed: _forward released the gate, as nothing was sent
-                                gated = False
-                                return ok({"content": [{"type": "text", "text": KILLED}], "isError": True})
-                            sent = not res.get("isError") or bool(
-                                (res.get("structuredContent") or {}).get("request_ids")
-                            )
-                            return ok(res)
-                        finally:
-                            if gated:
-                                broker.gate.after_agent_mech_request(sent)
+                        forwarded, res = broker._forward(
+                            epoch, name, args, lambda: broker.upstream.call_tool_raw(name, args)
+                        )
+                        if not forwarded:  # killed since it arrived: nothing was sent
+                            return ok({"content": [{"type": "text", "text": KILLED}], "isError": True})
+                        return ok(res)
                 except ConnectError as e:
                     return ok({"content": [{"type": "text", "text": str(e)}], "isError": True})
-                except Exception as e:  # noqa: BLE001 - e.g. the gate timed out: refuse with a reason, don't drop the call
+                except Exception as e:  # noqa: BLE001 - refuse with a reason, don't drop the call
                     return ok(
                         {"content": [{"type": "text", "text": f"broker: {type(e).__name__}: {e}"}], "isError": True}
                     )
@@ -200,19 +188,17 @@ class Broker:
             with self._count_lock:
                 self.in_flight -= 1
 
-    def _forward(self, epoch: int, name: str, args: dict, call, gated: bool = False) -> tuple[bool, object]:
+    def _forward(self, epoch: int, name: str, args: dict, call) -> tuple[bool, object]:
         """Send a value call upstream (MCP or REST): (True, call()) under the upstream lock, or (False, None) if the
         command that made it was killed since it arrived. The kill is checked here, right before the send: the call
-        may have waited on the gate, an approval or a slow call ahead of it. A killed gated call releases the gate as
-        not sent. While the call is being sent, a kill reports it (command_killed)."""
+        may have waited on an approval or a slow call ahead of it. While the call is being sent, a kill reports it
+        (command_killed)."""
         with self._lock:
             with self._count_lock:
                 killed = self.epoch != epoch
                 if not killed:
                     self._sending = (name, args.get("request_id") if isinstance(args, dict) else None)
             if killed:
-                if gated:
-                    self.gate.after_agent_mech_request(False)
                 return False, None
             try:
                 return True, call()

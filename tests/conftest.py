@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # tests/mock_connect: 
 # mid-suite (tests then depend on their order, and could reach a paid API). Never in the tests.
 os.environ["LITELLM_MODE"] = "PRODUCTION"
 
-# The local servers (broker, mock Connect, facilitator) poll for shutdown every 0.5 s by default, so each stop()
+# The local servers (broker, mock Connect) poll for shutdown every 0.5 s by default, so each stop()
 # waited up to that long: about half the suite's time. In the tests only; same behaviour otherwise.
 socketserver.BaseServer.serve_forever.__defaults__ = (0.05,)
 

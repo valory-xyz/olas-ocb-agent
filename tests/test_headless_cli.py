@@ -260,7 +260,7 @@ def test_defaults_are_unchanged(connect_ws, mock, monkeypatch):
     assert seen["caps"] == SessionCaps() and seen["approval"] == "ask"
     assert seen["sessions_dir"] is None and seen["agent_subdir"] == "ocb-agent"
     assert seen["trusted_skills"] == set() and seen["shell_env"] == {}
-    assert seen["model"].startswith("facilitator:")
+    assert seen["model"] == "mech:chat"
 
 
 @pytest.mark.parametrize(
@@ -284,7 +284,7 @@ def test_defaults_are_unchanged(connect_ws, mock, monkeypatch):
             for f in ("--max-native-usd", "--max-mech-usd", "--cost-limit", "--model-budget")
             for v in ("nan", "-0.5")
         ),
-        *(["-p", "x", f, "-1"] for f in ("--step-limit", "--facilitator-deposit")),
+        ["-p", "x", "--step-limit", "-1"],
         *(["-p", "x", "--turn-seconds", v] for v in ("0", "nan", "-3")),
         ["-p", "x", "--trusted-skill-hash", "ab" * 31],  # too short
         ["-p", "x", "--trusted-skill-hash", "zz" * 32],  # not hex

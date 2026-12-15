@@ -13,9 +13,8 @@ from pathlib import Path
 from . import __version__
 from .agent import Agent, AgentConfig, Session, count_turns
 from .broker import Broker
-from .chains import STABLE_SYMBOLS, native_symbol, native_usd
+from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
-from .interim.facilitator_assets import facilitator_asset, facilitator_symbol
 from .model import LitellmModel, MechModel, parse_spec
 from .policy import CALL_DEADLINE_S, Policy, SessionCaps, read_only_from
 from .sandbox import BWRAP, wrapper_for
@@ -68,19 +67,12 @@ _NO_CONNECT = (
 )
 NEEDS_CONNECT = {  # the model kinds Connect pays for, and what to say without it
     "mech": f"a mech model needs {_NO_CONNECT}",
-    "facilitator": f"the facilitator model needs {_NO_CONNECT}",
 }
 
 
-def make_model(
-    spec: str,
-    upstream: ConnectClient | None,
-    model_budget: int | None = None,
-    max_deposit: int | None = None,
-    default_chain: str | None = None,
-):
-    """spec: 'facilitator:<gemini model>[@chain]' | 'mech:<tool>[@<mech address>]' | 'litellm:<model>' | a model
-    instance. model_budget is in base units of the payment asset (build() converts from USD)."""
+def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | None = None):
+    """spec: 'mech:<tool>[@<mech address>]' | 'litellm:<model>' | a model instance. model_budget is in base units of
+    the payment asset (build() converts from USD)."""
     if not isinstance(spec, str):
         return spec
     kind, _, rest = spec.partition(":")
@@ -91,16 +83,6 @@ def make_model(
     if kind == "mech":
         tool, _, mech = rest.partition("@")
         return MechModel(upstream, tool=tool, priority_mech=mech or None, budget=model_budget)
-    if kind == "facilitator":  # facilitator:<gemini model>[@chain]
-        from .interim.facilitator import make as make_facilitator
-
-        return make_facilitator(
-            upstream,
-            rest,
-            default_chain=default_chain,
-            budget=model_budget,
-            max_deposit=max_deposit or 0,
-        )
     if kind == "litellm":  # litellm:<model>[?tools=1&provider=<openrouter provider>&reasoning_effort=<level>]
         return LitellmModel.from_spec(rest)
     raise ValueError(f"unknown model spec {spec!r}")
@@ -118,7 +100,6 @@ def build(
     resume: str | None = None,
     model_budget: float | None = 0.05,
     sessions_dir: Path | None = None,
-    max_deposit: int | None = None,
     native_prices: dict | None = None,
     trusted_skills: set[str] | None = None,
     agent_subdir: str = "ocb-agent",
@@ -191,27 +172,20 @@ def build(
         shell.on_kill = broker.command_killed  # its calls not yet sent are refused
     system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
     budget = asset = None
-    if model_budget is not None and kind in ("mech", "facilitator"):
-        chain = (model.partition("@")[2] if kind == "facilitator" else "") or policy.default_chain
-        mech = model.partition("@")[2] if kind == "mech" else ""
-        if kind == "mech":
-            asset = policy.mech_asset_lookup(chain, mech) if (mech and policy.mech_asset_lookup) else None
-        else:
-            asset = facilitator_asset(chain, policy.native_prices)
-            asset = asset and (*asset, facilitator_symbol(chain))
+    if model == "mech:chat":  # no address: the session chain's chat mech
+        if policy.default_chain not in CHAT_MECHS:
+            raise ValueError(f"no chat mech on {policy.default_chain}; pass --model mech:chat@<address>")
+        model = f"mech:chat@{CHAT_MECHS[policy.default_chain]}"
+    if model_budget is not None and kind == "mech":
+        chain, mech = policy.default_chain, model.partition("@")[2]
+        asset = policy.mech_asset_lookup(chain, mech) if (mech and policy.mech_asset_lookup) else None
         if asset is None or asset[1] is None:
             raise ValueError(
                 f"the model's payment asset on {chain!r} isn't known, so the ${model_budget} model budget can't "
                 "be converted: name the mech (mech:<tool>@<address>, paid in native or a USD stablecoin)"
             )
         budget = int(model_budget / asset[1] * 10 ** asset[0])  # USD -> base units
-    m = make_model(model, upstream, budget, max_deposit, policy.default_chain)
-    if broker is not None and m.__class__.__name__ == "FacilitatorModel":
-        from .interim.marketplace_gate import MarketplaceGate
-
-        m.gate = broker.gate = MarketplaceGate(m)
-    if asset is not None and hasattr(m, "asset"):
-        m.asset = asset  # so the model states its deposits in xDAI and USD
+    m = make_model(model, upstream, budget)
     ledger = SpendLedger(policy, m, asset)
     if resume:
         path = (
@@ -236,10 +210,6 @@ def build(
             ledger=ledger,
         )
     policy.on_record = agent._save_state  # spend counted by the broker is saved at once
-    if broker is not None and broker.gate is not None:
-        broker.gate.on_floor = agent._save_state  # and so is the gate's pending floor
-    if hasattr(m, "on_deposit"):
-        m.on_deposit = agent._save_state  # a pre-deposit is saved the moment it is made, not with the next state
     return Runtime(
         agent=agent,
         workspace=ws,
@@ -285,11 +255,11 @@ def list_sessions(root: Path, sessions_dir: Path | None = None) -> list[dict]:
 
 
 class SpendLedger:
-    """What the session spent outside the agent (broker caps, model budget, pre-deposits), saved in the
+    """What the session spent outside the agent (broker caps, model budget), saved in the
     session's JSONL so `--resume` continues the same caps."""
 
     POLICY = ("spent_native", "spent_mech", "value_calls")
-    MODEL = ("spent", "deposited")
+    MODEL = ("spent",)
 
     def __init__(self, policy: Policy, model, asset: tuple | None = None):
         self.policy, self.model, self.asset = policy, model, asset
@@ -301,8 +271,6 @@ class SpendLedger:
         out.update({f"model_{k}": getattr(self.model, k) for k in self.MODEL if hasattr(self.model, k)})
         if self.asset is not None and hasattr(self.model, "spent"):  # the marketplace model's spend in USD (listings)
             out["model_usd"] = self.model.spent / 10 ** self.asset[0] * self.asset[1]
-        if (gate := getattr(self.model, "gate", None)) is not None:  # the agent's mech request still to settle
-            out["gate_pending_floor"] = gate.pending_floor
         return out
 
     def restore(self, state: dict) -> None:
@@ -313,8 +281,6 @@ class SpendLedger:
         for k in self.MODEL:
             if f"model_{k}" in state and hasattr(self.model, k):
                 setattr(self.model, k, state[f"model_{k}"])
-        if (gate := getattr(self.model, "gate", None)) is not None and "gate_pending_floor" in state:
-            gate.pending_floor = state["gate_pending_floor"]
 
 
 def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict):

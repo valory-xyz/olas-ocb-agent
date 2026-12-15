@@ -4,6 +4,10 @@ A Quint model of the broker's session policy, spend across crashes and `--resume
 the facilitator and Connect (`MarketplaceGate`), the deadline of a broker call against the shell's, and the turn's
 step limit.
 
+The agent no longer has the facilitator backend or `MarketplaceGate`: every model call is a mech request through
+Connect, so the shipped design is the `one_payer` module. The gate's modules and findings (F5, A1) are kept as a
+record of that design.
+
 ## How to run
 
 Quint 0.33, default (Rust) backend.

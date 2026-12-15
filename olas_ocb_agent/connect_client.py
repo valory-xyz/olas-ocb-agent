@@ -139,10 +139,14 @@ class ConnectClient:
         self.initialize()
         return self._rpc("tools/list", {})["tools"]
 
-    def call_tool_raw(self, name: str, arguments: dict) -> dict:
-        """Return the MCP CallToolResult as-is (content, isError, structuredContent)."""
+    def call_tool_raw(self, name: str, arguments: dict, meta: dict | None = None) -> dict:
+        """Return the MCP CallToolResult as-is (content, isError, structuredContent). meta goes in the request's
+        `_meta`, outside the tool's arguments (the `pearl` CLI's reason for the broker)."""
         self.initialize()
-        return self._rpc("tools/call", {"name": name, "arguments": arguments})
+        params = {"name": name, "arguments": arguments}
+        if meta:
+            params["_meta"] = meta
+        return self._rpc("tools/call", params)
 
     def call_tool(self, name: str, arguments: dict | None = None):
         """Call a tool and decode its result; raise ConnectError if the tool reports an error."""

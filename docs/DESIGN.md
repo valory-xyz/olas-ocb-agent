@@ -12,9 +12,6 @@ exist, the stopgap goes (the code is in `olas_ocb_agent/interim/`):
 
 | Upstream change | What it replaces here |
 |---|---|
-| chat models served as marketplace mechs (chat-completion tools), reachable through Connect | `FacilitatorModel`, the interim default model |
-| every off-chain request, model calls included, paid through Connect, so Connect is the only payer per Safe | `MarketplaceGate` (nothing collides with a single payer) |
-| the facilitator's mechs as full marketplace mechs (published metadata and tools, the standard off-chain request path) | the facilitator's payment-asset table, and its separate pre-deposit |
 | scoped per-session tokens in Connect, with caps Connect enforces | the broker's role as the only place session caps live |
 | transaction simulation, a structured intent check, and chain read/decode tools inside Connect | the fallback list of read-only tools, and the gap in ERC-20 amounts |
 | skill docs that match Connect's real tool schemas | nothing; fewer calls with unknown parameters for the `pearl` CLI to refuse |
@@ -104,27 +101,17 @@ and the observation says so.
 | Limits | steps per turn, cost per session, a model budget in the mech's payment units | runaway loops and runaway spend |
 | Context | Connect's brief (`AGENTS.md`), a skills index (name, description, path; read on demand), the harness rules | the model learns Connect from Connect's own docs, without loading every skill |
 
-## Models (`model.py`; interim: `interim/facilitator.py`, `interim/marketplace_gate.py`)
+## Models (`model.py`)
 
-- **`MechModel`, the target default:** each completion is bought from a marketplace mech through Connect's
+- **`MechModel`, the default:** `mech:chat`, the chat mech of the Safe's chain (the one Pearl Connect launches the
+  agent with). Each completion is bought from a marketplace mech through Connect's
   off-chain flow (`mech_request` with `legacy_on_chain=false`: a signed digest drawing on the prepaid balance; no
   transaction, no API key). The prompt is the messages list as JSON. The session has a model budget in the payment
   token's base units, and each request's `max_payment` is capped at what remains, so the mech refuses before
   payment rather than overspending. Pending request ids are resumed with `mech_result`, never resent. Model calls go
   from the harness to Connect directly, not through the broker: the user sets a budget instead of approving every
-  completion.
-- **`FacilitatorModel`, the interim default:** the marketplace has no general chat mechs yet; the only usable
-  models are Gemini 2.5 and 2.0 behind the mech facilitator's `/mech/chat` route, at $0.001 per call on Gnosis,
-  Base, Polygon and Optimism. The agent signs those requests through Connect's `sign_message` (a byte-for-byte port
-  of Pearl's agents' signing, tested against the same vectors), so it never holds a key. A pre-deposit is sent by
-  the Safe, only up to the session's `--facilitator-deposit` allowance. Retries replay the same signed body, so a
-  call is never charged twice.
-- **`MarketplaceGate`:** the facilitator and the agent's own mech requests share one marketplace nonce per Safe. A
-  request signed at a nonce the facilitator still holds makes its settlement fail, and the facilitator pauses the
-  Safe (this happened in live use; in simulation, every ungated session pauses within about half an hour). The gate
-  serialises the two paths within the process. The real fix is one payer: every request through Connect, with
-  the models offered as full chat mechs. Then `FacilitatorModel` and `MarketplaceGate` (about 540 of the
-  agent's 4,280 lines) are deleted and only `MechModel` remains.
+  completion. The chat mech refuses a prompt over 100,000 bytes (and still charges for it), so a mech model
+  compacts the history at a smaller context (80,000 characters of serialized prompt) than other backends (400,000).
 - **`LitellmModel`:** bring-your-own-key, with token streaming. **`ScriptedModel`:** tests and oracle runs.
 
 ## Connect access (`broker.py`, `pearl_cli.py`, `workspace.py`)
@@ -208,7 +195,7 @@ The policy sits in front of Connect's guardrail, never instead of it.
   (rule `negative-amount`), and so is a non-integer one or one of 2**256 or more (`bad-amount`), so counted spend
   only ever grows. The spend is
   saved the moment it is counted, so `--resume` continues it and a crash can't reset it.
-- **One deadline per broker call**: an `ask` approval is refused (`approval-timeout`), and the gate gives up, 10 minutes after the
+- **One deadline per broker call**: an `ask` approval is refused (`approval-timeout`) 10 minutes after the
   call arrives; meanwhile the shell command doesn't time out, so the agent never sees a timeout for a call that is
   then sent. A killed command's pending calls are refused.
 - **Retries** with an already-approved `request_id` and identical arguments pass without a new prompt or spend,
@@ -229,8 +216,6 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 |---|---|---|
 | ERC-20 amounts aren't capped by the broker (only native value is priced); models do mis-encode amounts | agent Safe isolation | an intent check in Connect |
 | Connect's `auto_deposit` top-ups aren't counted by the broker or the model budget | they stay in the agent's Safe and prepaid balance | scoped caps in Connect |
-| The facilitator pre-deposit bypasses the broker's prompt and caps, and is native-only (works on Gnosis only) | the `--facilitator-deposit` allowance, default 0; each deposit is shown on screen, saved at once and listed in `/cost` | facilitator mechs as full marketplace mechs |
-| The nonce gate protects one process, not several on the same Safe | running one agent process per Safe | one payer through Connect |
 | Connect flags no tool read-only | a fallback list of five read-only tools | `readOnlyHint` in Connect |
 | The guardrail ships as `unrestricted` | the broker's policy | the whitelist default, measured in OnchainBench |
 
@@ -249,8 +234,8 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 
 ## Size and dependencies
 
-About 4,280 lines (`wc -l $(find olas_ocb_agent -name '*.py')`), of which about 580 are interim: everything in
+About 3,770 lines (`wc -l $(find olas_ocb_agent -name '*.py')`), of which a few are interim: everything in
 `olas_ocb_agent/interim/` goes away once Connect or the mech marketplace does the job itself, and its README maps
-each module to the change that removes it and what replaces it. Standard library only, apart from the optional extras:
-`litellm` (bring-your-own-key) and `eth-abi`/`eth-utils` (the interim facilitator backend). A Quint model of the
+each module to the change that removes it and what replaces it. Standard library only, apart from the optional
+`litellm` extra (bring-your-own-key). A Quint model of the
 policy, spend across crashes and the marketplace nonce is in [../quint/](../quint/README.md).

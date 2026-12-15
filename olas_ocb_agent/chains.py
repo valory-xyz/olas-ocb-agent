@@ -6,7 +6,9 @@
 - **Any other EVM chain** works once the user supplies its native token's USD price
   (`--native-usd <chain>=<price>`); without one, value calls there are refused with that instruction.
 - **Mech payment assets** come from the mech itself (Connect's `mech_tools` reports `payment_token`), so
-  every mech request names its mech. The facilitator's own assets are interim (`interim/facilitator_assets.py`).
+  every mech request names its mech.
+- **Chat mechs** are the ones Pearl Connect ships, one per chain: `mech:chat` with no address uses the session
+  chain's.
 - **Prices are rough** and only make USD session caps comparable across chains. They're a stopgap,
   to be replaced by caps that Connect enforces itself on scoped per-session tokens. A supported-chains list
   published by Connect would replace this table.
@@ -37,6 +39,18 @@ OLAS_EVM_CHAINS: dict[str, ChainInfo] = {
     "celo": ChainInfo("CELO", 0.5),
     "mode": ChainInfo("ETH", 3000.0),
     "robinhood": ChainInfo("ETH", 3000.0),
+}
+
+# The chat mech per chain, as Pearl Connect launches the agent with it (`--model mech:chat@<mech>`)
+CHAT_MECHS: dict[str, str] = {
+    "gnosis": "0x4a8A3FA1cde489DFec96F8442d65e9526ec3405c",
+    "polygon": "0x364b8238C7d9a05e0F68F87cfF364b6aBD926fEc",
+    "robinhood": "0xd3f392C8384cAa4D2864ACba826374337d43a100",
+    "base": "0x195Fe9d745a92deE64C9Bf75EFDc7779EB7a5C91",
+    "optimism": "0x8122Dcd1E271d0F793827D13410333852DBB9dAb",
+    "arbitrum": "0x1b20f98fa6c125B49269597063bBB0f0550Fa5b6",
+    "celo": "0x8F73F6325279c02db659012304D3f30256A2DE1f",
+    "ethereum": "0xE6Cd08295a2a99d63C983619a074BE80217C1429",
 }
 
 # Tokens counted at $1 when a mech is paid in them (matched on the on-chain `symbol()`).

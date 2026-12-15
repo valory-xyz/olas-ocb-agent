@@ -5,10 +5,8 @@ import pytest
 from mock_connect.server import DEAR_MECH, PRED_MECH, USDC, MockConnect, MockState, chain_profile
 
 from olas_ocb_agent import cli
-from olas_ocb_agent.chains import OLAS_EVM_CHAINS, native_usd, parse_prices
+from olas_ocb_agent.chains import CHAT_MECHS, OLAS_EVM_CHAINS, native_usd, parse_prices
 from olas_ocb_agent.connect_client import ConnectClient
-from olas_ocb_agent.interim.facilitator import make as make_facilitator
-from olas_ocb_agent.interim.facilitator_assets import facilitator_asset
 from olas_ocb_agent.model import ScriptedModel
 from olas_ocb_agent.policy import Policy
 from olas_ocb_agent.runtime import _decode_symbol, build, mech_asset_lookup
@@ -30,8 +28,6 @@ def test_chain_data_and_overrides():
     }
     assert native_usd("gnosis") == 1.0 and native_usd("nope") is None
     assert native_usd("nope", {"nope": 2.5}) == 2.5 and native_usd("base", {"base": 1.0}) == 1.0
-    assert facilitator_asset("gnosis") == (18, 1.0) and facilitator_asset("base") == (6, 1.0)
-    assert facilitator_asset("ethereum") is None and facilitator_asset("nope") is None
     assert parse_prices(["a=1.5", " b = 2"]) == {"a": 1.5, "b": 2.0} and parse_prices(None) == {}
     with pytest.raises(ValueError):
         parse_prices(["no-equals"])
@@ -79,12 +75,9 @@ def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
     assert _decode_symbol("0x" + b"WXDAI".hex().ljust(64, "0")) == "WXDAI"  # bytes32-style symbol
 
 
-def test_model_budget_needs_a_known_asset_and_facilitator_chain(connect_ws, mock):
+def test_model_budget_needs_a_known_asset(connect_ws, mock):
     with pytest.raises(ValueError, match="isn't known"):
-        build(connect_ws, model="facilitator:gemini-2.5-flash@ethereum", approval="auto", sandbox="none")
-    with pytest.raises(ValueError, match="no chain for the facilitator"):
-        make_facilitator(ConnectClient(mock.url, mock.token), "gemini-2.5-flash", default_chain=None)
-    assert make_facilitator(ConnectClient(mock.url, mock.token), "m", default_chain="base").chain == "base"
+        build(connect_ws, model="mech:other", approval="auto", sandbox="none")  # no mech named: no asset
     rt = build(connect_ws, model="mech:chat@" + PRED_MECH, approval="auto", sandbox="none", model_budget=0.05)
     try:
         assert rt.agent.model.budget == 5 * 10**16  # the mech reports native on gnosis
@@ -93,6 +86,23 @@ def test_model_budget_needs_a_known_asset_and_facilitator_chain(connect_ws, mock
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", native_prices={"x": 3.0})
     assert rt.policy.native_prices == {"x": 3.0}
     rt.close()
+
+
+def test_mech_chat_without_an_address_uses_the_chains_chat_mech(connect_ws, mock):
+    assert CHAT_MECHS["gnosis"] == "0x4a8A3FA1cde489DFec96F8442d65e9526ec3405c"  # as Pearl Connect launches it
+    rt = build(connect_ws, model="mech:chat", approval="auto", sandbox="none", model_budget=None)
+    try:
+        assert (rt.agent.model.tool, rt.agent.model.priority_mech) == ("chat", CHAT_MECHS["gnosis"])
+    finally:
+        rt.close()
+
+
+def test_mech_chat_on_a_chain_without_a_chat_mech_says_what_to_pass(connect_ws, mock, monkeypatch):
+    from olas_ocb_agent import runtime
+
+    monkeypatch.setattr(runtime, "CHAT_MECHS", {})  # the session's chain (gnosis) has none
+    with pytest.raises(ValueError, match=r"^no chat mech on gnosis; pass --model mech:chat@<address>$"):
+        build(connect_ws, model="mech:chat", approval="auto", sandbox="none")
 
 
 def test_cli_accepts_native_prices(connect_ws, mock, monkeypatch):

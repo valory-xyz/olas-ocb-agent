@@ -167,15 +167,14 @@ def test_an_approved_retry_after_a_resume_is_not_new_spend(connect_ws, mock):
     rt.close()
 
 
-def test_broker_catch_all_turns_gate_errors_into_refusals(connect_ws, mock):
+def test_broker_catch_all_turns_errors_into_refusals(connect_ws, mock, monkeypatch):
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
     try:
 
-        class Boom:
-            def before_agent_mech_request(self, deadline=None):
-                raise RuntimeError("gate timed out")
+        def boom(name, args):
+            raise RuntimeError("upstream crashed")
 
-        rt.broker.gate = Boom()
+        monkeypatch.setattr(rt.broker.upstream, "call_tool_raw", boom)
         from mock_connect.server import PRED_MECH
 
         args = {"prompt": "q", "tool": "prediction-online", "max_payment": 10**16, "priority_mech": PRED_MECH}
@@ -186,7 +185,7 @@ def test_broker_catch_all_turns_gate_errors_into_refusals(connect_ws, mock):
             "params": {"name": "mech_request", "arguments": args},
         }
         r = _req(rt.broker.url, rt.broker.token, "POST", body)[1]["result"]
-        assert r["isError"] and "gate timed out" in r["content"][0]["text"]
+        assert r["isError"] and "upstream crashed" in r["content"][0]["text"]
     finally:
         rt.close()
 
@@ -198,16 +197,12 @@ def test_make_model_errors_and_kinds(mock):
     up = ConnectClient(mock.url, mock.token)
     with pytest.raises(ValueError, match="mech model needs"):
         make_model("mech:chat", None)
-    with pytest.raises(ValueError, match="facilitator model needs"):
-        make_model("facilitator:gemini-2.5-flash", None)
     with pytest.raises(ValueError, match="unknown model spec"):
-        make_model("weird:x", up)
+        make_model("facilitator:gemini-2.5-flash", up)  # removed: the chat mech serves the default model
     assert make_model("litellm:openrouter/x?tools=1&provider=fireworks", None).tools is True
-    assert make_model("mech:chat@0xabc", up).priority_mech == "0xabc"
-    assert make_model("facilitator:gemini-2.5-flash@base", up, model_budget=5).budget == 5
-    for spec in ("mech:chat?reasoning_effort=high", "facilitator:gemini-2.5-flash?reasoning_effort=low"):
-        with pytest.raises(ValueError, match="reasoning_effort is for a litellm: model"):
-            make_model(spec, up)
+    assert make_model("mech:chat@0xabc", up, model_budget=5).priority_mech == "0xabc"
+    with pytest.raises(ValueError, match="reasoning_effort is for a litellm: model"):
+        make_model("mech:chat?reasoning_effort=high", up)
 
 
 def test_build_budget_conversion_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
@@ -217,10 +212,7 @@ def test_build_budget_conversion_resume_and_wallet_failure(connect_ws, mock, mon
     assert rt.agent.model.budget == 5 * 10**16  # $0.05 on gnosis: native xDAI at $1, 18 decimals
     rt.close()
     with pytest.raises(ValueError, match="payment asset"):  # no mech named: its asset can't be known
-        build(connect_ws, model="mech:chat", approval="auto", sandbox="none")
-    rt = build(connect_ws, model="facilitator:gemini-2.5-flash@base", approval="auto", sandbox="none")
-    assert rt.agent.model.budget == 50_000  # base: a 6-dp stablecoin
-    rt.close()
+        build(connect_ws, model="mech:other", approval="auto", sandbox="none")
     sess = build(connect_ws, model=ScriptedModel(["hi"]), approval="auto", sandbox="none")
     sess.policy.spent_mech, sess.policy.value_calls = 0.4, 3  # spend from the broker during the session
     sess.agent.model.spent = 7  # a model with its own budget
@@ -331,28 +323,6 @@ def test_calls_of_a_killed_command_are_not_sent(connect_ws, mock):
         code, out = _req(base + "/safe-transaction", tok, "POST", tx)
         assert code == 400 and out["detail"] == KILLED
         assert not [e for e in mock.s.ledger if e.get("kind") == "tx"]  # nothing reached Connect
-
-        released = []
-
-        class Gate:
-            def before_agent_mech_request(self, deadline=None):
-                pass
-
-            def after_agent_mech_request(self, sent):
-                released.append(sent)
-
-        from mock_connect.server import PRED_MECH
-
-        rt.broker.gate = Gate()
-        args = {"prompt": "q", "tool": "prediction-online", "max_payment": 10**16, "priority_mech": PRED_MECH}
-        body = {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": "mech_request", "arguments": args},
-        }
-        r = _req(rt.broker.url, tok, "POST", body)[1]["result"]
-        assert r["content"][0]["text"] == KILLED and released == [False]  # the gate is released, nothing sent
     finally:
         rt.close()
 
@@ -457,7 +427,7 @@ def test_the_agent_reports_its_package_version_to_connect(connect_ws, mock, monk
     from olas_ocb_agent import __version__
 
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
-    assert re.search(r'^version = "(.+)"$', pyproject, re.M).group(1) == __version__ == "0.1.1"
+    assert re.search(r'^version = "(.+)"$', pyproject, re.M).group(1) == __version__ == "0.1.2"
     seen = []
     real = ConnectClient._rpc
 
@@ -479,33 +449,70 @@ def test_the_agent_reports_its_package_version_to_connect(connect_ws, mock, monk
         rt.close()
 
 
-def test_the_gates_pending_floor_survives_a_restart(connect_ws, mock):
-    """The pending floor survives a restart: the floor is saved when the agent's mech request is sent, and --resume restores it, so the
-    facilitator doesn't sign the slot Connect's pending request holds."""
+def test_pearl_cli_json_args_hints_and_unknown_tool(connect_ws, mock, monkeypatch, capsys):
+    from olas_ocb_agent import pearl_cli
 
-    class Info:
-        on_chain_nonce, next_nonce = 4, 4
+    monkeypatch.chdir(connect_ws)
+    assert pearl_cli.main(["mech_tools", json.dumps({"chain": "gnosis"})]) == 0
+    assert pearl_cli.main(["mech_request", "prompt=q", "tool=t", "mech=0x1"]) == 1
+    assert "did you mean priority_mech" in capsys.readouterr().err
+    assert pearl_cli.main(["mech_request", "prompt=q", "zzz=1", "tool=t"]) == 1  # unknown key with no hint
+    assert pearl_cli.main(["safe_transaction", "value=1"]) == 1
+    assert "needs: chain, target" in capsys.readouterr().err
+    assert pearl_cli.main(["no_such_tool"]) == 2
 
-    class FacilitatorModel(ScriptedModel):  # stands in for the facilitator backend: build() gives it the gate
-        spent = deposited = 0
 
-        def info(self):
-            return Info()
+def test_pearl_sends_exactly_the_preflighted_payload(connect_ws, mock, monkeypatch, capsys, tmp_path):
+    from mock_connect.server import EOA
 
-    rt = build(connect_ws, model=FacilitatorModel([]), approval="auto", sandbox="none")
-    gate = rt.broker.gate
-    assert gate is not None and rt.agent.model.gate is gate
-    gate.before_agent_mech_request()
-    gate.after_agent_mech_request(sent=True)  # the agent's mech request went out at nonce 4
-    assert gate.pending_floor == 5
-    sid = rt.agent.session.id
-    rt.close()  # the process "crashes": no command end, no model reply
-    rt = build(connect_ws, model=FacilitatorModel([]), approval="auto", sandbox="none", resume=sid)
-    assert rt.broker.gate.pending_floor == 5  # restored: the next model call waits for that request to settle
-    rt.close()
-    rt = build(connect_ws, model=FacilitatorModel([]), approval="auto", sandbox="none")
-    assert rt.broker.gate.pending_floor is None  # a new session starts with none
-    rt.close()
+    from olas_ocb_agent import pearl_cli
+
+    monkeypatch.chdir(connect_ws)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    data = "0xa9059cbb" + EOA[2:].rjust(64, "0") + hex(5)[2:].rjust(64, "0")
+    usdc = "0x2a22f9c3b484c3629090feed35f17ff8f88f76f0"
+    assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={usdc}", f"data={data}"]) == 0
+    pid = capsys.readouterr().err.split("payload_id: ")[1].split()[0]
+    sent = lambda: [e for e in mock.s.ledger if e.get("kind") == "tx"]  # noqa: E731
+    assert len(pid) == 64  # the full sha256 of the checked call
+    bads = (["--payload", pid, "data=0x00"], ["--payload", "0" * 64], ["--payload", "../x"], ["--payload", pid[:16]])
+    for bad in bads:
+        assert pearl_cli.main(["safe_transaction", *bad]) == 1  # differs, unknown, not an id: refused
+    assert "data differ from preflighted payload" in capsys.readouterr().err and sent() == []
+    assert pearl_cli.main(["send_transaction", "--payload", pid]) == 1  # only for the safe call it checked
+    stored = tmp_path / "cache" / "pearl-payloads" / f"{pid}.json"
+    if os.name != "nt":  # POSIX modes: the store is the user's alone
+        assert stored.parent.stat().st_mode & 0o777 == 0o700
+    good = stored.read_text()
+    stored.write_text(good.replace(EOA[2:], "1" * 40))  # changed since the preflight: no longer its id
+    assert pearl_cli.main(["safe_transaction", "--payload", pid]) == 1 and sent() == []
+    stored.write_text(good)
+    assert pearl_cli.main(["safe_transaction", "--payload", pid, "chain=gnosis", "request_id=r1"]) == 0
+    assert [(e["to"], e["data"]) for e in sent()] == [(usdc, data)]  # exactly the bytes the preflight checked
+    assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={usdc}", "via_safe=false"]) == 0
+    assert "payload_id" not in capsys.readouterr().err  # an EOA check: no safe payload to send
+    from mock_connect.server import SAFE
+
+    assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={SAFE}"]) == 0  # a self-call: refused
+    out, err = capsys.readouterr()
+    assert '"permitted": false' in out and "payload_id" not in err  # nothing offered to send
+    monkeypatch.delenv("XDG_CACHE_HOME")  # outside a session: the user's own ~/.cache, not a shared temp dir
+    assert pearl_cli._payload_dir() == pearl_cli.Path.home() / ".cache" / "pearl-payloads"
+    from olas_ocb_agent.workspace import Workspace, build_system_prompt
+
+    assert "pearl safe_transaction --payload <payload_id>" in build_system_prompt(Workspace.open(connect_ws), "x", 1)
+
+
+def test_broker_get_requires_token(connect_ws, mock):
+    import urllib.error
+
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    try:
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(rt.broker.url.removesuffix("/mcp/") + "/wallet", timeout=5)
+        assert e.value.code == 401
+    finally:
+        rt.close()
 
 
 def test_a_sandbox_refusal_starts_no_broker_and_writes_no_shim(connect_ws, mock, monkeypatch):
