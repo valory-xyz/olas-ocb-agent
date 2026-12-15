@@ -487,6 +487,11 @@ def test_pearl_sends_exactly_the_preflighted_payload(connect_ws, mock, monkeypat
     assert [(e["to"], e["data"]) for e in sent()] == [(usdc, data)]  # exactly the bytes the preflight checked
     assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={usdc}", "via_safe=false"]) == 0
     assert "payload_id" not in capsys.readouterr().err  # an EOA check: no safe payload to send
+    from mock_connect.server import SAFE
+
+    assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={SAFE}"]) == 0  # a self-call: refused
+    out, err = capsys.readouterr()
+    assert '"permitted": false' in out and "payload_id" not in err  # nothing offered to send
     from olas_ocb_agent.workspace import Workspace, build_system_prompt
 
     assert "pearl safe_transaction --payload <payload_id>" in build_system_prompt(Workspace.open(connect_ws), "x", 1)

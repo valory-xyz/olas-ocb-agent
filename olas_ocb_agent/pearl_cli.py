@@ -170,7 +170,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {text}", file=sys.stderr)
             return 1
         print(text)
-        if cmd == "preflight_transaction" and args.get("via_safe", True) is not False:
+        permitted = isinstance(value, dict) and value.get("permitted") is True  # a refused call: nothing to send
+        if cmd == "preflight_transaction" and permitted and args.get("via_safe", True) is not False:
             pid = save_payload(args)
             print(f"payload_id: {pid} (send exactly it: pearl safe_transaction --payload {pid})", file=sys.stderr)
         return 0
