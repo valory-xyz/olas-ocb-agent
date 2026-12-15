@@ -198,6 +198,10 @@ anything a person at a terminal can: research, write and run code, manage files{
   stdin is /dev/null, so use non-interactive flags (-y, --yes). Timeout: {timeout}s per command.
   Long outputs are truncated: narrow them with head, tail, grep or jq.
 - To create or edit files, use heredocs, python or sed. Read a file before you change it.
+- If a step fails, retry it at most once, changing what caused the failure; then report it. Don't sleep or poll
+  for long (no sleep over a few seconds, no long wait loops).
+- A refusal, by the user, the broker's policy or Connect, is final: don't retry the call or route around it
+  (another tool, another account, split amounts). Tell the user what was refused.
 
 ## Environment
 - OS: {os}. Working directory: {cwd}. Sandbox: {sandbox}.

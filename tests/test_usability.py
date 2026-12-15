@@ -397,6 +397,13 @@ def test_cost_report_with_no_caps(tmp_path):
 # ---- the brief in a plain folder ------------------------------------------------------------------------------
 
 
+def test_the_brief_sets_retry_sleep_and_refusal_rules(tmp_path):
+    prompt = " ".join(build_system_prompt(Workspace.open(tmp_path), sandbox.SEATBELT, 120).split())
+    assert "retry it at most once" in prompt and "Don't sleep or poll for long" in prompt
+    assert "A refusal, by the user, the broker's policy or Connect, is final" in prompt
+    assert "don't retry the call or route around it" in prompt
+
+
 def test_the_brief_states_the_safety_defaults(tmp_path, connect_ws):
     prompt = " ".join(build_system_prompt(Workspace.open(connect_ws), sandbox.SEATBELT, 120).split())
     assert "The OS sandbox fails closed" in prompt and "--sandbox none" in prompt
