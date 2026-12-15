@@ -1,6 +1,7 @@
 """connect_client, broker, runtime and workspace edges, against the mock Connect server."""
 
 import json
+import os
 import urllib.request
 
 import pytest
@@ -509,7 +510,8 @@ def test_the_gates_pending_floor_survives_a_restart(connect_ws, mock):
 
 def test_resume_refreshes_the_system_prompt(connect_ws, mock):
     """A resumed session gets today's prompt: the sandbox actually in place and the brief as edited since."""
-    rt = build(connect_ws, model=ScriptedModel(["hello"]), approval="auto", sandbox="auto")
+    first = "none" if os.name == "nt" else "auto"  # native Windows has no sandbox: auto refuses to start there
+    rt = build(connect_ws, model=ScriptedModel(["hello"]), approval="auto", sandbox=first)
     rt.agent.send("hi")
     sid, old = rt.agent.session.id, rt.agent.messages[0]["content"]
     rt.close()

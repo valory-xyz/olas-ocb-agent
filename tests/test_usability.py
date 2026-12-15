@@ -327,6 +327,27 @@ def test_simple_mistakes_print_one_line_not_a_traceback(tmp_path, monkeypatch, c
         build(tmp_path, model=ScriptedModel([]), sandbox="none", resume="nope")
 
 
+def test_sandbox_auto_refuses_to_start_on_linux_without_bubblewrap(tmp_path, monkeypatch, capsys):
+    """The CLI's default --sandbox auto fails closed: one line on stderr in text mode, the JSON error report in
+    --output json (as a benchmark reads it), never a traceback. An explicit --sandbox none still runs."""
+    monkeypatch.setattr(sandbox.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: None)  # bwrap not installed
+    real = cli.build
+    monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])}))
+    d = ["--dir", str(tmp_path), "--model", "litellm:x", "-p", "hi"]
+    assert cli.main(d) == 2  # --sandbox auto is the default
+    err = capsys.readouterr().err.strip()
+    assert err == f"ocb-agent: error: {sandbox.unavailable_message()}" and "\n" not in err
+    assert "install bubblewrap" in err and "--sandbox none" in err and "Traceback" not in err
+    assert cli.main([*d, "--sandbox", "auto", "--output", "json"]) == 1
+    out, err = capsys.readouterr()
+    report = json.loads(out.strip().splitlines()[-1])
+    assert report["error"] == "harness" and "bubblewrap (bwrap) is not installed" in report["error_detail"]
+    assert "Traceback" not in err
+    assert cli.main([*d, "--sandbox", "none"]) == 0  # the explicit opt-out still runs
+    assert "sandbox: no sandbox (requested)" in capsys.readouterr().out
+
+
 def test_list_sessions_and_the_recap_on_resume(tmp_path, monkeypatch, capsys):
     d = ["--dir", str(tmp_path), "--sandbox", "none", "--model", "litellm:x"]
     assert cli.main([*d, "--list-sessions"]) == 0 and "no saved sessions" in capsys.readouterr().out
