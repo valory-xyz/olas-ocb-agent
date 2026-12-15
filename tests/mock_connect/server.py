@@ -19,8 +19,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from olas_ocb_agent.chains import NATIVE, OLAS_EVM_CHAINS
-from olas_ocb_agent.interim.facilitator_assets import FACILITATOR_ASSET
+from olas_ocb_agent.chains import OLAS_EVM_CHAINS
 
 CHAIN = "gnosis"  # the default chain; MockState(chain=...) runs the mock as any chain in chains.py
 SAFE = "0x5afe5afe5afe5afe5afe5afe5afe5afe5afe0001"
@@ -61,9 +60,8 @@ def chain_profile(chain: str = CHAIN) -> ChainProfile:
     info = OLAS_EVM_CHAINS[chain]
     raw = 10**16 / info.native_usd  # wei worth $0.01
     magnitude = 10 ** (len(str(int(raw))) - 1)
-    return ChainProfile(
-        chain, info.native_symbol, max(1, round(raw / magnitude)) * magnitude, FACILITATOR_ASSET.get(chain) == NATIVE
-    )
+    # mechs are paid in xDAI on Gnosis, in USDC elsewhere (as the chat mechs are)
+    return ChainProfile(chain, info.native_symbol, max(1, round(raw / magnitude)) * magnitude, chain == "gnosis")
 
 
 def p_yes_for(question: str) -> float:
@@ -85,8 +83,8 @@ class MockState:
     drop_first_response: set = field(default_factory=set)  # tool names whose first success "times out"
     dropped: set = field(default_factory=set)
     llm_backend: object = None  # callable(messages or prompt) -> str, for the 'chat' mech
-    rpc_url: str = ""  # set to the mock's own /rpc (token decimals and symbol); the mock facilitator replaces it
-    # The safe's mech-marketplace nonce (mapNonces), shared by every mech and by the facilitator.
+    rpc_url: str = ""  # set to the mock's own /rpc (token decimals and symbol)
+    # The safe's mech-marketplace nonce (mapNonces), shared by every mech.
     market_nonce: int = 0
     connect_settle_delay: float | None = None  # None: Connect's mech requests don't touch the nonce (legacy)
     connect_settle_failures: int = 0

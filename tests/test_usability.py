@@ -1,6 +1,6 @@
 """What the user sees and controls. Readable approvals and /cost, refusals on screen, nobody-answered vs
-declined, resume recaps and session listings, one-line errors, the facilitator pre-deposit in the open, the kept
-tail of a cut reply, the brief protected in plain folders, and ~/.operate and the user's caches closed as a whole."""
+declined, resume recaps and session listings, one-line errors, the kept tail of a cut reply, the brief protected in
+plain folders, and ~/.operate and the user's caches closed as a whole."""
 
 import json
 import os
@@ -12,15 +12,12 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from mock_connect.facilitator import RATE, MockFacilitator
 from mock_connect.server import USDC
 
 from olas_ocb_agent import __version__, cli, sandbox
 from olas_ocb_agent.agent import COST_LIMIT, Agent, AgentConfig, Session, count_turns
 from olas_ocb_agent.chains import fmt_amount, fmt_usd, native_symbol, parse_prices
 from olas_ocb_agent.connect_client import ConnectClient
-from olas_ocb_agent.interim.facilitator import FacilitatorModel
-from olas_ocb_agent.interim.facilitator_assets import facilitator_symbol
 from olas_ocb_agent.model import LitellmModel, ModelError, ScriptedModel
 from olas_ocb_agent.policy import Policy, SessionCaps, summarize
 from olas_ocb_agent.runtime import SessionNotFound, build, list_sessions, session_started, token_lookup
@@ -115,7 +112,6 @@ def test_amounts_read_like_money():
     assert fmt_amount(0, 18, "ETH") == "0 ETH" and fmt_amount(2**256 - 1, 0, "X").startswith("1157920892373161954")
     assert fmt_usd(0.001) == "$0.0010" and fmt_usd(1e-9) == "<$0.0001" and fmt_usd(-0.5) == "-$0.50"
     assert native_symbol("gnosis") == "xDAI" and native_symbol("mychain") == "native"
-    assert facilitator_symbol("gnosis") == "xDAI" and facilitator_symbol("base") == "USDC"
     with pytest.raises(ValueError, match=r"like gnosis=1\.0"):
         parse_prices(["gnosis=cheap"])
 
@@ -164,54 +160,6 @@ def test_token_lookup_reads_decimals_and_symbol_through_the_chain_rpc(mock):
     assert look("gnosis", "0x" + "99" * 20) is None and token_lookup({})("gnosis", USDC) is None
 
 
-# ---- the facilitator pre-deposit, in the open -----------------------------------------------------------------
-
-
-@pytest.fixture
-def facilitator(connect_ws, mock):
-    f = MockFacilitator(mock.s, backend=lambda req: "DONE: answered")
-    yield f
-    f.stop()
-
-
-def test_the_pre_deposit_is_saved_at_once_announced_and_in_cost(connect_ws, mock, facilitator, monkeypatch):
-    rt = build(
-        connect_ws, model="facilitator:gemini-2.5-flash@gnosis", approval="auto", sandbox="none", max_deposit=3 * RATE
-    )
-    try:
-        m = rt.agent.model
-        assert isinstance(m, FacilitatorModel) and m.on_deposit == rt.agent._save_state
-        m.base = facilitator.url
-        saved, logs = [], []
-        real = rt.agent._save_state
-        monkeypatch.setattr(m, "on_deposit", lambda: (saved.append(m.deposited), real()))
-        m.log = logs.append
-        assert rt.agent.send("hi") == "DONE: answered"
-        assert saved == [3 * RATE]  # saved inside the deposit, before the model call it pays for
-        assert any("moved 0.003 xDAI (about $0.0030) from the safe" in s and "allowance used" in s for s in logs)
-        report = cli.cost_report(rt)
-        assert "facilitator pre-deposit: 0.003 xDAI (about $0.0030) moved from the safe" in report
-        assert "model: 1 call, 0.001 xDAI (about $0.0010) paid to the marketplace, of a 0.05 xDAI" in report
-        _, state = Session(rt.agent.session.path).replay()
-        assert state["model_deposited"] == 3 * RATE and state["model_usd"] == pytest.approx(0.001)
-    finally:
-        rt.close()
-
-
-def test_the_first_runs_low_deposit_error_says_what_to_run(connect_ws, mock, facilitator):
-    fm = FacilitatorModel(ConnectClient(mock.url, mock.token), chain="gnosis", base_url=facilitator.url)
-    with pytest.raises(ModelError) as e:
-        fm.query([{"role": "user", "content": "hi"}])
-    msg = str(e.value)
-    assert "pre-deposit too low" in msg and "--facilitator-deposit is 0, the default" in msg
-    assert f"--facilitator-deposit {50 * RATE} " in msg and "0.05 xDAI" in msg and "--model litellm:" in msg
-    fm.max_deposit = fm.deposited = 1  # an allowance that is used up
-    with pytest.raises(ModelError, match=r"allowance .* is used up"):
-        fm.query([{"role": "user", "content": "hi"}])
-    fm.asset = None  # a chain the table doesn't know
-    assert fm.amount(5) == "5 base units of the payment asset"
-
-
 # ---- the CLI ---------------------------------------------------------------------------------------------------
 
 
@@ -227,7 +175,7 @@ def test_help_shows_the_defaults_and_explains_approval_and_sandbox(monkeypatch, 
         cli.main(["--help"])
     out = capsys.readouterr().out
     assert e.value.code == 0
-    assert "(default: facilitator:gemini-2.5-pro;" in out and "default: 0.05)" in out  # --model, --model-budget
+    assert "(default: mech:chat," in out and "default: 0.05)" in out  # --model, --model-budget
     assert "ask = prompt for each one (default); auto = allow them within the session caps; deny =" in out
     assert "auto = Seatbelt on macOS, bubblewrap on Linux" in out and "none = no sandbox" in out
     assert "a launcher such as Pearl passes one for each skill it ships" in out  # --trusted-skill-hash
@@ -280,13 +228,10 @@ def test_a_provider_error_in_a_text_turn_is_one_line_not_a_traceback(tmp_path, m
 
 def test_the_default_model_without_connect_says_it_needs_a_connect_workspace(tmp_path, capsys):
     d = ["--dir", str(tmp_path), "--sandbox", "none"]
-    assert cli.main([*d, "-p", "hi"]) == 2  # the default model: the facilitator
+    assert cli.main([*d, "-p", "hi"]) == 2  # the default model: the chat mech
     err = capsys.readouterr().err
-    assert err.startswith("ocb-agent: error: the facilitator model needs a Connect workspace")
+    assert err.startswith("ocb-agent: error: a mech model needs a Connect workspace")
     assert "--model litellm:<model>" in err and "payment asset" not in err
-    assert cli.main([*d, "--model", "mech:chat@0xabc", "-p", "hi"]) == 2
-    err = capsys.readouterr().err
-    assert err.startswith("ocb-agent: error: a mech model needs a Connect workspace") and "payment asset" not in err
 
 
 def test_no_ansi_colours_unless_stdout_is_a_terminal(tmp_path, monkeypatch, capsys):
@@ -413,18 +358,7 @@ def test_ask_mode_without_a_terminal_warns_at_start(connect_ws, mock, monkeypatc
     assert "stdin is not a terminal, so nobody can approve" in capsys.readouterr().err
 
 
-def test_the_models_log_is_on_screen_and_windows_reads_with_a_thread(tmp_path, monkeypatch, capsys):
-    class Logging(ScriptedModel):
-        log = None
-
-        def query(self, messages, on_token=None):
-            self.log("[ocb-agent] deposited something")
-            return super().query(messages, on_token)
-
-    real = cli.build
-    monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": Logging(["DONE: ok"])}))
-    assert cli.main(["--dir", str(tmp_path), "--sandbox", "none", "--model", "litellm:x", "-p", "hi"]) == 0
-    assert "[ocb-agent] deposited something" in capsys.readouterr().err
+def test_windows_reads_with_a_thread(monkeypatch):
     monkeypatch.setattr(cli.os, "name", "nt")
     monkeypatch.setattr(cli, "_read_line_thread", lambda end, tick: "y\n")
     assert cli._read_line("> ", 1) == "y\n"

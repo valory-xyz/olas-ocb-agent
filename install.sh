@@ -65,7 +65,8 @@ version="${version#v}"
 case "$version" in
     "" | *[!0-9A-Za-z.+-]*) fail "not a version: '$version' (expected X.Y.Z)" ;;
 esac
-# Only the facilitator extra: the default model needs it. The `mcp` dependency lives in the `litellm` extra.
+# Only the facilitator extra, now empty and kept so the installed spec stays the same. The `mcp` dependency lives in
+# the `litellm` extra.
 spec="${OCB_AGENT_SPEC:-olas-ocb-agent[facilitator]==$version}"
 
 # ---- uv ------------------------------------------------------------------------------------------

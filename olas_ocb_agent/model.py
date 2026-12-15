@@ -2,8 +2,7 @@
 
 - MechModel: buys each completion from an Olas marketplace mech through
   Connect's off-chain flow (signed digest, prepaid balance; no transaction,
-  no API key). The intended default once chat models are served as marketplace mechs that Connect can pay;
-  until then the CLI defaults to FacilitatorModel (olas_ocb_agent/interim/facilitator.py).
+  no API key). The CLI's default, on the chat mech.
 - LitellmModel: any provider litellm supports (bring-your-own-key, evals); needs the [litellm] extra.
 - ScriptedModel: deterministic replies for tests and oracle runs.
 """

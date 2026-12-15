@@ -24,8 +24,8 @@ from dataclasses import dataclass, field
 from .chains import fmt_amount, fmt_usd, native_symbol, native_usd
 from .interim.readonly_fallback import FALLBACK_READ_ONLY  # until Connect flags them; the runtime prefers its flags
 
-# One deadline for a broker call: an unanswered approval is refused, and the marketplace gate
-# gives up, when it passes; the agent's shell command waits for the broker meanwhile (shell.py `hold`).
+# One deadline for a broker call: an unanswered approval is refused when it passes; the agent's shell
+# command waits for the broker meanwhile (shell.py `hold`).
 CALL_DEADLINE_S = 600
 
 # What an approver returns besides True (approved) and False (the user said no): nobody answered. Each is its own

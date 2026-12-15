@@ -1,6 +1,6 @@
 """olas-ocb-agent REPL.
 
-    ocb-agent                                          # the user's Pearl Connect workspace, Gemini via the facilitator
+    ocb-agent                                          # the user's Pearl Connect workspace, on the chat mech
     python -m olas_ocb_agent.cli --dir . --model litellm:anthropic/claude-sonnet-5-5
     python -m olas_ocb_agent.cli -p "what's in my safe?"   # one turn, headless
     python -m olas_ocb_agent.cli --resume last
@@ -30,7 +30,6 @@ from pathlib import Path
 from . import __version__
 from .agent import UI, AgentConfig
 from .chains import fmt_amount, fmt_usd, parse_prices
-from .interim.facilitator import DEFAULT_MODEL
 from .model import ModelError, import_litellm
 from .policy import (
     APPROVAL_CANCELLED,
@@ -183,7 +182,7 @@ def _of(used: float, cap, fmt=fmt_usd) -> str:
 
 
 def model_spend(rt) -> str:
-    """What the model cost this session: in the marketplace's payment asset and USD (facilitator, mech), else USD
+    """What the model cost this session: in the marketplace's payment asset and USD (a mech), else USD
     against the session cost limit."""
     m, a = rt.agent.model, rt.agent
     if rt.model_asset is not None and hasattr(m, "spent"):
@@ -207,15 +206,10 @@ def token_counts(a) -> str:
 
 
 def cost_report(rt) -> str:
-    """/cost: model spend and tokens, each limit and what's left, the facilitator pre-deposit, and blocked calls."""
-    a, p, m = rt.agent, rt.policy, rt.agent.model
+    """/cost: model spend and tokens, each limit and what's left, and blocked calls."""
+    a, p = rt.agent, rt.policy
     c = p.caps
     lines = [f"model: {count(a.n_calls, 'call')}, {model_spend(rt)}", f"tokens: {token_counts(a)}"]
-    if getattr(m, "max_deposit", 0) or getattr(m, "deposited", 0):
-        lines.append(
-            f"facilitator pre-deposit: {m.amount(m.deposited)} moved from the safe, of a "
-            f"{m.amount(m.max_deposit)} allowance"
-        )
     calls = (
         "no cap" if c.max_value_calls is None else f"of {c.max_value_calls} ({c.max_value_calls - p.value_calls} left)"
     )
@@ -435,8 +429,8 @@ def main(argv=None) -> int:
     ap.add_argument("--dir", type=Path, help="workspace (default: the Pearl Connect workspace)")
     ap.add_argument(
         "--model",
-        default=f"facilitator:{DEFAULT_MODEL}",
-        help="facilitator:<gemini model>[@chain] | mech:<tool>[@mech] | litellm:<model> (default: %(default)s; "
+        default="mech:chat",
+        help="mech:<tool>[@mech] | litellm:<model> (default: %(default)s, the chat mech of the safe's chain; "
         "litellm: needs the [litellm] extra). A litellm model takes options after '?', joined by '&': tools=1, "
         "provider=<openrouter provider>, reasoning_effort=none|minimal|low|medium|high|xhigh|max "
         "(litellm only; unset: the provider's default)",
@@ -496,14 +490,6 @@ def main(argv=None) -> int:
         default=0.05,
         help="USD that marketplace model calls may consume this session (converted to the mech's payment asset; "
         "default: %(default)s)",
-    )
-    ap.add_argument(
-        "--facilitator-deposit",
-        type=_count,
-        default=0,
-        help="base units (wei on gnosis) the session may move from the safe into the mech facilitator's pre-deposit, "
-        "which pays for the default model; 50000000000000000 is 0.05 xDAI, about 50 calls (default 0: never). "
-        "Each deposit is shown on screen and in /cost",
     )
     ap.add_argument("--resume", help="session id, or 'last' (--list-sessions shows them)")
     ap.add_argument("--list-sessions", action="store_true", help="list the workspace's saved sessions and exit")
@@ -698,7 +684,6 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
             resume=a.resume,
             model_budget=a.model_budget,
             sessions_dir=a.sessions_dir,
-            max_deposit=a.facilitator_deposit,
             native_prices=parse_prices(a.native_usd),
             trusted_skills=set(a.trusted_skill_hash),
             agent_subdir=a.agent_subdir,
@@ -752,7 +737,7 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
                 new_turn()
                 rt.agent.send(text, ui)
                 print()
-            except ModelError as e:  # budget exhausted, gate timeout, facilitator refusal: report, keep the session
+            except ModelError as e:  # budget exhausted, a mech refusal: report, keep the session
                 print(f"\n{red}[model] {e}{rst}")
             except KeyboardInterrupt:
                 rt.shell.interrupt()
@@ -767,7 +752,7 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
 
 def _announce(rt, a: argparse.Namespace) -> None:
     """What the user should know at the start, and the screen hooks: what auto mode's cap covers, that nobody can
-    approve without a terminal, every blocked call, the facilitator's deposits, the recap on --resume. All on stderr."""
+    approve without a terminal, every blocked call, the recap on --resume. All on stderr."""
     if rt.broker is not None:
         if a.approval == "auto":
             cap = f"capped at {fmt_usd(a.max_native_usd)}" if capped(a.max_native_usd) else "not capped (no cap)"
@@ -778,8 +763,6 @@ def _announce(rt, a: argparse.Namespace) -> None:
                 "(run interactively, or use --approval auto with caps)"
             )
         rt.broker.on_refusal = lambda tool, args, rule: _note(f"[blocked] {tool}: {rule}", RED)
-    if hasattr(rt.agent.model, "log"):  # the facilitator's deposits and retries
-        rt.agent.model.log = _note
     if a.resume:
         _note(recap(rt), DIM)
 

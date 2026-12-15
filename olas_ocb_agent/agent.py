@@ -271,7 +271,7 @@ class Agent:
 
     def _query(self, messages: list[dict], on_token=None) -> tuple[dict, dict]:
         """A model call: (reply, timing). timing has `dur_s` (request sent to reply complete) and, once a token
-        arrived, `ttft_s`. If the call fails after paying (a mech follow-up, a facilitator deposit), its spend is
+        arrived, `ttft_s`. If the call fails after paying (a mech follow-up), its spend is
         saved before the error goes up, so `--resume` keeps it. Record-only fields (`dropped`) never reach the
         model."""
         messages = [{k: v for k, v in m.items() if k != "dropped"} if "dropped" in m else m for m in messages]

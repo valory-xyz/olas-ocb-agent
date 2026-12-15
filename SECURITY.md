@@ -37,5 +37,5 @@ Only the latest release is supported with security fixes.
   whitelist, so run Connect in restricted mode (documented in the README and docs/DESIGN.md).
 - Runs with `--sandbox none`, where there is no sandbox (the default `--sandbox auto` refuses to start where none is
   available, e.g. native Windows or Linux without bubblewrap).
-- Bugs in Pearl Connect, the mech facilitator, the mech marketplace or a model provider: report those to their
+- Bugs in Pearl Connect, the mech marketplace or a model provider: report those to their
   maintainers (for Valory's own services, the same private channel here is fine and we will pass it on).

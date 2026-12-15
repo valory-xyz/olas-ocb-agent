@@ -1,4 +1,4 @@
-"""Unit tests for the edges of agent, shell, sandbox, policy and the marketplace gate."""
+"""Unit tests for the edges of agent, shell, sandbox and policy."""
 
 import hashlib
 import json
@@ -8,8 +8,7 @@ from pathlib import Path
 import pytest
 
 from olas_ocb_agent.agent import Agent, AgentConfig, Session
-from olas_ocb_agent.interim.marketplace_gate import MarketplaceGate
-from olas_ocb_agent.model import ModelError, ScriptedModel
+from olas_ocb_agent.model import ScriptedModel
 from olas_ocb_agent.policy import Policy, SessionCaps, _int, summarize
 from olas_ocb_agent.sandbox import BWRAP, SandboxUnavailable, wrapper_for
 from olas_ocb_agent.shell import PersistentShell, _truncate
@@ -448,34 +447,6 @@ def test_negative_and_junk_amounts_are_refused_never_counted():
     assert summarize("other", {"a": 1}) == "other({'a': 1})"
 
 
-# ---- marketplace gate ------------------------------------------------------------
-
-
-class _Fac:
-    def __init__(self, on_chain, next_nonce):
-        self.on_chain, self.next_nonce = on_chain, next_nonce
-
-    def info(self):
-        f = self
-
-        class Info:
-            on_chain_nonce, next_nonce = f.on_chain, f.next_nonce
-
-        return Info()
-
-
-def test_gate_agent_request_settles_pending_and_releases_lock_on_error():
-    g = MarketplaceGate(_Fac(7, 7), settle_timeout=0.2, poll=0.05)
-    g.pending_floor = 7  # already settled: cleared before the agent's request
-    g.before_agent_mech_request()
-    g.after_agent_mech_request(sent=True)
-    assert g.pending_floor == 8
-    stuck = MarketplaceGate(_Fac(1, 3), settle_timeout=0.2, poll=0.05)  # facilitator rows never settle
-    with pytest.raises(ModelError):
-        stuck.before_agent_mech_request()
-    assert stuck.lock.acquire(blocking=False)  # the lock was released
-
-
 def test_read_only_tools_come_from_connect():
     from olas_ocb_agent.interim.readonly_fallback import FALLBACK_READ_ONLY
     from olas_ocb_agent.policy import read_only_from
@@ -534,16 +505,6 @@ def test_shell_deadline_waits_while_the_broker_holds(tmp_path):
     sh.hold, sh.max_hold = (lambda: True), 1.0  # held forever (a background loop of broker calls)
     assert sh.run("sleep 5")["timed_out"]  # still ends: the hold is capped
     sh.close()
-
-
-def test_gate_wait_is_cut_by_the_call_deadline():
-    import time
-
-    g = MarketplaceGate(_Fac(1, 3), settle_timeout=60, poll=0.05)  # the gate alone would wait 60 s
-    t0 = time.time()
-    with pytest.raises(ModelError):
-        g.before_agent_mech_request(deadline=time.time() + 0.2)
-    assert time.time() - t0 < 5
 
 
 def test_skill_trust_store_and_prompt(tmp_path, monkeypatch):

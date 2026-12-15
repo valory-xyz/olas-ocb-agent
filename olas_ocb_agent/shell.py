@@ -171,7 +171,7 @@ class PersistentShell:
             try:
                 line = self._q.get(timeout=max(0.0, deadline - time.monotonic()))
             except queue.Empty:
-                if self.hold() and time.monotonic() < hard:  # waiting on the broker (an approval, the gate)
+                if self.hold() and time.monotonic() < hard:  # waiting on the broker (an approval)
                     deadline = time.monotonic() + 1.0
                     continue
                 note = self._kill()  # the broker names a call it was sending at the kill: its result is lost
