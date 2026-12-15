@@ -150,7 +150,7 @@ def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monk
         assert [k for _, k in sent] == [{}, {}, {}] and all("reason" not in json.dumps(a) for a, _ in sent)
     finally:
         rt.close()
-    assert pearl_cli.pop_reason(["a=1", "--reason"]) == (["a=1", "--reason"], None)  # no text: left to be refused
+    assert pearl_cli.pop_flag(["a=1", "--reason"], "--reason") == (["a=1", "--reason"], None)  # no text: refused later
     assert "--reason '<why>'" in build_system_prompt(Workspace.open(connect_ws), sandbox.SEATBELT, 120)  # the brief
 
 

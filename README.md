@@ -63,7 +63,9 @@ one-line warning when bubblewrap (`bwrap`) is missing, and still installs.
 
 ### The `pearl` command
 
-The package also installs `pearl`, the agent's command for Connect's tools (`pearl tools`, `pearl <tool> ...`). It
+The package also installs `pearl`, the agent's command for Connect's tools (`pearl tools`, `pearl <tool> ...`).
+`pearl preflight_transaction` prints a payload id, and `pearl safe_transaction --payload <id>` sends exactly the call
+it checked (an argument that differs is refused). It
 has nothing to do with the unrelated `pearl` package on PyPI. If another tool's `pearl` already sits in uv's bin
 directory, the install stops: install.sh's one error line names the file and says what to do. Uninstall the tool
 that owns it (`uv tool uninstall <its package>`) or remove the file, then rerun.

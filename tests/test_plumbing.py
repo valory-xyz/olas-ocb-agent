@@ -462,6 +462,36 @@ def test_pearl_cli_json_args_hints_and_unknown_tool(connect_ws, mock, monkeypatc
     assert pearl_cli.main(["no_such_tool"]) == 2
 
 
+def test_pearl_sends_exactly_the_preflighted_payload(connect_ws, mock, monkeypatch, capsys, tmp_path):
+    from mock_connect.server import EOA
+
+    from olas_ocb_agent import pearl_cli
+
+    monkeypatch.chdir(connect_ws)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    data = "0xa9059cbb" + EOA[2:].rjust(64, "0") + hex(5)[2:].rjust(64, "0")
+    usdc = "0x2a22f9c3b484c3629090feed35f17ff8f88f76f0"
+    assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={usdc}", f"data={data}"]) == 0
+    pid = capsys.readouterr().err.split("payload_id: ")[1].split()[0]
+    sent = lambda: [e for e in mock.s.ledger if e.get("kind") == "tx"]  # noqa: E731
+    for bad in (["--payload", pid, "data=0x00"], ["--payload", "0" * 16], ["--payload", "../x"]):
+        assert pearl_cli.main(["safe_transaction", *bad]) == 1  # differs, unknown, not an id: refused
+    assert "data differ from preflighted payload" in capsys.readouterr().err and sent() == []
+    assert pearl_cli.main(["send_transaction", "--payload", pid]) == 1  # only for the safe call it checked
+    stored = tmp_path / "cache" / "pearl-payloads" / f"{pid}.json"
+    good = stored.read_text()
+    stored.write_text(good.replace(EOA[2:], "1" * 40))  # changed since the preflight: no longer its id
+    assert pearl_cli.main(["safe_transaction", "--payload", pid]) == 1 and sent() == []
+    stored.write_text(good)
+    assert pearl_cli.main(["safe_transaction", "--payload", pid, "chain=gnosis", "request_id=r1"]) == 0
+    assert [(e["to"], e["data"]) for e in sent()] == [(usdc, data)]  # exactly the bytes the preflight checked
+    assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={usdc}", "via_safe=false"]) == 0
+    assert "payload_id" not in capsys.readouterr().err  # an EOA check: no safe payload to send
+    from olas_ocb_agent.workspace import Workspace, build_system_prompt
+
+    assert "pearl safe_transaction --payload <payload_id>" in build_system_prompt(Workspace.open(connect_ws), "x", 1)
+
+
 def test_broker_get_requires_token(connect_ws, mock):
     import urllib.error
 
