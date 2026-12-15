@@ -142,11 +142,11 @@ def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monk
         monkeypatch.chdir(rt.workspace.agent_dir)  # the agent's shim .mcp.json: through the broker
         call = ["safe_transaction", "chain=gnosis", f"target={EOA}", "value=1"]
         assert pearl_cli.main([*call, "--reason", "top up\nthe EOA \x1b[31mfor gas"]) == 0
-        assert asked[-1].endswith("; the agent's reason: top up the EOA for gas")
+        assert asked[-1].endswith('\n  agent\'s note (unverified): "top up the EOA for gas"')  # its own line, quoted
         assert pearl_cli.main([*call[:-1], "value=2", "--reason=refill"]) == 0
-        assert asked[-1].endswith("; the agent's reason: refill")
+        assert asked[-1].endswith('\n  agent\'s note (unverified): "refill"') and asked[-1].count("\n") == 1
         assert pearl_cli.main([*call[:-1], "value=3"]) == 0  # no reason given: none shown
-        assert "reason" not in asked[-1]
+        assert "agent's note" not in asked[-1] and "\n" not in asked[-1]
         assert [k for _, k in sent] == [{}, {}, {}] and all("reason" not in json.dumps(a) for a, _ in sent)
     finally:
         rt.close()

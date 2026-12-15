@@ -181,7 +181,7 @@ class Policy:
         if self.mode == "ask":
             summary = self._summary(tool, args, chain, native, mech)
             if why := clean_reason(reason):
-                summary += f"; the agent's reason: {why}"
+                summary += f'\n  agent\'s note (unverified): "{why}"'  # its own line: never read as the prompt's
             answer = self.approver(summary) if self.approver else NO_APPROVER
             if isinstance(answer, str) and answer in UNANSWERED:  # nobody answered: not the same as a no
                 return Decision(False, UNANSWERED[answer])
