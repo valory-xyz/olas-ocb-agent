@@ -398,12 +398,14 @@ def test_agent_runs_actions_and_ends_turn(tmp_path):
 
 
 def test_a_long_mech_session_stays_under_the_chat_mechs_request_cap():
-    # every request a mech model sends, the summary call included, stays under the chat mech's 100,000-byte cap,
-    # measured as the whole serialized mech_request (multibyte text and JSON escapes counted)
+    # every request a mech model sends, the summary call included, stays under the chat mech's 100,000-byte prompt
+    # limit (its chat tool's MAX_PROMPT_BYTES), with margin: measured on the whole serialized mech_request, which is
+    # larger than the prompt (multibyte text and JSON escapes counted)
     sizes = []
 
     class Client:
         def call_tool(self, name, args):
+            assert len(args["prompt"].encode()) < len(json.dumps(args).encode())
             sizes.append(len(json.dumps(args).encode()))
             last = json.loads(args["prompt"])[-1]["content"]
             text = "SUMMARY: kept" if "Summarise the conversation" in last else "```bash\ncat big\n```"

@@ -175,8 +175,10 @@ class MechModel:
     approving each call. The prompt is the messages list as JSON, for mech tools that take a chat.
     """
 
-    # the chat mech caps a request at 100,000 bytes: the agent compacts the serialized messages (ASCII JSON, so a
-    # multibyte character counts as its escape) well below it, leaving room for one more step and the summary call
+    # The chat mech refuses (and still charges for) a prompt over 100,000 UTF-8 bytes: MAX_PROMPT_BYTES in the mech's
+    # `chat` custom tool (customs/chat/chat.py, parse_prompt). The prompt is json.dumps(messages),
+    # ASCII, so the agent measures the history as that string and compacts at 0.75 of 80,000: well below the limit,
+    # leaving room for one more step and for the summary call.
     context_chars = 80_000
 
     def __init__(

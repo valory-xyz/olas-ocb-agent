@@ -110,8 +110,8 @@ and the observation says so.
   token's base units, and each request's `max_payment` is capped at what remains, so the mech refuses before
   payment rather than overspending. Pending request ids are resumed with `mech_result`, never resent. Model calls go
   from the harness to Connect directly, not through the broker: the user sets a budget instead of approving every
-  completion. The chat mech caps a request at 100 KB, so a mech model compacts the history at a smaller context
-  (80,000 characters of serialized request) than other backends (400,000).
+  completion. The chat mech refuses a prompt over 100,000 bytes (and still charges for it), so a mech model
+  compacts the history at a smaller context (80,000 characters of serialized prompt) than other backends (400,000).
 - **`LitellmModel`:** bring-your-own-key, with token streaming. **`ScriptedModel`:** tests and oracle runs.
 
 ## Connect access (`broker.py`, `pearl_cli.py`, `workspace.py`)
