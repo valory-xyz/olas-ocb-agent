@@ -236,16 +236,27 @@ def wrapper_for(
     deny = [*DEFAULT_DENY_READ, *(deny_read or [])]
     write = [*DEFAULT_EXTRA_WRITE, *(extra_write or [])]
     deny_write = [*DEFAULT_DENY_WRITE, *(deny_write or [])]
-    if mode == "none":
-        return [], "no sandbox (requested)"
-    if mode in ("auto", "seatbelt") and platform.system() == "Darwin" and shutil.which("sandbox-exec"):
+    kind = resolve(mode)
+    if kind == SEATBELT:
         return [
             "sandbox-exec",
             "-p",
             seatbelt_profile(workspace, deny, write, deny_write, protect, allow_read),
         ], SEATBELT
-    if mode in ("auto", "bwrap") and platform.system() == "Linux" and shutil.which("bwrap"):
+    if kind == BWRAP:
         return bwrap_args(workspace, deny, write, deny_write, protect, allow_read), BWRAP
+    return [], "no sandbox (requested)"
+
+
+def resolve(mode: str = "auto") -> str | None:
+    """The sandbox `mode` runs here: SEATBELT, BWRAP, or None for mode none. Raises SandboxUnavailable where no
+    sandbox can run, so a caller can check before it starts anything (the broker, the .mcp.json shim)."""
+    if mode == "none":
+        return None
+    if mode in ("auto", "seatbelt") and platform.system() == "Darwin" and shutil.which("sandbox-exec"):
+        return SEATBELT
+    if mode in ("auto", "bwrap") and platform.system() == "Linux" and shutil.which("bwrap"):
+        return BWRAP
     if mode in ("seatbelt", "bwrap"):
         raise SandboxUnavailable(f"{mode} sandbox requested but it is not available on this machine")
     raise SandboxUnavailable(unavailable_message())

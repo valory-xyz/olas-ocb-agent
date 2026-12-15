@@ -4,10 +4,10 @@ This sits *in front of* Connect's own guardrail, never instead of it: a call
 the broker allows still has to pass the connect server's rules. The broker's
 job is the part Connect can't know about: this session, this user, right now.
 
-The session caps cover native coin sent, mech payments and the number of value calls. ERC-20 token movements
-(transfers, approvals, any token call) are not counted in the caps: the approval prompt shows their amounts, but in
-'auto' mode they pass without one. Where tokens may go is governed by Connect's guardrail whitelist, so run Connect
-in restricted (whitelist) mode.
+The session caps cover native coin sent, mech payments and the number of value calls. ERC-20 token amounts
+(transfers, approvals, any token call) aren't counted in the USD caps; each such call still counts toward
+--max-value-calls. The approval prompt shows their amounts, but in 'auto' mode they pass without one. Where tokens
+may go is governed by Connect's guardrail whitelist, so run Connect in restricted (whitelist) mode.
 """
 
 from __future__ import annotations
@@ -73,8 +73,9 @@ class Decision:
 class SessionCaps:
     """Per-session ceilings in USD, converted per chain (olas_ocb_agent/chains.py, or user prices). None = no cap.
 
-    They count native coin sent, mech payments and value calls only. ERC-20 token movements are not counted: Connect's
-    guardrail whitelist (restricted mode) is what limits where tokens may go."""
+    They count native coin sent, mech payments and value calls only. ERC-20 token amounts aren't counted in the USD
+    caps (each such call still counts toward max_value_calls): Connect's guardrail whitelist (restricted mode) is what
+    limits where tokens may go."""
 
     max_native_usd: float | None = 0.10  # value sent from the safe (or EOA)
     max_mech_usd: float | None = 1.00  # sum of declared max_payment across mech requests

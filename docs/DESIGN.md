@@ -200,9 +200,9 @@ The policy sits in front of Connect's guardrail, never instead of it.
   waiting, so it may take the user's next line.
 - **Every refusal is one line on screen** (`[blocked] <tool>: <rule>`), and `/cost` counts them.
 - **Caps per session, in USD converted per chain**: they cover native coin sent (default $0.10), the sum of declared
-  mech `max_payment` (default $1.00), and the number of value calls (20). ERC-20 token movements are not counted in
-  the caps (auto mode says so at start): where tokens may go is governed by Connect's guardrail whitelist, so run
-  Connect in restricted (per-chain whitelist) mode. Raw digest signing is off unless
+  mech `max_payment` (default $1.00), and the number of value calls (20). ERC-20 token amounts aren't counted in
+  the USD caps, though each such call still counts toward the value-call limit (auto mode says so at start): where
+  tokens may go is governed by Connect's guardrail whitelist, so run Connect in restricted (per-chain whitelist) mode. Raw digest signing is off unless
   `--allow-sign-message`. Every `mech_request` must name its mech and an
   explicit `max_payment`, so its payment asset and price are known. A negative `value` or `max_payment` is refused
   (rule `negative-amount`), and so is a non-integer one or one of 2**256 or more (`bad-amount`), so counted spend

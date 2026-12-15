@@ -669,6 +669,7 @@ def test_a_symlinked_brief_is_denied_as_named_and_bwrap_refuses_it(tmp_path, mon
     assert f"(deny file-write* (subpath {sandbox._sb_str(os.path.realpath(link))}))" in prof
     real = runtime.wrapper_for
     monkeypatch.setattr(runtime, "wrapper_for", lambda *a, **k: (real(*a, **{**k, "mode": "none"})[0], sandbox.BWRAP))
+    monkeypatch.setattr(runtime, "resolve_sandbox", lambda mode: sandbox.BWRAP)  # as if bubblewrap ran here
     with pytest.raises(RuntimeError, match=r"AGENTS\.md .* is a symlink, which bubblewrap can't keep read-only"):
         build(tmp_path, model=ScriptedModel([]), sandbox="auto")
     build(tmp_path, model=ScriptedModel([]), sandbox="auto", allow_brief_edits=True).close()  # allowed: no refusal
