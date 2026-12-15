@@ -146,7 +146,9 @@ class Broker:
                     if method == "tools/call":
                         name, args = params.get("name", ""), params.get("arguments") or {}
                         epoch = broker.epoch
-                        d = broker.policy.check(name, args)
+                        meta = params.get("_meta")  # the agent's reason, for the approval prompt; never forwarded
+                        reason = meta.get("reason") if isinstance(meta, dict) else None
+                        d = broker.policy.check(name, args, reason)
                         if not d.allowed:
                             broker.refused(name, args, d.rule)
                             return ok({"content": [{"type": "text", "text": d.rule}], "isError": True})

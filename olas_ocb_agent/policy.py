@@ -108,13 +108,14 @@ class Policy:
     on_record: Callable | None = None  # called after spend is counted, so it is saved at once (set by the runtime)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def check(self, tool: str, args: dict) -> Decision:
+    def check(self, tool: str, args: dict, reason: str | None = None) -> Decision:
+        """reason: the agent's one-line reason for the call, shown (sanitised) in the approval prompt."""
         with self._lock:
-            d = self._check(tool, args)
+            d = self._check(tool, args, reason)
             self.log.append({"tool": tool, "args": args, "allowed": d.allowed, "rule": d.rule})
             return d
 
-    def _check(self, tool: str, args: dict) -> Decision:
+    def _check(self, tool: str, args: dict, reason: str | None = None) -> Decision:
         if tool in self.read_only and tool not in VALUE_TOOLS:
             return Decision(True)
         rid = args.get("request_id")
@@ -178,7 +179,10 @@ class Policy:
         if tool not in VALUE_TOOLS and self.mode != "ask":
             return Decision(False, f"broker: unknown tool '{tool}' is not allowed without asking")
         if self.mode == "ask":
-            answer = self.approver(self._summary(tool, args, chain, native, mech)) if self.approver else NO_APPROVER
+            summary = self._summary(tool, args, chain, native, mech)
+            if why := clean_reason(reason):
+                summary += f"; the agent's reason: {why}"
+            answer = self.approver(summary) if self.approver else NO_APPROVER
             if isinstance(answer, str) and answer in UNANSWERED:  # nobody answered: not the same as a no
                 return Decision(False, UNANSWERED[answer])
             if isinstance(answer, str) or not answer:
@@ -224,6 +228,20 @@ class Policy:
         if c.max_value_calls is not None:
             left.append(f"{c.max_value_calls - self.value_calls - 1} of {c.max_value_calls} value calls")
         return out + (f"; left after this call: {', '.join(left)}" if left else "")
+
+
+REASON_MAX = 200  # characters of the agent's reason shown in the approval prompt
+# terminal escape sequences (CSI such as colours and cursor moves, OSC such as titles and links), removed whole
+_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9b[0-?]*[ -/]*[@-~]?")
+
+
+def clean_reason(text) -> str:
+    """The agent's reason as one line that is safe in the user's terminal: escape sequences removed, every other
+    unprintable character (controls, newlines, bidi overrides) a space, whitespace collapsed, at most REASON_MAX
+    characters."""
+    s = _ESCAPES.sub("", str(text or ""))
+    s = " ".join("".join(c if c.isprintable() else " " for c in s).split())
+    return s if len(s) <= REASON_MAX else s[: REASON_MAX - 3] + "..."
 
 
 def capped(cap) -> bool:

@@ -94,7 +94,8 @@ ocb-agent --version
   up to its provider. Without the option, requests carry no reasoning setting and the provider's default applies.
   Mech models can't set it and refuse the option.
 - **Approval** defaults to `--approval ask`: every value call shows a one-line summary (amounts in the token's units
-  and USD, and what the session has left) and waits for y/N. A call nobody could answer (no terminal, end of input,
+  and USD, and what the session has left), plus the agent's one-line reason when it gives one (`pearl ... --reason`),
+  and waits for y/N. A call nobody could answer (no terminal, end of input,
   the 10-minute timeout, Ctrl-C at the prompt) is refused as unanswered, not as declined.
 - **Caps:** the session caps cover **native coin sent and mech payments**, plus the number of value calls:
   `--max-native-usd` (default $0.10) caps native-coin value sent (xDAI, ETH, ...), `--max-mech-usd` (default $1.00)

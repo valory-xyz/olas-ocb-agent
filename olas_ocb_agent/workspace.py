@@ -228,6 +228,7 @@ The brief below talks about "MCP tools". In this harness each of them is a shell
 `pearl <tool> '<json args>'` or `pearl <tool> key=value ...`. Output is JSON.
 Python scripts that use the skills' signer_client.py work as-is when run from {agent_dir}.
 Never try to read the workspace's .mcp.json or .codex/config.toml: the sandbox blocks it, and you don't need them.
+Give every call that moves funds a short `--reason '<why>'` (one line): the user sees it when asked to approve.
 Calls that move funds may wait for the user's approval or be refused by a session cap. A refusal names
 its rule: don't work around it (for example by switching from the safe to the EOA); tell the user what was blocked.
 The session's USD caps cover native coin sent and mech payments. Token (ERC-20) amounts aren't in the USD caps, but

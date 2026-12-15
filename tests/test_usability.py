@@ -116,6 +116,44 @@ def test_amounts_read_like_money():
         parse_prices(["gnosis=cheap"])
 
 
+def test_the_agents_reason_is_one_bounded_line_without_terminal_escapes():
+    from olas_ocb_agent.policy import REASON_MAX, clean_reason
+
+    assert clean_reason(None) == "" and clean_reason("  ") == ""
+    assert clean_reason("pay\nthe\tmech\x07 \x1b[2J\x1b[31mnow\x1b[0m") == "pay the mech now"
+    assert clean_reason("a\x1b]0;title\x07b \x9b31mc ‮evil") == "ab c evil"  # OSC, C1 CSI, bidi override
+    long = clean_reason("x" * 500)
+    assert len(long) == REASON_MAX and long.endswith("...")
+
+
+def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monkeypatch, capsys):
+    from mock_connect.server import EOA
+
+    from olas_ocb_agent import pearl_cli
+
+    asked = []
+    rt = build(
+        connect_ws, model=ScriptedModel([]), approval="ask", approver=lambda s: asked.append(s) or True, sandbox="none"
+    )
+    sent = []
+    real = rt.broker.upstream.call_tool_raw
+    monkeypatch.setattr(rt.broker.upstream, "call_tool_raw", lambda *a, **k: sent.append((a, k)) or real(*a, **k))
+    try:
+        monkeypatch.chdir(rt.workspace.agent_dir)  # the agent's shim .mcp.json: through the broker
+        call = ["safe_transaction", "chain=gnosis", f"target={EOA}", "value=1"]
+        assert pearl_cli.main([*call, "--reason", "top up\nthe EOA \x1b[31mfor gas"]) == 0
+        assert asked[-1].endswith("; the agent's reason: top up the EOA for gas")
+        assert pearl_cli.main([*call[:-1], "value=2", "--reason=refill"]) == 0
+        assert asked[-1].endswith("; the agent's reason: refill")
+        assert pearl_cli.main([*call[:-1], "value=3"]) == 0  # no reason given: none shown
+        assert "reason" not in asked[-1]
+        assert [k for _, k in sent] == [{}, {}, {}] and all("reason" not in json.dumps(a) for a, _ in sent)
+    finally:
+        rt.close()
+    assert pearl_cli.pop_reason(["a=1", "--reason"]) == (["a=1", "--reason"], None)  # no text: left to be refused
+    assert "--reason '<why>'" in build_system_prompt(Workspace.open(connect_ws), sandbox.SEATBELT, 120)  # the brief
+
+
 def test_the_approval_prompt_shows_tokens_usd_and_whats_left():
     asked = []
     p = Policy(

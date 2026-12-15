@@ -5,6 +5,8 @@
     pearl <tool> '{"json": "args"}'     call with JSON arguments
     pearl <tool> key=value ...          call with key=value (or --key value) arguments; values parsed as JSON
                                         when they can be. Unknown or missing parameters are refused.
+    pearl <tool> ... --reason '<why>'   one line on why you make this call: the user sees it when asked to approve
+                                        (not a tool argument)
 
 Finds the server through the nearest .mcp.json (cwd upwards), like signer_client.py.
 """
@@ -46,6 +48,21 @@ def parse_args(argv: list[str]) -> dict:
         out[k.lstrip("-").replace("-", "_")] = _value(v)
         i += 1
     return out
+
+
+def pop_reason(argv: list[str]) -> tuple[list[str], str | None]:
+    """The arguments without `--reason <text>` / `--reason=<text>`, and that text (the last one given)."""
+    out, reason, i = [], None, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--reason" and i + 1 < len(argv):
+            reason, i = argv[i + 1], i + 2
+        elif a.startswith("--reason="):
+            reason, i = a.split("=", 1)[1], i + 1
+        else:
+            out.append(a)
+            i += 1
+    return out, reason
 
 
 def check_args(tool: dict, args: dict) -> None:
@@ -93,9 +110,10 @@ def main(argv: list[str] | None = None) -> int:
         if cmd not in tools:
             print(f"error: unknown tool {cmd!r}; available: {', '.join(sorted(tools))}", file=sys.stderr)
             return 2
+        rest, reason = pop_reason(rest)
         args = parse_args(rest)
         check_args(tools[cmd], args)
-        res = client.call_tool_raw(cmd, args)
+        res = client.call_tool_raw(cmd, args, {"reason": reason} if reason else None)
         from olas_ocb_agent.connect_client import decode_tool_result
 
         value = decode_tool_result(res)
