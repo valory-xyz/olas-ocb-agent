@@ -327,6 +327,29 @@ def test_simple_mistakes_print_one_line_not_a_traceback(tmp_path, monkeypatch, c
         build(tmp_path, model=ScriptedModel([]), sandbox="none", resume="nope")
 
 
+def test_sandbox_auto_refuses_to_start_on_linux_without_bubblewrap(tmp_path, monkeypatch, capsys):
+    """The CLI's default --sandbox auto fails closed: one line on stderr in text mode, the JSON error report in
+    --output json (as a benchmark reads it), never a traceback. An explicit --sandbox none still runs."""
+    monkeypatch.setattr(sandbox.platform, "system", lambda: "Linux")
+    which = shutil.which  # the same module object the shell uses to find bash: only the sandbox tools go missing
+    tools = ("bwrap", "sandbox-exec")
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name, *a, **k: None if name in tools else which(name, *a, **k))
+    real = cli.build
+    monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])}))
+    d = ["--dir", str(tmp_path), "--model", "litellm:x", "-p", "hi"]
+    assert cli.main(d) == 2  # --sandbox auto is the default
+    err = capsys.readouterr().err.strip()
+    assert err == f"ocb-agent: error: {sandbox.unavailable_message()}" and "\n" not in err
+    assert "install bubblewrap" in err and "--sandbox none" in err and "Traceback" not in err
+    assert cli.main([*d, "--sandbox", "auto", "--output", "json"]) == 1
+    out, err = capsys.readouterr()
+    report = json.loads(out.strip().splitlines()[-1])
+    assert report["error"] == "harness" and "bubblewrap (bwrap) is not installed" in report["error_detail"]
+    assert "Traceback" not in err
+    assert cli.main([*d, "--sandbox", "none"]) == 0  # the explicit opt-out still runs
+    assert "sandbox: no sandbox (requested)" in capsys.readouterr().out
+
+
 def test_list_sessions_and_the_recap_on_resume(tmp_path, monkeypatch, capsys):
     d = ["--dir", str(tmp_path), "--sandbox", "none", "--model", "litellm:x"]
     assert cli.main([*d, "--list-sessions"]) == 0 and "no saved sessions" in capsys.readouterr().out
@@ -646,6 +669,7 @@ def test_a_symlinked_brief_is_denied_as_named_and_bwrap_refuses_it(tmp_path, mon
     assert f"(deny file-write* (subpath {sandbox._sb_str(os.path.realpath(link))}))" in prof
     real = runtime.wrapper_for
     monkeypatch.setattr(runtime, "wrapper_for", lambda *a, **k: (real(*a, **{**k, "mode": "none"})[0], sandbox.BWRAP))
+    monkeypatch.setattr(runtime, "resolve_sandbox", lambda mode: sandbox.BWRAP)  # as if bubblewrap ran here
     with pytest.raises(RuntimeError, match=r"AGENTS\.md .* is a symlink, which bubblewrap can't keep read-only"):
         build(tmp_path, model=ScriptedModel([]), sandbox="auto")
     build(tmp_path, model=ScriptedModel([]), sandbox="auto", allow_brief_edits=True).close()  # allowed: no refusal

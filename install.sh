@@ -14,7 +14,8 @@
 #
 # Output: on success the only stdout line is the absolute path of `ocb-agent`. On failure, stderr
 # gets exactly one `ocb-install: error: ...` line (naming the log with uv's details) and the exit
-# code is non-zero. Progress goes to the log, and to stderr only when stderr is a terminal.
+# code is non-zero. Progress goes to the log, and to stderr only when stderr is a terminal. On Linux
+# without bubblewrap, stderr also gets one `ocb-install: warning: ...` line (the install goes on).
 #
 # Environment overrides:
 #   OCB_AGENT_VERSION   the release to install (the argument wins)
@@ -50,6 +51,14 @@ case "$(uname -s)" in
     Linux | Darwin) ;;
     *) fail "unsupported OS $(uname -s); on Windows, run it in WSL2" ;;
 esac
+# The agent's Linux sandbox: without it the default --sandbox auto refuses to start. A warning, not an error: the
+# install itself works, and bubblewrap can be added afterwards.
+if [ "$(uname -s)" = Linux ] && ! command -v bwrap >/dev/null 2>&1; then
+    warning="bubblewrap (bwrap) is not installed, and ocb-agent's default --sandbox auto refuses to start without it:"
+    warning="$warning install it with 'sudo apt-get install bubblewrap' or 'sudo dnf install bubblewrap'"
+    printf 'ocb-install: warning: %s\n' "$warning" >>"$log"
+    printf 'ocb-install: warning: %s\n' "$warning" >&2
+fi
 
 version="${1:-${OCB_AGENT_VERSION:-$DEFAULT_VERSION}}"
 version="${version#v}"

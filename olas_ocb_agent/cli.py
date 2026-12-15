@@ -446,14 +446,17 @@ def main(argv=None) -> int:
         default="ask",
         choices=["ask", "auto", "deny"],
         help="calls that move funds or sign: ask = prompt for each one (default); auto = allow them within the "
-        "session caps; deny = refuse them all",
+        "session caps; deny = refuse them all. The caps count native coin sent, mech payments and the number of "
+        "value calls; ERC-20 token amounts aren't counted in the USD caps (each such call still counts toward "
+        "--max-value-calls), so in auto token transfers and approvals pass without a prompt: where tokens "
+        "may go is up to Connect's guardrail whitelist, so run Connect in restricted mode",
     )
     ap.add_argument(
         "--sandbox",
         default="auto",
         choices=["auto", "none", "seatbelt", "bwrap"],
-        help="the agent shell's OS sandbox: auto = Seatbelt on macOS, bubblewrap on Linux, none where neither is "
-        "available (default); seatbelt or bwrap = that one, or fail; none = no sandbox",
+        help="the agent shell's OS sandbox: auto = Seatbelt on macOS, bubblewrap on Linux, and refuse to start where "
+        "neither is available (default); seatbelt or bwrap = that one, or fail; none = no sandbox (explicitly)",
     )
     ap.add_argument(
         "--max-native-usd",

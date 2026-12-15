@@ -11,7 +11,7 @@ from olas_ocb_agent.agent import Agent, AgentConfig, Session
 from olas_ocb_agent.interim.marketplace_gate import MarketplaceGate
 from olas_ocb_agent.model import ModelError, ScriptedModel
 from olas_ocb_agent.policy import Policy, SessionCaps, _int, summarize
-from olas_ocb_agent.sandbox import wrapper_for
+from olas_ocb_agent.sandbox import BWRAP, SandboxUnavailable, wrapper_for
 from olas_ocb_agent.shell import PersistentShell, _truncate
 
 # ---- agent ---------------------------------------------------------------------
@@ -105,9 +105,43 @@ def test_sandbox_modes_off_macos(tmp_path, monkeypatch):
         wrapper_for(tmp_path, mode="seatbelt")
     with pytest.raises(RuntimeError):
         wrapper_for(tmp_path, mode="bwrap")
-    assert "install bubblewrap" in wrapper_for(tmp_path)[1]
+    with pytest.raises(SandboxUnavailable, match="install bubblewrap"):
+        wrapper_for(tmp_path)
     monkeypatch.setattr("olas_ocb_agent.sandbox.platform.system", lambda: "Windows")
-    assert "WSL2" in wrapper_for(tmp_path)[1]
+    with pytest.raises(SandboxUnavailable, match="WSL2"):
+        wrapper_for(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("system", "words"),
+    [
+        ("Linux", ["bubblewrap (bwrap) is not installed", "apt-get install bubblewrap"]),
+        ("Darwin", ["sandbox-exec (macOS Seatbelt) was not found"]),
+        ("Windows", ["native Windows", "WSL2"]),
+        ("FreeBSD", ["no OS sandbox on FreeBSD"]),
+    ],
+)
+def test_auto_refuses_to_start_without_a_sandbox(tmp_path, monkeypatch, system, words):
+    """auto fails closed: where no sandbox can run it raises, with one line saying what's missing, how to get it, and
+    that --sandbox none is the explicit way to run without one. none still runs, unsandboxed."""
+    monkeypatch.setattr("olas_ocb_agent.sandbox.platform.system", lambda: system)
+    monkeypatch.setattr("olas_ocb_agent.sandbox.shutil.which", lambda name: None)  # neither bwrap nor sandbox-exec
+    with pytest.raises(SandboxUnavailable) as e:
+        wrapper_for(tmp_path)
+    msg = str(e.value)
+    assert "\n" not in msg and msg.startswith("no OS sandbox") and "--sandbox none" in msg
+    assert all(w in msg for w in words), msg
+    assert isinstance(e.value, RuntimeError)  # the CLI's one-line error path catches it
+    assert wrapper_for(tmp_path, mode="none") == ([], "no sandbox (requested)")
+
+
+def test_auto_with_bubblewrap_present_still_sandboxes(tmp_path, monkeypatch):
+    monkeypatch.setattr("olas_ocb_agent.sandbox.platform.system", lambda: "Linux")
+    monkeypatch.setattr(
+        "olas_ocb_agent.sandbox.shutil.which", lambda name: f"/usr/bin/{name}" if name == "bwrap" else None
+    )
+    wrap, desc = wrapper_for(tmp_path)
+    assert desc == BWRAP and wrap[0] == "bwrap" and wrap[-1] == "--"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows paths can't hold the quote this checks; Seatbelt is macOS-only")
@@ -548,11 +582,11 @@ def test_skill_trust_store_and_prompt(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     ("system", "tool", "active"),
-    [("Linux", "bwrap", True), ("Darwin", "sandbox-exec", True), ("Linux", None, False), ("Windows", None, False)],
+    [("Linux", "bwrap", True), ("Darwin", "sandbox-exec", True)],
 )
 def test_the_prompt_says_a_sandbox_is_active_only_when_one_runs(tmp_path, monkeypatch, system, tool, active):
     """The sandbox line follows wrapper_for's description: on Linux with bubblewrap the prompt no longer also says
-    "No OS sandbox is active"."""
+    "No OS sandbox is active". Without a sandbox auto refuses to start, so only --sandbox none runs without one."""
     from olas_ocb_agent import sandbox
     from olas_ocb_agent.workspace import Workspace, build_system_prompt
 

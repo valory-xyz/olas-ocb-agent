@@ -19,8 +19,10 @@ the evidence comes from OnchainBench, whose run-1 analysis is fixed in advance i
 
 ## Install
 
-Pearl Connect installs and launches the agent for you when you pick it; nothing needs to be on the machine first.
-To install it yourself, from PyPI with [uv](https://docs.astral.sh/uv/):
+Pearl Connect installs and launches the agent for you when you pick it. On macOS nothing needs to be on the machine
+first. **On Linux (and WSL2), bubblewrap must be installed** (`sudo apt-get install bubblewrap`, or
+`sudo dnf install bubblewrap`): it is the agent's OS sandbox, and the default `--sandbox auto` refuses to start
+without it. To install the agent yourself, from PyPI with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv tool install olas-ocb-agent                          # the default model (Gemini through the mech facilitator)
@@ -34,7 +36,8 @@ curl -LsSf https://raw.githubusercontent.com/valory-xyz/olas-ocb-agent/main/inst
 curl -LsSf https://raw.githubusercontent.com/valory-xyz/olas-ocb-agent/main/install.sh | sh -s -- 0.1.0   # a given release
 ```
 
-Native Windows isn't supported by the script yet; on Windows, run it in WSL2.
+Native Windows isn't supported by the script yet; on Windows, run it in WSL2. On Linux and WSL2 the script prints a
+one-line warning when bubblewrap (`bwrap`) is missing, and still installs.
 
 - Installs `olas-ocb-agent[facilitator]==X.Y.Z` from PyPI (the script's release by default; enough for the default
   model) with `uv tool install`, on a uv-managed Python 3.12. It never uses or changes a system Python and edits no
@@ -67,6 +70,9 @@ that owns it (`uv tool uninstall <its package>`) or remove the file, then rerun.
 
 ## Quick start
 
+On Linux and WSL2, install bubblewrap first (`sudo apt-get install bubblewrap`, or `sudo dnf install bubblewrap`);
+without it the agent refuses to start, unless you pass `--sandbox none` to run without a sandbox.
+
 ```bash
 ocb-agent --facilitator-deposit 50000000000000000           # your Pearl Connect workspace (found under ~/.operate)
 ocb-agent --model 'mech:<tool>@<mech address>' --model-budget 0.05
@@ -91,10 +97,13 @@ ocb-agent --version
 - **Approval** defaults to `--approval ask`: every value call shows a one-line summary (amounts in the token's units
   and USD, and what the session has left) and waits for y/N. A call nobody could answer (no terminal, end of input,
   the 10-minute timeout, Ctrl-C at the prompt) is refused as unanswered, not as declined.
-- **Caps:** `--max-native-usd` (default $0.10) caps **native-token value only** (xDAI, ETH, ...): ERC-20 transfers and
-  approvals are not capped, so in `--approval auto` they pass without a prompt. `--max-mech-usd` (default $1.00)
-  caps mech payments. Both are per session, converted per chain. Raw digest signing is off unless
-  `--allow-sign-message`. A call a rule blocks is printed as `[blocked] ...`.
+- **Caps:** the session caps cover **native coin sent and mech payments**, plus the number of value calls:
+  `--max-native-usd` (default $0.10) caps native-coin value sent (xDAI, ETH, ...), `--max-mech-usd` (default $1.00)
+  caps mech payments, and `--max-value-calls` (default 20) counts calls. The USD caps are per session, converted per
+  chain. **ERC-20 token amounts aren't counted in the USD caps** (each such call still counts toward
+  `--max-value-calls`), so in `--approval auto` token transfers and approvals pass without a prompt. Where tokens may
+  go is governed by Connect's guardrail whitelist: run Connect in restricted (per-chain whitelist) mode. Raw digest
+  signing is off unless `--allow-sign-message`. A call a rule blocks is printed as `[blocked] ...`.
 - **Session cost limit** (`--cost-limit`, $2 by default, for API models): it is checked before each model call, so the
   call that crosses it finishes and the turn stops before the next one. The spend is restored on resume, so the
   session goes on only with a higher `--cost-limit`; or start a new one.
@@ -129,8 +138,10 @@ ocb-agent --version
    (`<workspace>/ocb-agent/`; the workspace brief and skills can't be rewritten), plus session approval and spend
    caps in the broker, in front of Connect's guardrail. Session files (history and the spend ledger `--resume`
    restores) live outside the workspace, in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/`
-   (by default under `~/.local/state`), where the sandboxed agent can neither read nor write them. With
-   `--sandbox none`, or on native Windows where there is no sandbox, nothing stops the agent's shell from editing them.
+   (by default under `~/.local/state`), where the sandboxed agent can neither read nor write them. The default
+   `--sandbox auto` refuses to start where no sandbox is available (Linux without bubblewrap, native Windows) and
+   says what to install. Only an explicit `--sandbox none` runs without one, and then nothing stops the agent's shell
+   from editing them.
 4. **On OnchainBench** the agent is a CLI arm like every other harness (`olas-ocb-agent:M`, `olas-ocb-agent-mech:M`):
    the bench runs `ocb-agent -p --output json` in its own process (see [Headless runs](#headless-runs-benchmarks)).
    The agent doesn't depend on the bench.

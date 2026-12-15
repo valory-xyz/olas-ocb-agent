@@ -10,7 +10,8 @@ Linux (and Windows through WSL2): bubblewrap (`bwrap`), the mechanism Claude Cod
   - denied files are covered by /dev/null (reading them fails) and denied directories by an empty read-only tmpfs;
     a covered path is a mount point, so it can't be renamed or replaced either;
   - the network stays shared; the shell gets its own PID namespace and session and dies with olas-ocb-agent.
-Elsewhere (native Windows): no sandbox, with a warning. The broker's policy still applies.
+Elsewhere (native Windows), or with the tool missing: --sandbox auto refuses to start, with a one-line message
+saying what to install. Only an explicit --sandbox none runs without a sandbox; the broker's policy still applies.
 
 The sandbox is what turns "never read .mcp.json" from an instruction into a fact.
 """
@@ -224,6 +225,9 @@ def wrapper_for(
 ) -> tuple[list[str], str]:
     """Return (argv prefix, description). mode: auto | none | seatbelt | bwrap.
 
+    auto is Seatbelt on macOS and bubblewrap on Linux; where neither runs it raises SandboxUnavailable rather than
+    run the shell unsandboxed. Only mode none returns no wrapper.
+
     workspace is the one directory the shell may write (besides temp dirs); protect are directories
     (the Connect workspace root around it) that stay read-only, with everything under them but the workspace and
     the directories above them, even under a temp dir; deny_write are paths it may not write even where it
@@ -232,17 +236,49 @@ def wrapper_for(
     deny = [*DEFAULT_DENY_READ, *(deny_read or [])]
     write = [*DEFAULT_EXTRA_WRITE, *(extra_write or [])]
     deny_write = [*DEFAULT_DENY_WRITE, *(deny_write or [])]
-    if mode == "none":
-        return [], "no sandbox (requested)"
-    if mode in ("auto", "seatbelt") and platform.system() == "Darwin" and shutil.which("sandbox-exec"):
+    kind = resolve(mode)
+    if kind == SEATBELT:
         return [
             "sandbox-exec",
             "-p",
             seatbelt_profile(workspace, deny, write, deny_write, protect, allow_read),
         ], SEATBELT
-    if mode in ("auto", "bwrap") and platform.system() == "Linux" and shutil.which("bwrap"):
+    if kind == BWRAP:
         return bwrap_args(workspace, deny, write, deny_write, protect, allow_read), BWRAP
+    return [], "no sandbox (requested)"
+
+
+def resolve(mode: str = "auto") -> str | None:
+    """The sandbox `mode` runs here: SEATBELT, BWRAP, or None for mode none. Raises SandboxUnavailable where no
+    sandbox can run, so a caller can check before it starts anything (the broker, the .mcp.json shim)."""
+    if mode == "none":
+        return None
+    if mode in ("auto", "seatbelt") and platform.system() == "Darwin" and shutil.which("sandbox-exec"):
+        return SEATBELT
+    if mode in ("auto", "bwrap") and platform.system() == "Linux" and shutil.which("bwrap"):
+        return BWRAP
     if mode in ("seatbelt", "bwrap"):
-        raise RuntimeError(f"{mode} sandbox requested but it is not available on this machine")
-    hint = " (install bubblewrap)" if platform.system() == "Linux" else " (on Windows, run olas-ocb-agent in WSL2)"
-    return [], f"NO SANDBOX{hint}: the broker policy is the only guard"
+        raise SandboxUnavailable(f"{mode} sandbox requested but it is not available on this machine")
+    raise SandboxUnavailable(unavailable_message())
+
+
+class SandboxUnavailable(RuntimeError):
+    """--sandbox auto (or seatbelt, bwrap) found no OS sandbox to run the shell in: the agent doesn't start."""
+
+
+NONE_HINT = "or pass --sandbox none to run without a sandbox (the broker policy is then the only guard)"
+
+
+def unavailable_message() -> str:
+    """One line for --sandbox auto with no sandbox here: what's missing, how to get it, and how to opt out."""
+    system = platform.system()
+    if system == "Linux":
+        return (
+            "no OS sandbox: bubblewrap (bwrap) is not installed; install it (e.g. `sudo apt-get install bubblewrap` "
+            f"or `sudo dnf install bubblewrap`), {NONE_HINT}"
+        )
+    if system == "Darwin":
+        return f"no OS sandbox: sandbox-exec (macOS Seatbelt) was not found on PATH; {NONE_HINT}"
+    if system == "Windows":
+        return f"no OS sandbox on native Windows: run olas-ocb-agent in WSL2 with bubblewrap installed, {NONE_HINT}"
+    return f"no OS sandbox on {system or 'this system'}: auto supports macOS Seatbelt and Linux bubblewrap; {NONE_HINT}"

@@ -99,7 +99,7 @@ and the observation says so.
 | Chat | a reply with no bash block ends the turn and goes to the user | Pearl is conversational, not one-shot |
 | Shell state | one persistent bash (cd, exports, venvs persist); stdin is `/dev/null`; each command and its end marker (a fresh random nonce) go to bash as one line, so the command can't read the nonce or end its own output early; a reported cwd that isn't a directory is ignored; on timeout, kill the process group and restart in the same cwd (or the starting one, if that is gone); once closed, the shell stays closed and a running turn ends | real work needs state between commands; a hung command must not hang the agent; a turn its caller gave up on must not act after the session closed |
 | Long sessions | compaction: past 75% of the context budget, the model summarises the old messages; the last N stay verbatim | sessions outlive a context window |
-| Resume | an append-only JSONL session (messages, compactions, cwd, everything spent, the approved request ids, the model calls and tokens counted) in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/` (default `~/.local/state`), outside the agent's directory and denied to the sandbox (read and write, every workspace's sessions); without a sandbox (`--sandbox none`, native Windows) this protection doesn't hold; `--resume last` replays it with the same caps | a crash or restart must not reset the caps or lose the work, and the agent must not edit its own ledger or history |
+| Resume | an append-only JSONL session (messages, compactions, cwd, everything spent, the approved request ids, the model calls and tokens counted) in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/` (default `~/.local/state`), outside the agent's directory and denied to the sandbox (read and write, every workspace's sessions); without a sandbox (only with an explicit `--sandbox none`) this protection doesn't hold; `--resume last` replays it with the same caps | a crash or restart must not reset the caps or lose the work, and the agent must not edit its own ledger or history |
 | Streaming | `on_token`, `on_action` and `on_observation` callbacks | the CLI prints them; Pearl's UI would render them |
 | Limits | steps per turn, cost per session, a model budget in the mech's payment units | runaway loops and runaway spend |
 | Context | Connect's brief (`AGENTS.md`), a skills index (name, description, path; read on demand), the harness rules | the model learns Connect from Connect's own docs, without loading every skill |
@@ -180,8 +180,11 @@ and the observation says so.
   workspace root, denied paths) has its topmost directory there bound read-only, and the agent's directory bound
   writable on top: stacked mounts cover files that don't exist yet and block the rename. The shell gets its own PID
   namespace and dies with the agent.
-- **The network stays open,** because the agent needs the web and the broker. Without a sandbox available, the agent
-  says so on start (`NO SANDBOX`), and the broker's policy is the only guard.
+- **The network stays open,** because the agent needs the web and the broker.
+- **Fails closed:** with `--sandbox auto` (the default) and no sandbox available (Linux without bubblewrap, native
+  Windows), the agent refuses to start, with one line naming what's missing, how to install it, and that
+  `--sandbox none` runs without a sandbox. Only that explicit `--sandbox none` runs the shell unsandboxed, and then
+  the broker's policy is the only guard.
 
 ## The session policy (`policy.py`)
 
@@ -196,9 +199,10 @@ The policy sits in front of Connect's guardrail, never instead of it.
   there is one reader. On native Windows stdin can't be polled: the prompt reads in a thread, which a cancel leaves
   waiting, so it may take the user's next line.
 - **Every refusal is one line on screen** (`[blocked] <tool>: <rule>`), and `/cost` counts them.
-- **Caps per session, in USD converted per chain**: native-token value (default $0.10; ERC-20 transfers and approvals
-  are not counted, and auto mode says so at start), the sum of declared mech
-  `max_payment` (default $1.00), and the number of value calls (20). Raw digest signing is off unless
+- **Caps per session, in USD converted per chain**: they cover native coin sent (default $0.10), the sum of declared
+  mech `max_payment` (default $1.00), and the number of value calls (20). ERC-20 token amounts aren't counted in
+  the USD caps, though each such call still counts toward the value-call limit (auto mode says so at start): where
+  tokens may go is governed by Connect's guardrail whitelist, so run Connect in restricted (per-chain whitelist) mode. Raw digest signing is off unless
   `--allow-sign-message`. Every `mech_request` must name its mech and an
   explicit `max_payment`, so its payment asset and price are known. A negative `value` or `max_payment` is refused
   (rule `negative-amount`), and so is a non-integer one or one of 2**256 or more (`bad-amount`), so counted spend

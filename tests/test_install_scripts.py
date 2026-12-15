@@ -131,6 +131,7 @@ class Sh:
         self.decoy_log = tmp / "decoy.log"
         _exe(self.path_dir / "uv", f'#!/bin/sh\necho "$*" >> "{self.decoy_log}"\necho "$STUB_BIN"\n')
         _exe(self.path_dir / "curl", _STUB_CURL)
+        _exe(self.path_dir / "bwrap", "#!/bin/sh\nexit 0\n")  # the Linux sandbox is there unless a test removes it
         self.installer = tmp / "fake-installer.sh"
         self.installer.write_text(_FAKE_INSTALLER)
         self.script = ROOT / "install.sh"
@@ -337,6 +338,23 @@ def test_no_ocb_agent_after_installing_is_an_error(sh):
 def test_unsupported_os(sh):
     _exe(sh.path_dir / "uname", "#!/bin/sh\necho MINGW64_NT-10.0\n")
     assert "unsupported OS MINGW64_NT-10.0; on Windows, run it in WSL2" in sh.error(sh.run())
+
+
+def test_on_linux_without_bubblewrap_one_warning_line_and_the_install_goes_on(sh):
+    """The agent's default --sandbox auto refuses to start on Linux without bubblewrap: install.sh says so up front,
+    in one stderr line, and still installs."""
+    _exe(sh.path_dir / "uname", "#!/bin/sh\necho Linux\n")
+    r = sh.run()  # bubblewrap present: nothing on stderr
+    assert (r.returncode, r.stderr) == (0, "")
+    (sh.path_dir / "bwrap").unlink()
+    sys_dir = sh.tmp / "sys-no-bwrap"
+    _mirror((Path("/usr/bin"), Path("/bin")), sys_dir, exclude=("bwrap",))
+    sh.path = f"{sh.path_dir}{os.pathsep}{sys_dir}"
+    r = sh.run()
+    assert (r.returncode, r.stdout) == (0, f"{sh.bin / 'ocb-agent'}\n")
+    [line] = r.stderr.splitlines()
+    assert line.startswith("ocb-install: warning: bubblewrap (bwrap) is not installed")
+    assert "--sandbox auto refuses to start" in line and "sudo apt-get install bubblewrap" in line
 
 
 def test_without_its_uv_it_installs_the_pinned_one_after_checking_its_installer(sh):

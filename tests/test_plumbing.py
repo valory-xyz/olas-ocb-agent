@@ -1,6 +1,7 @@
 """connect_client, broker, runtime and workspace edges, against the mock Connect server."""
 
 import json
+import os
 import urllib.request
 
 import pytest
@@ -507,9 +508,34 @@ def test_the_gates_pending_floor_survives_a_restart(connect_ws, mock):
     rt.close()
 
 
+def test_a_sandbox_refusal_starts_no_broker_and_writes_no_shim(connect_ws, mock, monkeypatch):
+    """--sandbox auto with no sandbox here refuses before anything starts: no broker thread for a library caller to
+    leak, and no .mcp.json shim left pointing at a dead port."""
+    from olas_ocb_agent import runtime, sandbox
+
+    started = []
+    monkeypatch.setattr(runtime.Broker, "start", lambda self: started.append(self) or self)
+    monkeypatch.setattr(sandbox.platform, "system", lambda: "Linux")
+    which = sandbox.shutil.which
+    monkeypatch.setattr(
+        sandbox.shutil, "which", lambda name, *a, **k: None if name == "bwrap" else which(name, *a, **k)
+    )
+    shim = connect_ws / "ocb-agent" / ".mcp.json"
+    with pytest.raises(sandbox.SandboxUnavailable, match="bubblewrap"):
+        build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="auto")
+    assert started == [] and not shim.exists()
+    monkeypatch.undo()
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")  # the opt-out writes it
+    try:
+        assert (rt.workspace.agent_dir / ".mcp.json").exists() and rt.workspace.agent_dir == shim.parent
+    finally:
+        rt.close()
+
+
 def test_resume_refreshes_the_system_prompt(connect_ws, mock):
     """A resumed session gets today's prompt: the sandbox actually in place and the brief as edited since."""
-    rt = build(connect_ws, model=ScriptedModel(["hello"]), approval="auto", sandbox="auto")
+    first = "none" if os.name == "nt" else "auto"  # native Windows has no sandbox: auto refuses to start there
+    rt = build(connect_ws, model=ScriptedModel(["hello"]), approval="auto", sandbox=first)
     rt.agent.send("hi")
     sid, old = rt.agent.session.id, rt.agent.messages[0]["content"]
     rt.close()

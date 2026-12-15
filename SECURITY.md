@@ -33,7 +33,9 @@ Only the latest release is supported with security fixes.
 ## Out of scope
 
 - What a model chooses to do within the caps and approvals you set (for example `--approval auto` with high caps),
-  and ERC-20 amounts, which the broker does not cap (documented in the README and docs/DESIGN.md).
-- Runs with `--sandbox none`, or on native Windows, where there is no sandbox.
+  and ERC-20 amounts, which the broker's caps do not count: where tokens may go is up to Connect's guardrail
+  whitelist, so run Connect in restricted mode (documented in the README and docs/DESIGN.md).
+- Runs with `--sandbox none`, where there is no sandbox (the default `--sandbox auto` refuses to start where none is
+  available, e.g. native Windows or Linux without bubblewrap).
 - Bugs in Pearl Connect, the mech facilitator, the mech marketplace or a model provider: report those to their
   maintainers (for Valory's own services, the same private channel here is fine and we will pass it on).

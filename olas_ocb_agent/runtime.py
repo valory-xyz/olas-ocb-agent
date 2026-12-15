@@ -19,6 +19,7 @@ from .interim.facilitator_assets import facilitator_asset, facilitator_symbol
 from .model import LitellmModel, MechModel, parse_spec
 from .policy import CALL_DEADLINE_S, Policy, SessionCaps, read_only_from
 from .sandbox import BWRAP, wrapper_for
+from .sandbox import resolve as resolve_sandbox
 from .shell import PersistentShell
 from .workspace import Workspace, build_system_prompt
 
@@ -136,6 +137,9 @@ def build(
     kind = model.split(":")[0] if isinstance(model, str) else ""
     if kind in NEEDS_CONNECT and not ws.connect:  # before the budget conversion, which needs Connect's chain
         raise ValueError(NEEDS_CONNECT[kind])
+    # refuse a sandbox that can't run before anything starts: no broker thread, no .mcp.json shim to a dead port. The
+    # wrapper itself is built below, once the paths it covers (the shim among them) exist.
+    resolve_sandbox(sandbox)
     broker = upstream = None
     env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
     if ws.connect:
