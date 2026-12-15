@@ -180,6 +180,7 @@ class MechModel:
     # ASCII, so the agent measures the history as that string and compacts at 0.75 of 80,000: well below the limit,
     # leaving room for one more step and for the summary call.
     context_chars = 80_000
+    max_prompt_bytes = 100_000  # a longer prompt is refused here, before it is paid for
 
     def __init__(
         self,
@@ -203,6 +204,11 @@ class MechModel:
             if cap <= 0:
                 raise ModelError(f"model budget exhausted ({self.spent} of {self.budget} base units spent)")
         prompt = json.dumps(messages)
+        if (size := len(prompt.encode())) > self.max_prompt_bytes:
+            raise ModelError(
+                f"the request is {size} bytes, over the chat mech's {self.max_prompt_bytes}-byte limit: not sent "
+                "(nothing paid); /compact, or start a new session"
+            )
         args = {
             "prompt": prompt,
             "tool": self.tool,

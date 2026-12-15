@@ -12,6 +12,7 @@ resumed, streaming callbacks and per-turn limits.
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
@@ -474,9 +475,31 @@ class Agent:
 
     def _maybe_compact(self, ui: UI) -> None:
         # a backend with a request size cap sets its own context size; every other backend uses the config's
-        limit = getattr(self.model, "context_chars", None) or self.config.context_chars
+        capped = getattr(self.model, "context_chars", None)
+        limit = capped or self.config.context_chars
+        if capped:  # no one message takes more than a sixth of the context (a long non-ASCII output, a big paste)
+            self._shorten(math.inf, each=limit / 6)
         if self._chars() > self.config.compact_at * limit:
+            if capped:  # the summary request holds about the whole history: fit it under the cap first
+                self._shorten(limit)
             self.compact(ui)
+            if capped:  # the kept tail (or too few messages to compact): leave room, or every step compacts again
+                self._shorten(self.config.compact_at * limit / 2)
+
+    def _shorten(self, budget: float, each: float = math.inf) -> None:
+        """For a capped backend: halve the longest message (never the system prompt) while the serialized history is
+        over budget or that message is over `each`. Saved as a compaction, so --resume replays the shortened history."""
+        changed = False
+        while True:
+            sizes = {j: len(json.dumps(self.messages[j])) for j in range(1, len(self.messages))}
+            i = max(sizes, key=sizes.__getitem__, default=0)
+            text = (self.messages[i].get("content") or "") if i else ""  # i == 0: only the system prompt
+            if not (self._chars() > budget or sizes.get(i, 0) > each) or len(text) < 200:
+                break  # it fits, or nothing long is left to cut
+            self.messages[i] = {**self.messages[i], "content": text[: len(text) // 2] + "\n[cut to fit the context]"}
+            changed = True
+        if changed and self.session:
+            self.session.append({"type": "compaction", "messages": self.messages, "t": self._t()})
 
     def _add(self, message: dict, timing: dict | None = None) -> None:
         """Log a message. Its event carries `t` (seconds since the turn started) and the timing of the model call

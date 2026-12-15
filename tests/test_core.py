@@ -9,7 +9,7 @@ from mock_connect.server import LLM_MECH, SAFE
 
 from olas_ocb_agent.agent import Agent, AgentConfig, Session
 from olas_ocb_agent.connect_client import ConnectClient
-from olas_ocb_agent.model import MechModel, ScriptedModel
+from olas_ocb_agent.model import MechModel, ModelError, ScriptedModel
 from olas_ocb_agent.policy import Policy, SessionCaps
 from olas_ocb_agent.runtime import build
 from olas_ocb_agent.shell import PersistentShell
@@ -422,6 +422,44 @@ def test_a_long_mech_session_stays_under_the_chat_mechs_request_cap():
     a.send("go")
     assert a.n_compactions >= 2 and len(sizes) > 60
     assert max(sizes) < 100_000, max(sizes)
+
+
+def test_non_ascii_output_stays_under_the_cap_and_compaction_does_not_repeat_every_step(tmp_path):
+    # CJK escapes to 6 bytes a character in the JSON prompt: each observation alone is about 48 KB
+    prompts, summaries = [], []
+
+    class Client:
+        def call_tool(self, name, args):
+            prompts.append(len(args["prompt"].encode()))
+            last = json.loads(args["prompt"])[-1]["content"]
+            summary = "Summarise the conversation" in last
+            summaries.append(summary)
+            text = "SUMMARY: kept" if summary else "```bash\ncat big\n```"
+            return {"delivery_results": {"r": {"result": text}}, "payment": 1}
+
+    class Shell:
+        cwd = "/"
+
+        def run(self, cmd):
+            return {"output": "漢字" * 4000, "returncode": 0}
+
+    a = Agent(model=MechModel(Client(), tool="chat"), shell=Shell(), system_prompt="sys", session=Session.new(tmp_path))
+    a.config.step_limit = 30
+    a.send("go")
+    assert max(prompts) < 100_000, max(prompts)
+    steps = summaries.count(False)
+    assert steps == 30 and 0 < a.n_compactions <= steps // 2  # not one per step
+    assert Session(a.session.path).replay()[0] == a.messages  # the shortened history is what --resume replays
+    # one huge pasted message, too few messages to compact: shortened, never sent over the cap
+    b = Agent(model=MechModel(Client(), tool="chat"), shell=Shell(), system_prompt="sys")
+    b.config.step_limit = 1
+    b.send("é" * 30_000)
+    assert prompts[-1] < 100_000 and "[cut to fit the context]" in b.messages[1]["content"]
+    with pytest.raises(ModelError, match="not sent"):  # whatever gets past: refused before it is paid for
+        MechModel(Client(), tool="chat").query([{"role": "user", "content": "漢" * 20_000}])
+    c = Agent(model=MechModel(Client(), tool="chat"), shell=Shell(), system_prompt="s" * 500)
+    c._shorten(10)  # only the system prompt is long: it is never cut
+    assert c.messages == [{"role": "system", "content": "s" * 500}]
 
 
 def test_backends_without_a_request_cap_keep_the_configured_context():
