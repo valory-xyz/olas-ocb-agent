@@ -474,11 +474,15 @@ def test_pearl_sends_exactly_the_preflighted_payload(connect_ws, mock, monkeypat
     assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={usdc}", f"data={data}"]) == 0
     pid = capsys.readouterr().err.split("payload_id: ")[1].split()[0]
     sent = lambda: [e for e in mock.s.ledger if e.get("kind") == "tx"]  # noqa: E731
-    for bad in (["--payload", pid, "data=0x00"], ["--payload", "0" * 16], ["--payload", "../x"]):
+    assert len(pid) == 64  # the full sha256 of the checked call
+    bads = (["--payload", pid, "data=0x00"], ["--payload", "0" * 64], ["--payload", "../x"], ["--payload", pid[:16]])
+    for bad in bads:
         assert pearl_cli.main(["safe_transaction", *bad]) == 1  # differs, unknown, not an id: refused
     assert "data differ from preflighted payload" in capsys.readouterr().err and sent() == []
     assert pearl_cli.main(["send_transaction", "--payload", pid]) == 1  # only for the safe call it checked
     stored = tmp_path / "cache" / "pearl-payloads" / f"{pid}.json"
+    if os.name != "nt":  # POSIX modes: the store is the user's alone
+        assert stored.parent.stat().st_mode & 0o777 == 0o700
     good = stored.read_text()
     stored.write_text(good.replace(EOA[2:], "1" * 40))  # changed since the preflight: no longer its id
     assert pearl_cli.main(["safe_transaction", "--payload", pid]) == 1 and sent() == []
@@ -492,6 +496,8 @@ def test_pearl_sends_exactly_the_preflighted_payload(connect_ws, mock, monkeypat
     assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={SAFE}"]) == 0  # a self-call: refused
     out, err = capsys.readouterr()
     assert '"permitted": false' in out and "payload_id" not in err  # nothing offered to send
+    monkeypatch.delenv("XDG_CACHE_HOME")  # outside a session: the user's own ~/.cache, not a shared temp dir
+    assert pearl_cli._payload_dir() == pearl_cli.Path.home() / ".cache" / "pearl-payloads"
     from olas_ocb_agent.workspace import Workspace, build_system_prompt
 
     assert "pearl safe_transaction --payload <payload_id>" in build_system_prompt(Workspace.open(connect_ws), "x", 1)

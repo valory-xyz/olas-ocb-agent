@@ -22,7 +22,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -77,19 +76,21 @@ PAYLOAD_KEYS = ("chain", "target", "value", "data")  # what preflight_transactio
 
 
 def _payload_dir() -> Path:
-    return Path(os.environ.get("XDG_CACHE_HOME") or tempfile.gettempdir()) / "pearl-payloads"
+    """The user's own cache (in a session, the agent's: the harness sets XDG_CACHE_HOME), never a shared temp dir."""
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pearl-payloads"
 
 
 def _payload_id(payload: dict) -> str:
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def save_payload(args: dict) -> str:
-    """Keep the call a preflight checked; its id is the hash of its content."""
+    """Keep the call a preflight checked; its id is the sha256 of its content."""
     payload = {k: args[k] for k in PAYLOAD_KEYS if k in args}
-    pid = _payload_id(payload)
-    _payload_dir().mkdir(parents=True, exist_ok=True)
-    (_payload_dir() / f"{pid}.json").write_text(json.dumps(payload))
+    pid, d = _payload_id(payload), _payload_dir()
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    d.chmod(0o700)  # also when it already existed
+    (d / f"{pid}.json").write_text(json.dumps(payload))
     return pid
 
 
@@ -97,7 +98,7 @@ def load_payload(pid: str, args: dict) -> dict:
     """args with the preflighted call `pid` in them. Refused: an unknown id, a payload changed since (its content
     no longer hashes to its id), and an argument that differs from what the preflight checked."""
     payload = None
-    if re.fullmatch("[0-9a-f]{16}", pid):  # an id, never a path
+    if re.fullmatch("[0-9a-f]{64}", pid):  # an id, never a path
         with contextlib.suppress(OSError, ValueError):
             payload = json.loads((_payload_dir() / f"{pid}.json").read_text())
     if not isinstance(payload, dict) or _payload_id(payload) != pid:
