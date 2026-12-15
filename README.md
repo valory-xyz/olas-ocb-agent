@@ -25,7 +25,7 @@ first. **On Linux (and WSL2), bubblewrap must be installed** (`sudo apt-get inst
 without it. To install the agent yourself, from PyPI with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv tool install olas-ocb-agent                          # the default model (Gemini through the mech facilitator)
+uv tool install olas-ocb-agent                          # the default model (mech:chat, through Pearl Connect)
 uv tool install 'olas-ocb-agent[litellm]'               # also --model litellm:<model>, with your own API key
 ```
 
@@ -39,9 +39,9 @@ curl -LsSf https://raw.githubusercontent.com/valory-xyz/olas-ocb-agent/main/inst
 Native Windows isn't supported by the script yet; on Windows, run it in WSL2. On Linux and WSL2 the script prints a
 one-line warning when bubblewrap (`bwrap`) is missing, and still installs.
 
-- Installs `olas-ocb-agent[facilitator]==X.Y.Z` from PyPI (the script's release by default; enough for the default
-  model) with `uv tool install`, on a uv-managed Python 3.12. It never uses or changes a system Python and edits no
-  shell profile or `PATH`.
+- Installs `olas-ocb-agent[facilitator]==X.Y.Z` from PyPI (the script's release by default; the extra is empty now,
+  kept so the spec stays the same) with `uv tool install`, on a uv-managed Python 3.12. It never uses or changes a
+  system Python and edits no shell profile or `PATH`.
 - uv: always the script's own copy of a pinned uv version (in `~/.local/share/olas-ocb-agent/bin`), never a uv found
   on `PATH`. When it's missing or another version, Astral's installer for the pinned version is downloaded and its
   sha256 checked against the one in the script before it runs; the installer in turn checks the uv it downloads
@@ -74,7 +74,7 @@ On Linux and WSL2, install bubblewrap first (`sudo apt-get install bubblewrap`, 
 without it the agent refuses to start, unless you pass `--sandbox none` to run without a sandbox.
 
 ```bash
-ocb-agent --facilitator-deposit 50000000000000000           # your Pearl Connect workspace (found under ~/.operate)
+ocb-agent                                                   # your Pearl Connect workspace (found under ~/.operate)
 ocb-agent --model 'mech:<tool>@<mech address>' --model-budget 0.05
 ocb-agent --model litellm:anthropic/claude-sonnet-5-5       # bring your own key (needs the [litellm] extra)
 ocb-agent --dir ~/some/project --model litellm:deepseek/deepseek-v4.1-flash   # any directory, no chain
@@ -85,15 +85,14 @@ ocb-agent --help                                            # every flag, with i
 ocb-agent --version
 ```
 
-- **The default model** (Gemini through the mech facilitator) needs a Pearl Connect workspace. It is paid from a
-  prepaid balance that the session tops up from the Safe, up to `--facilitator-deposit` (base units:
-  `50000000000000000` is 0.05 xDAI, about 50 calls; default 0, never). Each deposit is printed when it happens and
-  listed in `/cost`. In a plain `--dir` without Connect, use `--model litellm:<model>`.
+- **The default model** is `mech:chat`, the chat mech of your Safe's chain, which is what Pearl Connect launches
+  (`--model 'mech:chat@<mech address>'`). It needs a Pearl Connect workspace, and is paid through Connect from the
+  `--model-budget` (USD, default $0.05 a session). In a plain `--dir` without Connect, use `--model litellm:<model>`.
 - **LiteLLM model options** go after `?`, joined by `&`: `tools=1` (native tool calling), `provider=<slug>` (pin one
   OpenRouter provider) and `reasoning_effort=none|minimal|low|medium|high|xhigh|max`, sent as LiteLLM's
   `reasoning_effort` (e.g. `--model 'litellm:openai/<model>?reasoning_effort=high'`); which levels a model honours is
   up to its provider. Without the option, requests carry no reasoning setting and the provider's default applies.
-  The facilitator and mech models can't set it and refuse the option.
+  Mech models can't set it and refuse the option.
 - **Approval** defaults to `--approval ask`: every value call shows a one-line summary (amounts in the token's units
   and USD, and what the session has left) and waits for y/N. A call nobody could answer (no terminal, end of input,
   the 10-minute timeout, Ctrl-C at the prompt) is refused as unanswered, not as declined.
@@ -118,19 +117,18 @@ ocb-agent --version
 - **Caches:** the user's `~/.cache` and `~/Library/Caches` are read-only to the agent; its tools cache under
   `.ocb-agent/cache` (`XDG_CACHE_HOME`, uv, pip, pre-commit, Go, Yarn, Deno, Playwright). A tool that ignores these
   variables can't write its cache on macOS.
-- **REPL commands:** `/compact`, `/cost` (model spend, each limit and what's left, deposits, blocked calls) and
+- **REPL commands:** `/compact`, `/cost` (model spend, each limit and what's left, blocked calls) and
   `/exit`. Ctrl-C kills the running command and cancels an approval prompt (on native Windows, where stdin can't be
   polled, the cancelled prompt's reader thread stays waiting and may take the next line). `--resume` prints a recap.
-  Status lines (deposits, `[blocked]` calls, the recap) go to stderr. Output has colours only at a terminal.
+  Status lines (`[blocked]` calls, the recap) go to stderr. Output has colours only at a terminal.
 - **Errors** (a mistyped flag, a model provider that fails, a missing extra) print one `ocb-agent: error: ...` line
   and exit non-zero.
 
 ## What it is
 
 1. **The harness** (`olas_ocb_agent/`): mini-swe-agent's core (bash only, plain-text actions, linear history) plus
-   chat turns, compaction, a persistent shell, resumable sessions and streaming. Model backends: Gemini through the
-   Olas mech facilitator (the default, signed through Connect, no API key), marketplace mechs through Connect, or
-   LiteLLM with your own key.
+   chat turns, compaction, a persistent shell, resumable sessions and streaming. Model backends: marketplace mechs
+   through Connect (the default, the chat mech; no API key), or LiteLLM with your own key.
 2. **Connect access:** a broker that speaks Connect's MCP and REST API, a shim `.mcp.json`, and the `pearl` command.
    Connect's skills and `signer_client.py` work unchanged.
 3. **Safety:** an OS sandbox (Seatbelt on macOS, bubblewrap on Linux and WSL2) with keys and the real token

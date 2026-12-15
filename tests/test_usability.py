@@ -397,6 +397,16 @@ def test_cost_report_with_no_caps(tmp_path):
 # ---- the brief in a plain folder ------------------------------------------------------------------------------
 
 
+def test_the_brief_states_the_safety_defaults(tmp_path, connect_ws):
+    prompt = " ".join(build_system_prompt(Workspace.open(connect_ws), sandbox.SEATBELT, 120).split())
+    assert "The OS sandbox fails closed" in prompt and "--sandbox none" in prompt
+    assert "USD caps cover native coin sent and mech payments" in prompt
+    assert "Token (ERC-20) amounts aren't in the USD caps" in prompt and "(--max-value-calls)" in prompt
+    assert "Where tokens may go is decided by Connect's whitelist" in prompt
+    plain = " ".join(build_system_prompt(Workspace.open(tmp_path), sandbox.SEATBELT, 120).split())
+    assert "USD caps" not in plain and "The OS sandbox fails closed" in plain  # no Connect: no caps to state
+
+
 def test_a_plain_folders_brief_is_read_only_unless_the_user_allows_it(tmp_path, connect_ws):
     plain = tmp_path / "proj"
     plain.mkdir()
