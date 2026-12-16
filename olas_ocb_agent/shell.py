@@ -62,6 +62,10 @@ ENV_ALLOW = {
 }
 
 
+MAX_OUTPUT = 1_000_000  # characters: a memory guard (the agent cuts output for the model, in bytes)
+ELIDED = "characters elided; narrow the command"  # the guard's note
+
+
 class PersistentShell:
     def __init__(
         self,
@@ -69,7 +73,7 @@ class PersistentShell:
         env: dict | None = None,
         wrapper: list[str] | None = None,
         timeout: int = 120,
-        max_output: int = 1_000_000,  # a memory guard: the agent cuts output for the model, in bytes
+        max_output: int = MAX_OUTPUT,
     ):
         self.cwd = self.home = str(Path(cwd).resolve())  # home: where bash restarts if the last cwd is gone
         self.closed = False  # set by close(): no command runs and no bash starts after it
@@ -279,4 +283,4 @@ def _truncate(s: str, n: int) -> str:
     if len(s) <= n:
         return s
     half = n // 2
-    return s[:half] + f"\n[... {len(s) - n} characters elided; narrow the command (head, grep, tail) ...]\n" + s[-half:]
+    return s[:half] + f"\n[... {len(s) - n} {ELIDED} (head, grep, tail) ...]\n" + s[-half:]

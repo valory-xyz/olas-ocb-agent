@@ -11,7 +11,9 @@ resumed, streaming callbacks and per-turn limits.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
 import threading
 import time
@@ -22,6 +24,7 @@ from itertools import accumulate
 from pathlib import Path
 
 from .model import ContextTooLarge
+from .shell import ELIDED, MAX_OUTPUT
 from .workspace import safe_dir, write_file
 
 ACTION_RE = re.compile(r"```(?:bash|sh)[ \t]*\n(.*?)```", re.S)  # any closing ```: the fallback, and for summaries
@@ -119,15 +122,22 @@ COST_LIMIT = (
 SUMMARY_HEAD = "[Summary of the earlier conversation]"
 
 
+SUMMARY_MAX = 8_000  # bytes: the summary is asked to stay under this, and cut to it if it doesn't
+SUMMARY_RETRY = 3  # model calls without a summary after one failed
+KEEP_OUTPUTS = 50  # saved command outputs kept in .ocb-agent/outputs (the newest)
+
+
 def is_request(m: dict) -> bool:
-    """A message the user wrote: not an observation, a nudge or a compaction summary."""
-    skip = ("<returncode>", SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE)
-    return m["role"] == "user" and not str(m.get("content") or "").startswith(skip)
+    """A message the user wrote: not an observation (tagged when it is logged), a nudge or a compaction summary."""
+    skip = (SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE)
+    return m["role"] == "user" and not m.get("observation") and not str(m.get("content") or "").startswith(skip)
 
 
 def count_turns(messages: list[dict]) -> int:
-    """The user's requests in a message list: for sessions saved before the turn count was."""
-    return sum(1 for m in messages if is_request(m))
+    """The user's requests in a message list, read from the text: for sessions saved before the turn count was (and
+    before observations were tagged)."""
+    skip = ("<returncode>", SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE)
+    return sum(1 for m in messages if m["role"] == "user" and not str(m.get("content") or "").startswith(skip))
 
 
 def size(x) -> int:
@@ -141,17 +151,34 @@ def _head_len(text: str, room: int) -> int:
     return next(i for i, used in enumerate(accumulate(size(c) - 2 for c in text)) if used > room)
 
 
-def cut_output(text: str, limit: int, path: str | None) -> str:
-    """text, or its head and tail around one note, at most `limit` serialized bytes in all. The note names the file
-    holding the full output (path), or says it couldn't be saved."""
+def cut_output(text: str, limit: int, where: str) -> str:
+    """text, or its head and tail around one note (saying `where` the rest is), at most `limit` serialized bytes in
+    all: a limit below the note's own size keeps the note alone. A pure function: replay re-applies it."""
     total = size(text) - 2
     if total <= limit:
         return text
-    where = f"the full output is in {path} (grep, sed or tail it)" if path else "the full output could not be saved"
-    note = f"\n[... output cut to its head and tail: {total} bytes in all; {where} ...]\n"
+    note = f"\n[... cut to its head and tail: {total} bytes in all; {where} ...]\n"
     room = max(limit - (size(note) - 2), 0) // 2
     head, tail = _head_len(text, room), _head_len(text[::-1], room)
     return text[:head] + note + text[len(text) - tail :]
+
+
+def _share(sizes: list[int], room: int) -> int:
+    """The largest c with sum(min(s, c)) <= room: what each item may keep when together they must fit in room."""
+    used, n = 0, len(sizes)
+    for k, s in enumerate(sorted(sizes)):
+        if s * (n - k) > room - used:
+            return max((room - used) // (n - k), 0)
+        used += s
+    return max(sizes, default=0)
+
+
+CUT_FOR_SUMMARY = "cut for the summary request"
+
+
+def _cut_reply(m: dict, limit: int) -> dict:
+    """An older reply cut to its head and tail (its tool calls, if any, kept whole)."""
+    return {**m, "content": cut_output(m.get("content") or "", limit, "an older reply, cut to save context")}
 
 
 OBS_RC_RE = re.compile(r"<returncode>(-?\d+)</returncode>")
@@ -164,8 +191,8 @@ MASKED = (
 
 
 def is_observation(m: dict) -> bool:
-    """A command's output (a user message, or a native tool result)."""
-    return m["role"] in ("user", "tool") and str(m.get("content") or "").startswith("<returncode>")
+    """A command's output (a user message, or a native tool result), tagged when it is logged: never the user's text."""
+    return bool(m.get("observation"))
 
 
 def mask(m: dict) -> dict:
@@ -181,8 +208,8 @@ def mask(m: dict) -> dict:
 SUMMARY_PROMPT = (
     "Summarise the conversation so far for your own later use; it will replace the older messages. Keep: "
     "the user's goals and instructions, decisions taken, facts learned (addresses, amounts, tx hashes, "
-    "request ids, file paths), what was done and what is still pending, and any errors. Be complete but terse. "
-    "Do not include a bash block."
+    "request ids, file paths), what was done and what is still pending, and any errors. Be complete but terse: "
+    f"at most {SUMMARY_MAX} characters. Do not include a bash block."
 )
 
 
@@ -203,8 +230,9 @@ def _secs(s: float) -> float:
 
 
 def _view(messages: list[dict]) -> list[dict]:
-    """The messages as the model is sent them: without record-only fields (`dropped`)."""
-    return [{k: v for k, v in m.items() if k != "dropped"} if "dropped" in m else m for m in messages]
+    """The messages as the model is sent them: without record-only fields (`dropped`, `observation`)."""
+    record = ("dropped", "observation")
+    return [{k: v for k, v in m.items() if k not in record} if any(k in m for k in record) else m for m in messages]
 
 
 def _flatten_tools(messages: list[dict]) -> list[dict]:
@@ -259,6 +287,8 @@ class Session:
                 messages = ev["messages"]
             elif ev["type"] == "mask":  # the observations at these indices, stubbed as when it was logged
                 messages = [mask(m) if i in ev["at"] else m for i, m in enumerate(messages)]
+            elif ev["type"] == "cut":  # older replies, cut to their head and tail as when it was logged
+                messages = [_cut_reply(m, ev["limit"]) if i in ev["at"] else m for i, m in enumerate(messages)]
             elif ev["type"] == "state":
                 state.update(ev["state"])
         return messages, state
@@ -297,6 +327,7 @@ class Agent:
     last_request: str = ""  # the latest of them (first 500 characters), for the recap on --resume
     # monotonic start of the current turn (of the agent, before its first turn): events log `t` from it
     t0: float = field(default=0.0, init=False, repr=False)
+    _summary_after: int = field(default=0, init=False, repr=False)  # after a failed summary: no other before this call
 
     def __post_init__(self):
         self.t0 = time.monotonic()
@@ -421,6 +452,7 @@ class Agent:
             self._fit(ui)
             if self.cost >= self.config.cost_limit:  # checked before each model call: no call starts past the limit
                 return self._stop(COST_LIMIT.format(limit=self.config.cost_limit, cost=self.cost), ui)
+            self._check_send()
             reply, timing = self._query(self.messages, on_token=ui.on_token)
             self._count(reply)
             self._save_state()  # the call's spend, before anything else can fail
@@ -453,7 +485,8 @@ class Agent:
                 if out.get("closed"):
                     return self._stop(SHELL_CLOSED, ui)
                 ui.on_observation(out)
-                self._add({"role": "tool", "tool_call_id": calls[0]["id"], "content": self._observation(out)}, ran)
+                tool = {"role": "tool", "tool_call_id": calls[0]["id"], "content": self._observation(out)}
+                self._add({**tool, "observation": True}, ran)
                 for c in calls[1:]:
                     self._add(
                         {
@@ -495,7 +528,8 @@ class Agent:
             if out.get("closed"):
                 return self._stop(SHELL_CLOSED, ui)
             ui.on_observation(out)
-            self._add({"role": "user", "content": self._observation(out) + (DROPPED if dropped else "")}, ran)
+            seen = self._observation(out) + (DROPPED if dropped else "")
+            self._add({"role": "user", "content": seen, "observation": True}, ran)
             self._save_state()
         return self._stop(f"[ocb-agent] step limit {self.config.step_limit} reached for this turn.", ui)
 
@@ -510,27 +544,24 @@ class Agent:
         history stays as it is and the turn goes on."""
         ui = ui or UI()
         msgs = self.messages
-        first, latest, summary = self._pinned()
-        lo = max(first or 0, summary + 1 if summary is not None else 0) + 1  # the previous summary is summarised
-        k = len(msgs)
-        while k > lo:
-            tail -= 0 if k - 1 == latest else size(msgs[k - 1]) + 2
-            if tail < 0:
-                break
-            k -= 1
-        while k < len(msgs) and msgs[k]["role"] != "user":  # the kept tail starts on a user message, not a tool result
-            k += 1
-        covered = [i for i in range(1, k) if i not in (first, latest)]
+        first, latest, k, covered = self._split(tail)
         if not covered:
             return
-        req = [msgs[0], *_flatten_tools(msgs[1:k]), {"role": "user", "content": SUMMARY_PROMPT}]
+        # the request is temporary: its messages are cut to their head and tail until it fits the target
+        middle, prompt = _flatten_tools(msgs[1:k]), {"role": "user", "content": SUMMARY_PROMPT}
+        target = self._limits()[1]
+        if size([msgs[0], *middle, prompt]) > target:
+            bare = size([msgs[0], *({**m, "content": ""} for m in middle), prompt])
+            keep = _share([size(m["content"]) - 2 for m in middle], target - bare)
+            middle = [{**m, "content": cut_output(m["content"], keep, CUT_FOR_SUMMARY)} for m in middle]
         try:
-            reply, timing = self._query(req)
+            reply, timing = self._query([msgs[0], *middle, prompt])
         except Exception as e:  # noqa: BLE001 - a failed summary isn't fatal: the masked history goes on
+            self._summary_after = self.n_calls + SUMMARY_RETRY  # not tried again at every step
             ui.on_info(f"[ocb-agent] the summary failed, going on without it: {e}")
             return
         self._count(reply)
-        text = ACTION_RE.sub("", reply["content"]).strip()
+        text = cut_output(ACTION_RE.sub("", reply["content"]).strip(), SUMMARY_MAX, "the summary, cut to its limit")
         self.messages = [
             msgs[0],
             *(msgs[i] for i in dict.fromkeys((first, latest)) if i is not None and i < k),
@@ -545,6 +576,22 @@ class Agent:
         ui.on_info(f"[ocb-agent] compacted {len(covered)} messages into a summary")
 
     # ---- internals -----------------------------------------------------
+    def _split(self, tail: float) -> tuple[int | None, int | None, int, list[int]]:
+        """(first task, latest user message, start of the kept tail, the messages a summary covers): the tail is the
+        newest messages within `tail` bytes, starting on a user message."""
+        msgs = self.messages
+        first, latest, summary = self._pinned()
+        lo = max(first or 0, summary + 1 if summary is not None else 0) + 1  # the previous summary is summarised
+        k = len(msgs)
+        while k > lo:
+            tail -= 0 if k - 1 == latest else size(msgs[k - 1]) + 2
+            if tail < 0:
+                break
+            k -= 1
+        while k < len(msgs) and msgs[k]["role"] != "user":  # the kept tail starts on a user message, not a tool result
+            k += 1
+        return first, latest, k, [i for i in range(1, k) if i not in (first, latest)]
+
     def _observation(self, out: dict) -> str:
         """A command's output for the model: over the backend's share, cut to its head and tail once, here, with the
         full output saved to a file the note names."""
@@ -555,21 +602,32 @@ class Agent:
         )
         output, limit = out["output"].rstrip("\n"), self._limits()[2]
         if size(output) - 2 > limit:
-            output = cut_output(output, limit, self._save_output(output))
+            path = self._save_output(output)
+            if path is None:
+                where = "the full output could not be saved"
+            elif ELIDED in output:  # the shell's memory guard cut it first: the file holds what was left
+                where = f"the output is saved in {path}, already cut by the shell to {MAX_OUTPUT:,} characters"
+            else:
+                where = f"the full output is in {path} (grep, sed or tail it)"
+            output = cut_output(output, limit, where)
         return OBSERVATION.format(rc=out["returncode"], timeout=timeout, output=output)
 
     def _save_output(self, text: str) -> str | None:
-        """Save a command's full output under the agent's directory (.ocb-agent/outputs): its path, or None."""
+        """Save a command's full output under the agent's directory (.ocb-agent/outputs), keeping the newest
+        KEEP_OUTPUTS files: its path (POSIX form), or None."""
         home = getattr(self.shell, "home", None)
         if not home:
             return None
         try:
-            name = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.txt"
-            path = safe_dir(Path(home), ".ocb-agent", "outputs") / name
+            outputs = safe_dir(Path(home), ".ocb-agent", "outputs")
+            path = outputs / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.txt"
             write_file(path, text)
         except (OSError, RuntimeError):  # a read-only directory, a planted symlink: the note says it wasn't saved
             return None
-        return str(path)
+        with contextlib.suppress(OSError):  # the oldest go; one that can't is left
+            for old in sorted(outputs.glob("*.txt"), key=os.path.getmtime)[:-KEEP_OUTPUTS]:
+                old.unlink()
+        return path.as_posix()
 
     def _limits(self) -> tuple[int, int, int]:
         """(cap, target, output) in serialized bytes: the request's hard limit, the most the history is kept at, and
@@ -610,19 +668,37 @@ class Agent:
                 f"the system prompt is {system} bytes: it leaves {target - system} of the model's {target}-byte "
                 f"context budget, and a conversation needs {floor}. Shorten the brief (AGENTS.md) or its skills."
             )
-        first, latest, _ = self._pinned()
+        first, _, summary = self._pinned()
         view = _view(self.messages)
-        fixed = sum(size(view[i]) + 2 for i in self._fixed() - ({latest} - {first})) + size(user) + 2
+        pair = () if summary is None else (summary, summary + 1)  # the summary and its reply
+        part = {
+            "the system prompt": system,
+            "the first task": 0 if first is None else size(view[first]) + 2,
+            "the latest summary": sum(size(view[i]) + 2 for i in pair if i < len(view)),
+        }
+        fixed = system + part["the first task"] + part["the latest summary"] + size(user) + 2
         if target - fixed < floor:
+            pinned = ", ".join(f"{name} ({n})" for name, n in part.items() if n)
             raise ContextTooLarge(
-                f"the message is {size(user)} bytes: with the system prompt and the pinned messages it leaves "
-                f"{target - fixed} of the model's {target}-byte context budget, and a conversation needs {floor}. "
-                "Not sent (nothing paid): save long text to a file in the working directory and ask for it to be read."
+                f"the message is {size(user)} bytes: with {pinned} it leaves {target - fixed} of the model's "
+                f"{target}-byte context budget, and a conversation needs {floor}. Not sent (nothing paid): save long "
+                "text to a file in the working directory and ask for it to be read."
+            )
+
+    def _check_send(self) -> None:
+        """Right before a turn's model call: refuse a request over the cap, and say what to do next."""
+        cap = self._limits()[0]
+        if (n := size(_view(self.messages))) > cap:
+            what = "Run /compact, or start a new session." if self._split(0)[3] else "Start a new session."
+            raise ContextTooLarge(
+                f"the request is {n} bytes, over the {cap}-byte limit: not sent (nothing paid). Commands this turn "
+                f"already ran did run: check balances or the history before redoing any of them. {what}"
             )
 
     def _fit(self, ui: UI) -> None:
         """Before each model call: over budget, mask the oldest observations down to half of it (never the newest
-        2); summarise only if that isn't enough, keeping a tail of half the free budget."""
+        2); summarise only if that isn't enough, keeping a tail of half the free budget. If there is still too much
+        (the summary failed, or waits after a failure), cut older replies (not the newest 2) to their head and tail."""
         variable, free = self._budget()
         if variable <= free:
             return
@@ -638,8 +714,23 @@ class Agent:
         if at and self.session:
             self.session.append({"type": "mask", "at": at, "t": self._t()})
         variable, free = self._budget()
-        if variable > free:
+        if variable > free and self.n_calls >= self._summary_after:
             self.compact(ui, tail=free / 2)
+            variable, free = self._budget()
+        if variable > free:
+            self._cut_replies(variable, free)
+
+    def _cut_replies(self, variable: int, free: int) -> None:
+        """Cut older replies (not the newest 2, nor the summary's) to their head and tail, down to half the budget."""
+        fixed = self._fixed()
+        replies = [i for i, m in enumerate(self.messages) if m["role"] == "assistant" and i not in fixed][:-2]
+        sizes = [size(self.messages[i].get("content") or "") - 2 for i in replies]
+        keep = _share(sizes, int(free / 2 - (variable - sum(sizes))))
+        at = [i for i, n in zip(replies, sizes, strict=True) if n > keep]
+        for i in at:
+            self.messages[i] = _cut_reply(self.messages[i], keep)
+        if at and self.session:
+            self.session.append({"type": "cut", "at": at, "limit": keep, "t": self._t()})
 
     def _add(self, message: dict, timing: dict | None = None) -> None:
         """Log a message. Its event carries `t` (seconds since the turn started) and the timing of the model call

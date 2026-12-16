@@ -6,18 +6,25 @@ import json
 import pytest
 
 from olas_ocb_agent.agent import (
+    CUT_FOR_SUMMARY,
+    KEEP_OUTPUTS,
     MASKED_RE,
     OBSERVATION,
     SUMMARY_HEAD,
+    SUMMARY_MAX,
+    SUMMARY_RETRY,
     UI,
     Agent,
     AgentConfig,
     Session,
+    _share,
     cut_output,
+    is_request,
     mask,
 )
 from olas_ocb_agent.connect_client import ConnectError
 from olas_ocb_agent.model import ContextTooLarge, MechModel, ModelError, ScriptedModel
+from olas_ocb_agent.shell import ELIDED, MAX_OUTPUT
 
 
 class Mech:
@@ -56,14 +63,19 @@ def obs(output, rc=0):
     return OBSERVATION.format(rc=rc, timeout="", output=output)
 
 
+def obs_msg(output, rc=0, **extra):
+    """An observation as the agent logs it: tagged, so it can be masked."""
+    return {"role": "user", "content": obs(output, rc), "observation": True, **extra}
+
+
 @pytest.mark.parametrize("unit", ["a", '"', "\n", "漢", "😀"])
 def test_output_is_cut_to_its_head_and_tail_in_serialized_bytes(unit):
     text = "START" + unit * 50_000 + "END"
-    out = cut_output(text, 12_000, "/w/.ocb-agent/outputs/x.txt")
+    out = cut_output(text, 12_000, "the rest is elsewhere")
     assert len(json.dumps(out)) - 2 <= 12_000 and out.startswith("START") and out.endswith("END")
-    assert out.count("[... output cut") == 1 and "the full output is in /w/.ocb-agent/outputs/x.txt" in out
-    assert cut_output("short", 12_000, None) == "short"
-    assert "could not be saved" in cut_output(text, 1_000, None)
+    assert out.count("[... cut to its head and tail") == 1 and "the rest is elsewhere" in out
+    assert cut_output("short", 12_000, "x") == "short"
+    assert _share([5, 1, 3], 100) == 5 and _share([], 10) == 0 and _share([10, 10, 1], 9) == 4
 
 
 def test_a_long_output_is_cut_once_on_arrival_and_saved_in_full(tmp_path):
@@ -75,7 +87,7 @@ def test_a_long_output_is_cut_once_on_arrival_and_saved_in_full(tmp_path):
     seen = a.messages[3]["content"]
     assert len(json.dumps(seen)) < 12_500 and "ERROR: execution reverted" in seen and seen.startswith("<returncode>1")
     (saved,) = (tmp_path / ".ocb-agent" / "outputs").iterdir()
-    assert saved.read_text(encoding="utf-8") == full and str(saved) in seen
+    assert saved.read_text(encoding="utf-8") == full and f"the full output is in {saved.as_posix()} (" in seen
     a.shell = Shell(full)  # no directory of its own: cut all the same, and the note says so
     assert "could not be saved" in a._observation(a.shell.run("x"))
     blocked = tmp_path / "blocked"
@@ -85,6 +97,16 @@ def test_a_long_output_is_cut_once_on_arrival_and_saved_in_full(tmp_path):
     assert "could not be saved" in a._observation(a.shell.run("x"))
 
 
+def test_the_note_says_when_the_shell_cut_the_output_first_and_only_the_newest_outputs_are_kept(tmp_path):
+    a = Agent(model=MechModel(Mech(), tool="chat"), shell=Shell("", home=tmp_path), system_prompt="s")
+    guarded = "a" * 20_000 + f"\n[... 5 {ELIDED} (head, grep, tail) ...]\n" + "b" * 20_000
+    note = a._observation({"output": guarded, "returncode": 0})
+    assert f"already cut by the shell to {MAX_OUTPUT:,} characters" in note and "full output" not in note
+    for _ in range(KEEP_OUTPUTS + 5):
+        a._observation({"output": "x" * 20_000, "returncode": 0})
+    assert len(list((tmp_path / ".ocb-agent" / "outputs").glob("*.txt"))) == KEEP_OUTPUTS
+
+
 def test_old_outputs_are_masked_oldest_first_and_the_newest_two_kept(tmp_path):
     ids = [f"0x{i:040x}" for i in range(1, 6)] + ["0x" + "ab" * 32]
     m = Mech()
@@ -92,9 +114,9 @@ def test_old_outputs_are_masked_oldest_first_and_the_newest_two_kept(tmp_path):
     a._add({"role": "user", "content": "go"})
     for i in range(9):
         a._add({"role": "assistant", "content": f"```bash\ncmd {i}\n```"})
-        a._add({"role": "user", "content": obs(f"{ids[0]} {ids[0]} {' '.join(ids[1:])}\n" + "x" * 11_000, rc=i % 2)})
+        a._add(obs_msg(f"{ids[0]} {ids[0]} {' '.join(ids[1:])}\n" + "x" * 11_000, rc=i % 2))
     a._add({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {}}]})
-    a._add({"role": "tool", "tool_call_id": "c1", "content": obs("y" * 11_000)})
+    a._add({**obs_msg("y" * 11_000), "role": "tool", "tool_call_id": "c1"})
     before = [dict(x) for x in a.messages]
     a._fit(UI())
     masked = [i for i, x in enumerate(a.messages) if MASKED_RE.match(str(x.get("content")))]
@@ -109,7 +131,7 @@ def test_old_outputs_are_masked_oldest_first_and_the_newest_two_kept(tmp_path):
     assert Session(a.session.path).replay()[0] == a.messages
     # a second pass: the stubs aren't masked again (no repeated markers), and the native tool pair stays whole
     for _ in range(6):
-        a._add({"role": "user", "content": obs("z" * 11_000)})
+        a._add(obs_msg("z" * 11_000))
     a._fit(UI())
     (second,) = [e["at"] for e in a.session.events() if e["type"] == "mask"][1:]
     assert not set(second) & set(masked) and all(stub.count("<masked>") <= 1 for stub in map(str, a.messages))
@@ -127,6 +149,7 @@ def test_a_long_mech_session_masks_rarely_never_summarises_and_stays_under_the_c
     a.send("go")
     masks = [e for e in a.session.events() if e["type"] == "mask"]
     assert len(m.prompts) == 60 and max(m.sizes()) < 100_000 and m.summaries == 0
+    assert not any("observation" in x for p in m.prompts for x in p)  # the tag is the log's, never sent
     assert 1 <= len(masks) <= 60 // 2  # a rare, large step, not a trim every step
     assert Session(a.session.path).replay()[0] == a.messages
 
@@ -146,17 +169,92 @@ def test_a_summary_keeps_the_first_task_the_latest_message_and_itself_verbatim(t
     assert Session(sess.path).replay()[0] == a.messages
 
 
-def test_a_failed_summary_goes_on_with_the_masked_history(tmp_path):
+def test_a_failed_summary_goes_on_cuts_older_replies_and_waits_before_the_next(tmp_path):
     m = Mech(summary=None)
     infos = []
-    a = Agent(model=MechModel(m, tool="chat"), shell=None, system_prompt="sys")
+    a = Agent(model=MechModel(m, tool="chat"), shell=None, system_prompt="sys", session=Session.new(tmp_path))
     a._add({"role": "user", "content": "go"})
-    for _ in range(12):
-        a._add({"role": "assistant", "content": "x" * 8_000})
+    for i in range(12):
+        a._add({"role": "assistant", "content": f"{i}" + "x" * 8_000 + "END"})
     before = list(a.messages)
     a._fit(UI(on_info=infos.append))
-    assert m.summaries == 1 and a.messages == before and a.n_compactions == 0
-    assert "the summary failed, going on without it" in infos[0]
+    assert m.summaries == 1 and a.n_compactions == 0 and "the summary failed, going on without it" in infos[0]
+    variable, free = a._budget()
+    assert variable <= free / 2 and a.messages[:2] == before[:2] and a.messages[-2:] == before[-2:]
+    assert all(x["content"].endswith("END") and "an older reply, cut" in x["content"] for x in a.messages[2:-2])
+    assert Session(a.session.path).replay()[0] == a.messages  # the cut event replays
+    for _ in range(12):
+        a._add({"role": "assistant", "content": "y" * 8_000})
+    a._fit(UI())  # over budget again, but no model call since the failure: no summary yet, the replies are cut
+    assert m.summaries == 1 and a._budget()[0] <= a._budget()[1]
+
+
+def test_a_failing_summary_is_tried_every_few_steps_not_every_step():
+    # ~12 KB replies: with the newest 2 replies and outputs kept whole, the older replies are cut instead
+    m = Mech(reply="```bash\ncat > f.py <<'X'\n" + 'print("hi")\n' * 1_000 + "X\n```", summary=None)
+    a = Agent(model=MechModel(m, tool="chat"), shell=Shell("o" * 20_000), system_prompt="s" * 30_000)
+    a.config.step_limit = 30
+    a.send("write the files")
+    steps = len(m.prompts) - m.summaries
+    assert steps == 30 and 2 <= m.summaries <= steps // SUMMARY_RETRY and max(m.sizes()) < 100_000
+
+
+def test_long_unmaskable_replies_never_leave_the_session_stuck():
+    # a 30 KB system prompt, ~30 KB heredoc replies, 20 KB outputs: the summary request is cut to fit, so the session
+    # recovers, and /compact works in the same state
+    m = Mech(reply="```bash\ncat > f.py <<'X'\n" + 'print("hi")\n' * 2_142 + "X\n```")
+    a = Agent(model=MechModel(m, tool="chat"), shell=Shell("o" * 20_000), system_prompt="s" * 30_000)
+    a.config.step_limit = 30
+    a.send("write the files")
+    assert len(m.prompts) - m.summaries == 30 and m.summaries >= 1 and max(m.sizes()) < 100_000
+    n = a.n_compactions
+    a.compact()
+    assert a.n_compactions == n + 1
+    a.config.step_limit = 1
+    a.send("continue")
+    assert max(m.sizes()) < 100_000
+
+
+def test_a_summary_request_that_would_be_over_the_cap_is_cut_to_fit():
+    m = Mech(summary="S" * 20_000)  # and a summary over its limit is cut to it
+    a = Agent(model=MechModel(m, tool="chat"), shell=None, system_prompt="s" * 30_000)
+    a._add({"role": "user", "content": "go"})
+    for i in range(6):
+        a._add({"role": "assistant", "content": f"reply {i} " + "x" * 30_000})
+    assert len(json.dumps(a.messages)) > 200_000
+    a.compact()
+    (req,) = m.prompts
+    assert len(json.dumps(req)) <= 90_000 and all(CUT_FOR_SUMMARY in x["content"] for x in req[2:-1])
+    assert req[2]["content"].startswith("reply 0") and a.n_compactions == 1
+    summary = a.messages[2]["content"]
+    assert summary.startswith(SUMMARY_HEAD) and "the summary, cut to its limit" in summary
+    assert len(summary) <= SUMMARY_MAX + len(SUMMARY_HEAD) + 1
+    with pytest.raises(ContextTooLarge, match=r"the latest summary \(\d+\)"):  # named when it is part of the reason
+        a.send("x" * 40_000)
+
+
+def test_the_over_limit_error_says_what_already_ran_and_what_to_do():
+    a = Agent(model=ScriptedModel([]), shell=None, system_prompt="s", config=AgentConfig(context_bytes=1_000))
+    a._add({"role": "user", "content": "x" * 2_000})
+    with pytest.raises(ContextTooLarge, match=r"did run: check balances or the history .* Start a new session\.$"):
+        a._check_send()  # nothing a summary could cover: /compact isn't suggested
+    a._add({"role": "assistant", "content": "y" * 100})
+    a._add({"role": "user", "content": "z"})
+    with pytest.raises(ContextTooLarge, match=r"Run /compact, or start a new session\.$"):
+        a._check_send()
+
+
+def test_a_user_message_that_looks_like_an_observation_is_never_masked():
+    a = Agent(model=MechModel(Mech(), tool="chat"), shell=None, system_prompt="s")
+    paste = "<returncode>1</returncode> was in my CI log; here it is:\n" + "log line\n" * 2_000
+    a._add({"role": "user", "content": "go"})
+    a._add({"role": "user", "content": paste})
+    for _ in range(12):
+        a._add({"role": "assistant", "content": "```bash\nx\n```"})
+        a._add(obs_msg("y" * 11_000))
+    a._fit(UI())
+    assert a.messages[2]["content"] == paste and is_request(a.messages[2])
+    assert any(MASKED_RE.match(x["content"]) for x in a.messages if x.get("observation"))
 
 
 def test_a_paste_that_fits_is_sent_verbatim_and_one_too_big_is_refused_unpaid():
