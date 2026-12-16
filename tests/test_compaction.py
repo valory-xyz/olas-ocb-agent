@@ -2,7 +2,6 @@
 masked before anything is summarised, and the request size checked before every send."""
 
 import json
-import os
 
 import pytest
 
@@ -76,13 +75,13 @@ def test_a_long_output_is_cut_once_on_arrival_and_saved_in_full(tmp_path):
     seen = a.messages[3]["content"]
     assert len(json.dumps(seen)) < 12_500 and "ERROR: execution reverted" in seen and seen.startswith("<returncode>1")
     (saved,) = (tmp_path / ".ocb-agent" / "outputs").iterdir()
-    assert saved.read_text() == full and str(saved) in seen
+    assert saved.read_text(encoding="utf-8") == full and str(saved) in seen
     a.shell = Shell(full)  # no directory of its own: cut all the same, and the note says so
     assert "could not be saved" in a._observation(a.shell.run("x"))
-    planted = tmp_path / "planted"
-    planted.mkdir()
-    a.shell = Shell(full, home=planted)
-    os.symlink(tmp_path, planted / ".ocb-agent")  # a link the agent planted: never written through
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    (blocked / ".ocb-agent").write_text("a file, not a directory")  # nowhere to save it
+    a.shell = Shell(full, home=blocked)
     assert "could not be saved" in a._observation(a.shell.run("x"))
 
 

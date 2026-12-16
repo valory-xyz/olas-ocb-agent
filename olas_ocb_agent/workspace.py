@@ -52,7 +52,7 @@ def write_file(path: Path, text: str, mode: int = 0o600) -> None:
         os.fchmod(fd, mode)
     else:  # pragma: no cover - Windows (Python < 3.13)
         os.chmod(tmp, mode)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:  # a saved command output may hold any text
         f.write(text)
     os.replace(tmp, path)
 
