@@ -95,8 +95,8 @@ and the observation says so.
 |---|---|---|
 | Chat | a reply with no bash block ends the turn and goes to the user | Pearl is conversational, not one-shot |
 | Shell state | one persistent bash (cd, exports, venvs persist); stdin is `/dev/null`; each command and its end marker (a fresh random nonce) go to bash as one line, so the command can't read the nonce or end its own output early; a reported cwd that isn't a directory is ignored; on timeout, kill the process group and restart in the same cwd (or the starting one, if that is gone); once closed, the shell stays closed and a running turn ends | real work needs state between commands; a hung command must not hang the agent; a turn its caller gave up on must not act after the session closed |
-| Long sessions | compaction: past 75% of the context budget, the model summarises the old messages; the last N stay verbatim | sessions outlive a context window |
-| Resume | an append-only JSONL session (messages, compactions, cwd, everything spent, the approved request ids, the model calls and tokens counted) in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/` (default `~/.local/state`), outside the agent's directory and denied to the sandbox (read and write, every workspace's sessions); without a sandbox (only with an explicit `--sandbox none`) this protection doesn't hold; `--resume last` replays it with the same caps | a crash or restart must not reset the caps or lose the work, and the agent must not edit its own ledger or history |
+| Long sessions | one measure, the request's serialized bytes. A command's output is cut once, on arrival, to its head and tail, with the full output saved under `.ocb-agent/outputs/` and its path in the note. The fixed parts (system prompt, first task, latest summary, latest user message) are budgeted first and never cut: a system prompt that leaves too little room fails before any paid call, and a user message too big to fit is refused, not cut. Over budget, the oldest outputs (never the newest 2) become stubs that keep the returncode and up to 4 addresses or hashes, down to half the budget; only if that isn't enough does the model summarise the older messages, keeping a tail of half the free budget. A failed summary leaves the masked history | sessions outlive a context window; masking is free and rare, a summary paid and rarer |
+| Resume | an append-only JSONL session (messages, masks, compactions, cwd, everything spent, the approved request ids, the model calls and tokens counted) in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/` (default `~/.local/state`), outside the agent's directory and denied to the sandbox (read and write, every workspace's sessions); without a sandbox (only with an explicit `--sandbox none`) this protection doesn't hold; `--resume last` replays it with the same caps | a crash or restart must not reset the caps or lose the work, and the agent must not edit its own ledger or history |
 | Streaming | `on_token`, `on_action` and `on_observation` callbacks | the CLI prints them; Pearl's UI would render them |
 | Limits | steps per turn, cost per session, a model budget in the mech's payment units | runaway loops and runaway spend |
 | Context | Connect's brief (`AGENTS.md`), a skills index (name, description, path; read on demand), the harness rules | the model learns Connect from Connect's own docs, without loading every skill |
@@ -110,8 +110,9 @@ and the observation says so.
   token's base units, and each request's `max_payment` is capped at what remains, so the mech refuses before
   payment rather than overspending. Pending request ids are resumed with `mech_result`, never resent. Model calls go
   from the harness to Connect directly, not through the broker: the user sets a budget instead of approving every
-  completion. The chat mech refuses a prompt over 100,000 bytes (and still charges for it), so a mech model
-  compacts the history at a smaller context (80,000 characters of serialized prompt) than other backends (400,000).
+  completion. The chat mech's request limit is 100,000 bytes (it refuses a longer prompt and still charges for it),
+  so a mech model keeps the history under 90,000 bytes of serialized prompt and cuts each output to 12,000; other
+  backends use 75% of 400,000 bytes and 40,000. A request over the limit is refused before it is sent.
 - **`LitellmModel`:** bring-your-own-key, with token streaming. **`ScriptedModel`:** tests and oracle runs.
 
 ## Connect access (`broker.py`, `pearl_cli.py`, `workspace.py`)

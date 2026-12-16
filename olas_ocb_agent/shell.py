@@ -69,7 +69,7 @@ class PersistentShell:
         env: dict | None = None,
         wrapper: list[str] | None = None,
         timeout: int = 120,
-        max_output: int = 10000,
+        max_output: int = 1_000_000,  # a memory guard: the agent cuts output for the model, in bytes
     ):
         self.cwd = self.home = str(Path(cwd).resolve())  # home: where bash restarts if the last cwd is gone
         self.closed = False  # set by close(): no command runs and no bash starts after it
