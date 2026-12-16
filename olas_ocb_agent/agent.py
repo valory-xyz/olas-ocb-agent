@@ -698,7 +698,8 @@ class Agent:
     def _fit(self, ui: UI) -> None:
         """Before each model call: over budget, mask the oldest observations down to half of it (never the newest
         2); summarise only if that isn't enough, keeping a tail of half the free budget. If there is still too much
-        (the summary failed, or waits after a failure), cut older replies (not the newest 2) to their head and tail."""
+        (the summary failed, or waits after a failure), cut older replies (not the newest 2) to their head and tail;
+        a request still over the cap tries the summary again, wait or not."""
         variable, free = self._budget()
         if variable <= free:
             return
@@ -714,11 +715,14 @@ class Agent:
         if at and self.session:
             self.session.append({"type": "mask", "at": at, "t": self._t()})
         variable, free = self._budget()
-        if variable > free and self.n_calls >= self._summary_after:
+        waiting = self.n_calls < self._summary_after  # a summary failed lately: wait, while the request still fits
+        if variable > free and not waiting:
             self.compact(ui, tail=free / 2)
             variable, free = self._budget()
         if variable > free:
             self._cut_replies(variable, free)
+            if waiting and size(_view(self.messages)) > self._limits()[0]:  # over the cap: only a summary can fit it
+                self.compact(ui, tail=self._budget()[1] / 2)
 
     def _cut_replies(self, variable: int, free: int) -> None:
         """Cut older replies (not the newest 2, nor the summary's) to their head and tail, down to half the budget."""

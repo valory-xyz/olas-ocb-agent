@@ -199,6 +199,29 @@ def test_a_failing_summary_is_tried_every_few_steps_not_every_step():
     assert steps == 30 and 2 <= m.summaries <= steps // SUMMARY_RETRY and max(m.sizes()) < 100_000
 
 
+def test_after_a_failed_summary_a_request_over_the_cap_tries_the_summary_again_on_the_next_send():
+    # 40 KB heredoc replies and 12 KB outputs: the newest 2 of each are over the cap without a summary. The summary
+    # fails once, and the send is refused before any model call (so the call count can't advance past the wait);
+    # the next send still tries the summary, and the session recovers without /compact
+    class Flaky(Mech):
+        fails = 1
+
+        def call_tool(self, name, args):
+            if "Summarise the conversation" in json.loads(args["prompt"])[-1]["content"] and self.fails:
+                self.fails -= 1
+                raise ConnectError("mech timeout")
+            return super().call_tool(name, args)
+
+    m = Flaky(reply="```bash\ncat > f.py <<'X'\n" + 'print("hi")\n' * 2_857 + "X\n```")
+    a = Agent(model=MechModel(m, tool="chat"), shell=Shell("o" * 12_000), system_prompt="s" * 5_000)
+    with pytest.raises(ContextTooLarge, match="over the 100000-byte limit"):
+        a.send("write the files")
+    assert m.fails == 0 and a.n_calls < a._summary_after  # failed, and still within the wait
+    a.config.step_limit = 5
+    a.send("continue")
+    assert m.summaries >= 1 and max(m.sizes()) < 100_000
+
+
 def test_long_unmaskable_replies_never_leave_the_session_stuck():
     # a 30 KB system prompt, ~30 KB heredoc replies, 20 KB outputs: the summary request is cut to fit, so the session
     # recovers, and /compact works in the same state
