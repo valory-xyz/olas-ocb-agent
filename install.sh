@@ -71,9 +71,9 @@ esac
 # Only the facilitator extra, now empty and kept so the installed spec stays the same. The `mcp` dependency lives in
 # the `litellm` extra.
 spec="${OCB_AGENT_SPEC:-olas-ocb-agent[facilitator]==$version}"
-# Another release isn't held to this one's upload time: it may be newer.
+# Another release or a custom spec isn't held to this one's upload time: it may be newer.
 self_pin="$RELEASE_TIME"
-[ "$version" = "$DEFAULT_VERSION" ] || self_pin=false
+[ "$version" = "$DEFAULT_VERSION" ] && [ -z "${OCB_AGENT_SPEC:-}" ] || self_pin=false
 
 # ---- uv ------------------------------------------------------------------------------------------
 uv_dir="${XDG_DATA_HOME:-$HOME/.local/share}/olas-ocb-agent/bin"

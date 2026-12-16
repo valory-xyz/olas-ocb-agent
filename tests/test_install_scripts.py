@@ -323,6 +323,13 @@ def test_version_argument_and_environment(sh, args, env, want):
     assert " --exclude-newer-package olas-ocb-agent=false " in call  # another release may be newer than this one
 
 
+def test_a_custom_registry_spec_isnt_held_to_the_release_time(sh):
+    spec = "olas-ocb-agent[facilitator]>=0.1"  # may resolve to a release newer than this script's
+    assert sh.run(OCB_AGENT_SPEC=spec).returncode == 0
+    [call] = sh.installs()
+    assert call.endswith(f" --exclude-newer-package olas-ocb-agent=false {spec}")
+
+
 def test_the_default_version_named_explicitly_is_still_pinned_to_its_release_time(sh):
     assert sh.run(f"v{VERSION}").returncode == 0
     [call] = sh.installs()

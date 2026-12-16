@@ -8,7 +8,8 @@ name: release
 #
 # install.sh at `ref` must install this version (DEFAULT_VERSION), with EXCLUDE_NEWER and RELEASE_TIME as timestamps.
 # RELEASE_TIME is set by hand in the release commit to a time shortly after the planned upload: an upload run refuses
-# to start once it has passed, and after uploading checks that PyPI's upload time of every file is within it.
+# to start once it has passed, refuses to upload unless it is at least 10 minutes away, and after uploading checks that
+# every file's PyPI upload time is before it.
 on:
   workflow_dispatch:
     inputs:
@@ -73,8 +74,6 @@ jobs:
           if val("DEFAULT_VERSION") != version:
               sys.exit(f"install.sh: DEFAULT_VERSION={val('DEFAULT_VERSION')!r}, not {version}")
           stamp("EXCLUDE_NEWER"), stamp("RELEASE_TIME")
-          if '--exclude-newer-package "olas-ocb-agent=$self_pin"' not in sh:
-              sys.exit("install.sh: olas-ocb-agent isn't pinned to RELEASE_TIME")
           if val("RELEASE_TIME") < val("EXCLUDE_NEWER"):
               sys.exit("install.sh: RELEASE_TIME is before EXCLUDE_NEWER")
           now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -134,7 +133,14 @@ jobs:
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-        run: uvx twine upload --non-interactive dist/*
+        run: |
+          # checked again right before uploading, with a margin: uv keeps only files uploaded before RELEASE_TIME
+          pin=$(grep -m1 '^RELEASE_TIME=' install.sh | cut -d'"' -f2)
+          soon=$(date -u -d '+10 minutes' +%Y-%m-%dT%H:%M:%SZ)
+          if [[ "$pin" < "$soon" ]]; then
+            echo "::error::install.sh's RELEASE_TIME $pin is less than 10 minutes from now ($soon): set it later"; exit 1
+          fi
+          uvx twine upload --non-interactive dist/*
       - name: every uploaded file is within install.sh's RELEASE_TIME
         if: ${{ inputs.upload }}
         env:
@@ -142,9 +148,11 @@ jobs:
         run: |
           python3 -I - "$VERSION" <<'EOF'
           import json, re, sys, time, urllib.request
+          from datetime import datetime
 
           version = sys.argv[1]
-          pin = re.search(r'^RELEASE_TIME="([^"]+)"', open("install.sh").read(), re.M).group(1)
+          utc = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))
+          pin = utc(re.search(r'^RELEASE_TIME="([^"]+)"', open("install.sh").read(), re.M).group(1))
           for _ in range(30):  # PyPI's JSON API can lag the upload by a little
               try:
                   files = json.load(urllib.request.urlopen(f"https://pypi.org/pypi/olas-ocb-agent/{version}/json"))["urls"]
@@ -156,8 +164,8 @@ jobs:
           else:
               sys.exit(f"olas-ocb-agent {version}: PyPI doesn't list both files yet")
           for f in files:
-              at = f["upload_time_iso_8601"][:19] + "Z"
-              print(f["filename"], at)
-              if at > pin:
-                  sys.exit(f"{f['filename']} was uploaded at {at}, after install.sh's RELEASE_TIME {pin}")
+              at = utc(f["upload_time_iso_8601"])  # full precision: uv keeps only files uploaded before the pin
+              print(f["filename"], at.isoformat())
+              if at >= pin:
+                  sys.exit(f"{f['filename']} was uploaded at {at.isoformat()}, not before RELEASE_TIME {pin.isoformat()}")
           EOF
