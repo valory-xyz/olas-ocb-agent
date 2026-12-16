@@ -742,7 +742,6 @@ def test_a_compaction_keeps_the_dropped_tail_on_the_record_only(tmp_path):
     sess = Session.new(tmp_path / "s")
     reply = "```bash\necho a\n```\n<output>made up</output>"
     a = Agent(model=Record([reply, "done", "SUMMARY"]), shell=sh, system_prompt="s", session=sess)
-    a.config.keep_recent = 1
     a.send("go")
     a.compact()
     assert all("dropped" not in m for m in seen[-1])  # the summary request: no record-only field

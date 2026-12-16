@@ -23,6 +23,10 @@ class ModelError(RuntimeError):
     pass
 
 
+class ContextTooLarge(ModelError):
+    """A request, or a message, that doesn't fit the model's context: refused before it is sent (nothing paid)."""
+
+
 def _litellm_missing(reason: str) -> ModelError:
     return ModelError(
         f"the litellm backend needs olas-ocb-agent[litellm]: {reason} "
@@ -175,12 +179,15 @@ class MechModel:
     approving each call. The prompt is the messages list as JSON, for mech tools that take a chat.
     """
 
-    # The chat mech refuses (and still charges for) a prompt over 100,000 UTF-8 bytes: MAX_PROMPT_BYTES in the mech's
-    # `chat` custom tool (customs/chat/chat.py, parse_prompt). The prompt is json.dumps(messages),
-    # ASCII, so the agent measures the history as that string and compacts at 0.75 of 80,000: well below the limit,
-    # leaving room for one more step and for the summary call.
-    context_chars = 80_000
+    # The chat mech's request limit is 100,000 bytes: it refuses a longer prompt and still charges for it. The prompt
+    # is json.dumps(messages), ASCII, which is the agent's own measure of the history: it keeps the history under
+    # 90,000 bytes and cuts each command's output to 12,000.
+    # Cost: model replies can't be masked, so very large ones (around 40 KB or more each, e.g. long heredoc file
+    # writes) make the agent summarise on most steps, roughly doubling the mech calls. If that shows up in practice,
+    # the fix is a higher request cap on the chat mech's side: the 100 KB limit is the mech's, not the agent's.
     max_prompt_bytes = 100_000  # a longer prompt is refused here, before it is paid for
+    target_bytes = 90_000
+    output_bytes = 12_000
 
     def __init__(
         self,
