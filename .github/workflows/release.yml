@@ -8,8 +8,8 @@ name: release
 #
 # install.sh at `ref` must install this version (DEFAULT_VERSION), with EXCLUDE_NEWER and RELEASE_TIME as timestamps.
 # RELEASE_TIME is set by hand in the release commit to a time shortly after the planned upload: an upload run refuses
-# to start once it has passed, refuses to upload unless it is at least 10 minutes away, and after uploading checks that
-# every file's PyPI upload time is before it.
+# to start once it has passed or if it is more than a day away, refuses to upload unless it is at least 10 minutes away,
+# and after uploading checks that every file's PyPI upload time is before it.
 on:
   workflow_dispatch:
     inputs:
@@ -63,7 +63,7 @@ jobs:
         run: |
           python3 -I - "$VERSION" "$UPLOAD" <<'EOF'
           import re, sys
-          from datetime import datetime, timezone
+          from datetime import datetime, timedelta, timezone
 
           version, upload = sys.argv[1], sys.argv[2] == "true"
           sh = open("install.sh").read()
@@ -79,6 +79,8 @@ jobs:
           now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           if upload and val("RELEASE_TIME") <= now:
               sys.exit(f"install.sh: RELEASE_TIME {val('RELEASE_TIME')} has passed ({now}): set it after this upload")
+          if upload and val("RELEASE_TIME") > (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"):
+              sys.exit("install.sh: RELEASE_TIME is more than a day away: check for a typo")
           print(f"install.sh: {version}, deps {val('EXCLUDE_NEWER')}, itself {val('RELEASE_TIME')}")
           EOF
       - name: not already on PyPI
