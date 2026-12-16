@@ -5,6 +5,10 @@ name: release
 # The version is the one in pyproject.toml at `ref`; `version`, if given, must match it. The code digest of the
 # installed wheel (every .py and .json in the olas_ocb_agent package, as OnchainBench's `freeze --agent-check`
 # computes it) is always printed; when `digest` is given (a release of a frozen, benchmarked agent), it must match.
+#
+# install.sh at `ref` must install this version (DEFAULT_VERSION), with EXCLUDE_NEWER and RELEASE_TIME as timestamps.
+# RELEASE_TIME is set by hand in the release commit to a time shortly after the planned upload: an upload run refuses
+# to start once it has passed, and after uploading checks that PyPI's upload time of every file is within it.
 on:
   workflow_dispatch:
     inputs:
@@ -51,6 +55,33 @@ jobs:
             echo "::error::pyproject.toml has $VERSION, not the asked $ASKED"; exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: install.sh installs this release, pinned by date
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          UPLOAD: ${{ inputs.upload }}
+        run: |
+          python3 -I - "$VERSION" "$UPLOAD" <<'EOF'
+          import re, sys
+          from datetime import datetime, timezone
+
+          version, upload = sys.argv[1], sys.argv[2] == "true"
+          sh = open("install.sh").read()
+          val = lambda name: (re.findall(rf'^{name}="([^"]*)"', sh, re.M) or [""])[0]
+          stamp = lambda name: re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", val(name)) or sys.exit(
+              f"install.sh: {name}={val(name)!r} is not a UTC timestamp"
+          )
+          if val("DEFAULT_VERSION") != version:
+              sys.exit(f"install.sh: DEFAULT_VERSION={val('DEFAULT_VERSION')!r}, not {version}")
+          stamp("EXCLUDE_NEWER"), stamp("RELEASE_TIME")
+          if '--exclude-newer-package "olas-ocb-agent=$self_pin"' not in sh:
+              sys.exit("install.sh: olas-ocb-agent isn't pinned to RELEASE_TIME")
+          if val("RELEASE_TIME") < val("EXCLUDE_NEWER"):
+              sys.exit("install.sh: RELEASE_TIME is before EXCLUDE_NEWER")
+          now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          if upload and val("RELEASE_TIME") <= now:
+              sys.exit(f"install.sh: RELEASE_TIME {val('RELEASE_TIME')} has passed ({now}): set it after this upload")
+          print(f"install.sh: {version}, deps {val('EXCLUDE_NEWER')}, itself {val('RELEASE_TIME')}")
+          EOF
       - name: not already on PyPI
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -104,3 +135,29 @@ jobs:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
         run: uvx twine upload --non-interactive dist/*
+      - name: every uploaded file is within install.sh's RELEASE_TIME
+        if: ${{ inputs.upload }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 -I - "$VERSION" <<'EOF'
+          import json, re, sys, time, urllib.request
+
+          version = sys.argv[1]
+          pin = re.search(r'^RELEASE_TIME="([^"]+)"', open("install.sh").read(), re.M).group(1)
+          for _ in range(30):  # PyPI's JSON API can lag the upload by a little
+              try:
+                  files = json.load(urllib.request.urlopen(f"https://pypi.org/pypi/olas-ocb-agent/{version}/json"))["urls"]
+              except OSError:
+                  files = []
+              if len(files) >= 2:
+                  break
+              time.sleep(10)
+          else:
+              sys.exit(f"olas-ocb-agent {version}: PyPI doesn't list both files yet")
+          for f in files:
+              at = f["upload_time_iso_8601"][:19] + "Z"
+              print(f["filename"], at)
+              if at > pin:
+                  sys.exit(f"{f['filename']} was uploaded at {at}, after install.sh's RELEASE_TIME {pin}")
+          EOF

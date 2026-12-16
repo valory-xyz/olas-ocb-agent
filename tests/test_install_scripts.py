@@ -19,11 +19,14 @@ PINNED = f"olas-ocb-agent[facilitator]=={VERSION}"
 LISTED = f"olas-ocb-agent v{VERSION} [required: =={VERSION}] [extras: facilitator]"  # how uv lists PINNED
 UV_VERSION = re.search(r'^UV_VERSION="([^"]+)"', (ROOT / "install.sh").read_text(), re.MULTILINE).group(1)
 EXCLUDE_NEWER = re.search(r'^EXCLUDE_NEWER="([^"]+)"', (ROOT / "install.sh").read_text(), re.MULTILINE).group(1)
-# How install.sh calls uv: no --force (a user's own ocb-agent or pearl is never replaced), deps frozen at the release.
+RELEASE_TIME = re.search(r'^RELEASE_TIME="([^"]+)"', (ROOT / "install.sh").read_text(), re.MULTILINE).group(1)
+# How install.sh calls uv: no --force (a user's own ocb-agent or pearl is never replaced), deps frozen at the release,
+# and olas-ocb-agent itself at its upload.
 INSTALL_FLAGS = (
     "tool install --python 3.12 --reinstall-package olas-ocb-agent "
-    f"--exclude-newer {EXCLUDE_NEWER} --exclude-newer-package olas-ocb-agent=false"
+    f"--exclude-newer {EXCLUDE_NEWER} --exclude-newer-package olas-ocb-agent={RELEASE_TIME}"
 )
+STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
 
 
 def test_the_package_installs_exactly_two_commands():
@@ -35,7 +38,8 @@ def test_the_package_installs_exactly_two_commands():
 def test_install_sh_defaults_to_this_version_and_pins_its_downloads():
     sh = (ROOT / "install.sh").read_text()
     assert re.findall(r'^DEFAULT_VERSION="([^"]+)"', sh, re.MULTILINE) == [VERSION], "install.sh: bump to pyproject"
-    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", EXCLUDE_NEWER)
+    assert re.fullmatch(STAMP, EXCLUDE_NEWER)
+    assert re.fullmatch(STAMP, RELEASE_TIME) and RELEASE_TIME >= EXCLUDE_NEWER, "install.sh: set at release"
     # the versioned installer, checked before it runs; never astral.sh's latest
     assert re.search(r'^UV_INSTALLER_SHA256="[0-9a-f]{64}"', sh, re.MULTILINE) and "astral.sh/uv/install." not in sh
 
@@ -314,7 +318,15 @@ def test_a_custom_spec_always_reinstalls(sh):
 )
 def test_version_argument_and_environment(sh, args, env, want):
     assert sh.run(*args, **env).returncode == 0
-    assert [c.split()[-1] for c in sh.installs()] == [f"olas-ocb-agent[facilitator]{want}"]
+    [call] = sh.installs()
+    assert call.split()[-1] == f"olas-ocb-agent[facilitator]{want}"
+    assert " --exclude-newer-package olas-ocb-agent=false " in call  # another release may be newer than this one
+
+
+def test_the_default_version_named_explicitly_is_still_pinned_to_its_release_time(sh):
+    assert sh.run(f"v{VERSION}").returncode == 0
+    [call] = sh.installs()
+    assert call.endswith(f"{INSTALL_FLAGS} {PINNED}")
 
 
 def test_a_version_that_isnt_one_is_refused(sh):

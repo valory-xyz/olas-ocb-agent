@@ -47,7 +47,9 @@ one-line warning when bubblewrap (`bwrap`) is missing, and still installs.
   sha256 checked against the one in the script before it runs; the installer in turn checks the uv it downloads
   (with `shasum` standing in for a missing `sha256sum`). It runs unmanaged: no `PATH` edit and no install receipt, so
   a uv you installed yourself keeps `uv self update`.
-- Dependencies resolve as PyPI stood at the release (`--exclude-newer`, the date next to the version in the script).
+- Dependencies resolve as PyPI stood at the release (`--exclude-newer`, the date next to the version in the script),
+  and the script's own release as PyPI stood just after its upload (`RELEASE_TIME`), so every install gets exactly
+  the files published at release.
   An `ocb-agent` or `pearl` already in the bin directory that isn't this tool's is never overwritten: the install
   fails instead (see [The `pearl` command](#the-pearl-command)).
 - Another release: `sh install.sh X.Y.Z` (or `vX.Y.Z`), or `OCB_AGENT_VERSION`. `OCB_AGENT_SPEC` replaces the whole
