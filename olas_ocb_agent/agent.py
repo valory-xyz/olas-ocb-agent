@@ -229,6 +229,44 @@ def _secs(s: float) -> float:
     return round(s, 3)
 
 
+# Directory descriptors opened without following links (not on Windows, which has neither dir_fd nor O_NOFOLLOW)
+DIR_FD = hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd
+
+
+def _save_at(home: Path, name: str, text: str) -> None:
+    """Write text as home/.ocb-agent/outputs/name through directory descriptors opened without following links, so a
+    link the agent swaps in for either directory, at any moment, is refused and never written through. The oldest
+    saved outputs past KEEP_OUTPUTS go, through the same descriptor."""
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in (".ocb-agent", "outputs"):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o755, dir_fd=fd)
+            sub = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = sub
+        out = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        with os.fdopen(out, "w", encoding="utf-8") as f:
+            f.write(text)
+        with contextlib.suppress(OSError):  # the oldest go; one that can't is left
+            names = sorted(
+                (n for n in os.listdir(fd) if n.endswith(".txt")),
+                key=lambda n: os.stat(n, dir_fd=fd, follow_symlinks=False).st_mtime,
+            )
+            for old in names[:-KEEP_OUTPUTS]:
+                os.unlink(old, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def _save_by_path(home: Path, name: str, text: str) -> None:  # pragma: no cover - Windows: by path, links checked
+    outputs = safe_dir(home, ".ocb-agent", "outputs")
+    write_file(outputs / name, text)
+    with contextlib.suppress(OSError):
+        for old in sorted(outputs.glob("*.txt"), key=os.path.getmtime)[:-KEEP_OUTPUTS]:
+            old.unlink()
+
+
 def _view(messages: list[dict]) -> list[dict]:
     """The messages as the model is sent them: without record-only fields (`dropped`, `observation`)."""
     record = ("dropped", "observation")
@@ -618,16 +656,12 @@ class Agent:
         home = getattr(self.shell, "home", None)
         if not home:
             return None
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.txt"
         try:
-            outputs = safe_dir(Path(home), ".ocb-agent", "outputs")
-            path = outputs / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.txt"
-            write_file(path, text)
+            (_save_at if DIR_FD else _save_by_path)(Path(home), name, text)
         except (OSError, RuntimeError):  # a read-only directory, a planted symlink: the note says it wasn't saved
             return None
-        with contextlib.suppress(OSError):  # the oldest go; one that can't is left
-            for old in sorted(outputs.glob("*.txt"), key=os.path.getmtime)[:-KEEP_OUTPUTS]:
-                old.unlink()
-        return path.as_posix()
+        return (Path(home) / ".ocb-agent" / "outputs" / name).as_posix()
 
     def _limits(self) -> tuple[int, int, int]:
         """(cap, target, output) in serialized bytes: the request's hard limit, the most the history is kept at, and

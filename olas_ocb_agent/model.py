@@ -182,6 +182,9 @@ class MechModel:
     # The chat mech's request limit is 100,000 bytes: it refuses a longer prompt and still charges for it. The prompt
     # is json.dumps(messages), ASCII, which is the agent's own measure of the history: it keeps the history under
     # 90,000 bytes and cuts each command's output to 12,000.
+    # Cost: model replies can't be masked, so very large ones (around 40 KB or more each, e.g. long heredoc file
+    # writes) make the agent summarise on most steps, roughly doubling the mech calls. If that shows up in practice,
+    # the fix is a higher request cap on the chat mech's side: the 100 KB limit is the mech's, not the agent's.
     max_prompt_bytes = 100_000  # a longer prompt is refused here, before it is paid for
     target_bytes = 90_000
     output_bytes = 12_000

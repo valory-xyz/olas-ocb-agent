@@ -2,6 +2,7 @@
 masked before anything is summarised, and the request size checked before every send."""
 
 import json
+import os
 
 import pytest
 
@@ -95,6 +96,18 @@ def test_a_long_output_is_cut_once_on_arrival_and_saved_in_full(tmp_path):
     (blocked / ".ocb-agent").write_text("a file, not a directory")  # nowhere to save it
     a.shell = Shell(full, home=blocked)
     assert "could not be saved" in a._observation(a.shell.run("x"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no dir_fd or O_NOFOLLOW on Windows: saved by path there")
+@pytest.mark.parametrize("linked", [".ocb-agent", ".ocb-agent/outputs"])
+def test_a_linked_outputs_directory_is_refused_and_nothing_is_written_outside(tmp_path, linked):
+    home, outside = tmp_path / "home", tmp_path / "outside"
+    (home / linked).parent.mkdir(parents=True)
+    outside.mkdir()
+    os.symlink(outside, home / linked)  # what a process the agent started could swap in at any moment
+    a = Agent(model=MechModel(Mech(), tool="chat"), shell=Shell("", home=home), system_prompt="s")
+    assert "could not be saved" in a._observation({"output": "x" * 20_000, "returncode": 0})
+    assert list(outside.iterdir()) == []
 
 
 def test_the_note_says_when_the_shell_cut_the_output_first_and_only_the_newest_outputs_are_kept(tmp_path):
