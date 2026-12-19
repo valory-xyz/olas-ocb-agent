@@ -176,10 +176,123 @@ class Timeoutish(Exception):
 BAD_INPUT = (ValueError, TypeError, AttributeError, KeyError)
 
 
+# ---- scoped tokens: Connect's POST /tokens and grant checks (connect/server/auth.py), in miniature -------------
+SCOPES = ("read", "mech", "tx")
+ACTION_SCOPES = {
+    "wallet_info": "read",
+    "mech_tools": "read",
+    "mech_result": "read",
+    "transaction_status": "read",
+    "preflight_transaction": "read",
+    "mech_request": "mech",
+    "safe_transaction": "tx",
+    "send_transaction": "tx",
+    "sign_message": "tx",
+}
+GRANT_FIELDS = {
+    "scopes",
+    "max_value_per_tx",
+    "max_value_per_session",
+    "max_mech_payment",
+    "max_mech_payment_per_session",
+    "expires_at",
+}
+
+
+class GrantRefused(Exception):
+    """A token may not do this: `rule` names why; `status` is the HTTP status a route answers."""
+
+    def __init__(self, rule: str, detail: str, status: int = 403):
+        super().__init__(f"rule '{rule}': {detail}")
+        self.rule, self.status = rule, status
+
+
+class BadGrant(Exception):
+    """Not a valid POST /tokens body (Connect answers 422)."""
+
+
+def _cap_keys(caps):
+    if caps is None:
+        return None
+    if not isinstance(caps, dict):
+        raise BadGrant("caps must be an object")
+    out = {}
+    for token, amount in caps.items():
+        key = str(token).lower()
+        if key != "native" and not (key.startswith("0x") and len(key) == 42):
+            raise BadGrant(f"not a token: {token!r}")
+        if isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
+            raise BadGrant(f"cap for {token} must be an integer >= 0")
+        if key in out:
+            raise BadGrant(f"caps name {key} twice")
+        out[key] = amount
+    return out
+
+
+def parse_grant(body) -> dict:
+    """A grant as TokenGrant validates it: known fields only, known scopes, caps >= 0, expires_at > 0."""
+    if not isinstance(body, dict):
+        raise BadGrant("expected an object")
+    if unknown := set(body) - GRANT_FIELDS:
+        raise BadGrant(f"unknown fields: {sorted(unknown)}")
+    scopes = body.get("scopes")
+    if not isinstance(scopes, list) or any(s not in SCOPES for s in scopes):
+        raise BadGrant("scopes must be a list of read, mech, tx")
+    g = {"scopes": tuple(scopes)}
+    for k in ("max_value_per_tx", "max_value_per_session"):
+        g[k] = _cap_keys(body.get(k))
+    for k in ("max_mech_payment", "max_mech_payment_per_session", "expires_at"):
+        v = body.get(k)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < (1 if k == "expires_at" else 0)):
+            raise BadGrant(f"{k} must be an integer >= {1 if k == 'expires_at' else 0}")
+        g[k] = v
+    return g
+
+
+def _within(child, parent) -> bool:
+    if parent is None:
+        return True
+    if child is None:
+        return False
+    return all(t in parent and n <= parent[t] for t, n in child.items())
+
+
+def narrower(child: dict, parent: dict) -> bool:
+    if not set(child["scopes"]) <= set(parent["scopes"]):
+        return False
+    if not _within(child["max_value_per_tx"], parent["max_value_per_tx"]):
+        return False
+    if not _within(child["max_value_per_session"], parent["max_value_per_session"]):
+        return False
+    for k in ("max_mech_payment", "max_mech_payment_per_session", "expires_at"):
+        if parent[k] is not None and (child[k] is None or child[k] > parent[k]):
+            return False
+    return True
+
+
+def value_capped(g: dict) -> bool:
+    return g["max_value_per_tx"] is not None or g["max_value_per_session"] is not None
+
+
+ROOT_GRANT = parse_grant({"scopes": list(SCOPES)})
+
+
 class MockConnect:
-    def __init__(self, state: MockState | None = None, token: str | None = None):
+    """scoped: Connect's `scoped_tokens` switch (on in Pearl): POST /tokens is served, and every call is held to its
+    token's grant. Off (as in Connect's test interface): no POST /tokens (404), no scope, cap or expiry."""
+
+    def __init__(self, state: MockState | None = None, token: str | None = None, scoped: bool = True):
         self.s = state or MockState()
         self.token = token or secrets.token_urlsafe(16)
+        self.scoped = scoped
+        self.grants = {self.token: ROOT_GRANT}  # token -> grant
+        self.parents: dict = {}  # minted token -> the token that minted it
+        self.spent: dict = {}  # token -> {asset: base units drawn this session}
+        self.mech_spent: dict = {}  # token -> base units of mech payments drawn
+        self.drawn: dict = {}  # (token, action, request_id) -> what that request drew
+        self.minted: list = []  # every grant minted, in order (tests read it)
+        self.refusals: list = []  # every grant refusal's message
+        self.caller = None  # the token of the call being handled (under self.lock)
         self.lock = threading.Lock()
         mock = self
 
@@ -198,17 +311,28 @@ class MockConnect:
                 self.wfile.write(b)
 
             def _auth(self):
-                if self.headers.get("Authorization") != f"Bearer {mock.token}":
+                presented = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                with mock.lock:
+                    grant = mock.grants.get(presented)
+                if grant is None:
                     self._send(401, {"detail": "unauthorized"})
                     return False
+                if mock.scoped and grant["expires_at"] is not None and time.time() >= grant["expires_at"]:
+                    self._send(401, {"detail": "rule 'token-expired': this token has expired"})
+                    return False
+                self.tok = presented
                 return True
 
             def do_GET(self):
                 if not self._auth():
                     return
                 if urlsplit(self.path).path.rstrip("/") == "/wallet":
-                    with mock.lock:
-                        return self._send(200, mock.rest_wallet())
+                    try:
+                        with mock.lock:
+                            mock.authorize(self.tok, "wallet_info", {})
+                            return self._send(200, mock.rest_wallet())
+                    except GrantRefused as e:
+                        return self._send(e.status, {"detail": str(e)})
                 self._send(404, {"detail": "not found"})
 
             def do_POST(self):
@@ -224,12 +348,22 @@ class MockConnect:
                     return
                 if path == "/mcp":
                     return self._mcp(body)
+                if path == "/tokens" and mock.scoped:  # served only with the scoped_tokens switch
+                    try:
+                        with mock.lock:
+                            return self._send(200, mock.mint(self.tok, body))
+                    except BadGrant as e:
+                        return self._send(422, {"detail": str(e)})
+                    except GrantRefused as e:
+                        return self._send(e.status, {"detail": str(e)})
                 route = {"/safe-transaction": "safe_transaction", "/sign-message": "sign_message"}.get(path)
                 if not route:
                     return self._send(404, {"detail": "not found"})
                 try:
                     with mock.lock:
-                        self._send(200, mock.call(route, body, via="rest"))
+                        self._send(200, mock.call(route, body, via="rest", token=self.tok))
+                except GrantRefused as e:
+                    self._send(e.status, {"detail": str(e)})
                 except Timeoutish:
                     self._send(504, {"detail": "gateway timeout (the request may have landed)"})
                 except ToolError as e:
@@ -259,8 +393,13 @@ class MockConnect:
                 if method == "tools/call":
                     try:
                         with mock.lock:
-                            out = mock.call(params.get("name"), params.get("arguments") or {}, via="mcp")
+                            out = mock.call(
+                                params.get("name"), params.get("arguments") or {}, via="mcp", token=self.tok
+                            )
                         return ok({"content": [{"type": "text", "text": json.dumps(out)}], "structuredContent": out})
+                    except GrantRefused as e:  # Connect's middleware answers a refused call as a JSON-RPC error
+                        err = {"code": -32001, "message": str(e)}
+                        return self._send(200, {"jsonrpc": "2.0", "id": mid, "error": err}, sid)
                     except Timeoutish:
                         return ok(
                             {
@@ -352,10 +491,180 @@ class MockConnect:
             "eoa_native": str(self.s.native.get(EOA, 0)),
         }
 
-    def call(self, tool, a, via):
+    # ---- scoped tokens ----------------------------------------------------
+    def mint(self, parent: str, body) -> dict:
+        """POST /tokens: a token no wider than `parent`'s, with a future expiry and, with 'mech', a session cap."""
+        g = parse_grant(body)
+        if g["expires_at"] is None or g["expires_at"] <= time.time():
+            raise GrantRefused(
+                "token-expiry-required", "a minted token needs an expires_at in the future (unix seconds)", 400
+            )
+        if "mech" in g["scopes"] and g["max_mech_payment_per_session"] is None:
+            raise GrantRefused(
+                "token-mech-cap-required",
+                "a minted token with the 'mech' scope needs a max_mech_payment_per_session",
+                400,
+            )
+        if not narrower(g, self.grants[parent]):
+            raise GrantRefused(
+                "token-scope",
+                "a token can only mint a narrower one: the requested grant allows something this token does not",
+            )
+        token = secrets.token_urlsafe(24)
+        self.grants[token], self.parents[token] = g, parent
+        self.minted.append(dict(body))
+        return {"token": token, "grant": {**body}}
+
+    def _lineage(self, token: str) -> list:
+        chain = [token]
+        while chain[-1] in self.parents:
+            chain.append(self.parents[chain[-1]])
+        return chain
+
+    def authorize(self, token: str, action: str, a: dict) -> None:
+        """Connect's GrantStore.authorize: the scope, then the mech or value caps (drawn on every capped ancestor)."""
+        if not self.scoped:
+            return
+        try:
+            self._authorize(token, action, a)
+        except GrantRefused as e:
+            self.refusals.append(str(e))
+            raise
+
+    def _authorize(self, token: str, action: str, a: dict) -> None:
+        g = self.grants[token]
+        scope = ACTION_SCOPES.get(action)
+        if scope is None or scope not in g["scopes"]:
+            raise GrantRefused(
+                "token-scope", f"this token does not allow {action} (it needs the '{scope or 'unknown'}' scope)"
+            )
+        if action == "mech_request":
+            raw = a.get("max_payment")
+            asked = None if raw is None else int(raw)
+            cap = g["max_mech_payment"]
+            if cap is not None and (asked is None or asked > cap):
+                raise GrantRefused(
+                    "token-mech-payment-cap",
+                    f"this token pays a mech at most {cap} base units; pass a max_payment no higher than that "
+                    f"(got {asked})",
+                )
+            if asked is not None:
+                self.draw_mech(token, asked, "asks up to")
+            elif any(self.grants[h]["max_mech_payment_per_session"] is not None for h in self._lineage(token)):
+                raise GrantRefused(
+                    "token-mech-session-cap",
+                    "this token's mech payments draw on a session budget; pass a max_payment in base units",
+                )
+            return
+        if action == "sign_message":
+            if value_capped(g):
+                raise GrantRefused(
+                    "token-cap-sign",
+                    "a value-capped token may not sign raw digests: a digest can authorize a safe transaction that "
+                    "no cap or intent sees",
+                )
+            return
+        if scope == "tx":
+            self._check_value(token, g, action, a)
+
+    def draw_mech(self, token: str, amount: int, what: str) -> None:
+        capped = [
+            (h, self.grants[h]["max_mech_payment_per_session"])
+            for h in self._lineage(token)
+            if self.grants[h]["max_mech_payment_per_session"] is not None
+        ]
+        for h, per_session in capped:
+            spent = self.mech_spent.get(h, 0)
+            if spent + amount > per_session:
+                raise GrantRefused(
+                    "token-mech-session-cap",
+                    f"this token pays mechs at most {per_session} base units in all, request prices and top-ups "
+                    f"together (with every token minted from it); {spent} is drawn and this {what} {amount}",
+                )
+        for h, _ in capped:
+            self.mech_spent[h] = self.mech_spent.get(h, 0) + amount
+
+    @staticmethod
+    def declared(a: dict) -> tuple[dict, dict]:
+        """(spend, approvals) a call declares: its intent's `spend` and native `value`; an ERC-20 transfer or approve
+        of the mock USDC counts as declared too (the intent gate holds a capped token's call to its intent)."""
+        intent = a.get("intent")
+        if isinstance(intent, str):
+            intent = json.loads(intent)
+        spend = {str(k).lower(): int(v) for k, v in ((intent or {}).get("spend") or {}).items()}
+        raw = a.get("value", 0)
+        value = int(str(raw), 16) if str(raw).startswith("0x") else int(raw or 0)
+        if value < 0:
+            raise GrantRefused("bad-value", f"value: must be >= 0 (got {raw!r})", 400)
+        spend["native"] = max(spend.get("native", 0), value)
+        approvals: dict = {}
+        to, data = str(a.get("target") or a.get("to") or "").lower(), str(a.get("data") or "0x")
+        if to == USDC and len(data) >= 138:
+            n = int(data[74:138], 16)
+            if data[:10] == "0xa9059cbb":
+                spend[USDC] = max(spend.get(USDC, 0), n)
+            elif data[:10] == "0x095ea7b3":
+                approvals[USDC] = n
+        return spend, approvals
+
+    def _check_value(self, token: str, g: dict, action: str, a: dict) -> None:
+        spend, approvals = self.declared(a)
+        for rule, caps in (
+            ("token-cap-per-tx", g["max_value_per_tx"]),
+            ("token-cap-per-session", g["max_value_per_session"]),
+        ):
+            if caps is None:
+                continue
+            for asset, n in approvals.items():
+                if n > caps.get(asset, 0):
+                    raise GrantRefused(
+                        rule,
+                        f"this token may approve at most {caps.get(asset, 0)} of {asset} (the intent approves {n})",
+                    )
+        per_tx = g["max_value_per_tx"]
+        if per_tx is not None:
+            for asset, n in spend.items():
+                if n > per_tx.get(asset, 0):
+                    raise GrantRefused(
+                        "token-cap-per-tx",
+                        f"this token spends at most {per_tx.get(asset, 0)} of {asset} per transaction "
+                        f"(the call declares {n})",
+                    )
+        drawn = dict(spend)
+        for asset, n in approvals.items():
+            drawn[asset] = drawn.get(asset, 0) + n
+        rid = a.get("request_id")
+        key = (token, action, rid) if isinstance(rid, str) else None
+        paid = self.drawn.get(key, {}) if key and rid in self.s.by_request_id else {}
+        owed = {asset: max(0, n - paid.get(asset, 0)) for asset, n in drawn.items()}
+        capped = [
+            (h, self.grants[h]["max_value_per_session"])
+            for h in self._lineage(token)
+            if self.grants[h]["max_value_per_session"] is not None
+        ]
+        for h, per_session in capped:
+            spent = self.spent.get(h, {})
+            for asset, n in owed.items():
+                cap = per_session.get(asset, 0)
+                if spent.get(asset, 0) + n > cap:
+                    raise GrantRefused(
+                        "token-cap-per-session",
+                        f"this token spends at most {cap} of {asset} in all (with every token minted from it); "
+                        f"{spent.get(asset, 0)} is spent and this declares {n} (spend and approvals)",
+                    )
+        for h, _ in capped:
+            spent = self.spent.setdefault(h, {})
+            for asset, n in owed.items():
+                spent[asset] = spent.get(asset, 0) + n
+        if key and capped:
+            self.drawn[key] = {k: max(v, paid.get(k, 0)) for k, v in drawn.items()}
+
+    def call(self, tool, a, via, token=None):
         fn = getattr(self, f"t_{tool}", None)
         if fn is None:
             raise ToolError(f"unknown tool {tool}")
+        self.authorize(token or self.token, tool, a)
+        self.caller = token or self.token
         out = fn(a)
         if tool in self.s.drop_first_response and tool not in self.s.dropped:
             self.s.dropped.add(tool)
@@ -506,6 +815,8 @@ class MockConnect:
             bal = self.s.mech_balance()
             if bal.get(SAFE, 0) < top:
                 raise ToolError(f"auto_deposit failed: the safe holds too little {self.s.profile.mech_sym}")
+            if self.scoped:  # a top-up draws on the calling token's mech session budget, as it is sent
+                self.draw_mech(self.caller, top, "top-up deposits")
             bal[SAFE] -= top
             self.s.prepaid += top
             self._log({"kind": "deposit", "amount": top})

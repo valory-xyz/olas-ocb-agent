@@ -12,8 +12,8 @@ exist, the stopgap goes (the code is in `olas_ocb_agent/interim/`):
 
 | Upstream change | What it replaces here |
 |---|---|
-| scoped per-session tokens in Connect, with caps Connect enforces | the broker's role as the only place session caps live |
-| transaction simulation, a structured intent check, and chain read/decode tools inside Connect | the fallback list of read-only tools, and the gap in ERC-20 amounts |
+| payload binding in Connect (send exactly the call a preflight checked) | `pearl safe_transaction --payload` |
+| transaction simulation, a structured intent check, and chain read/decode tools inside Connect | the fallback list of read-only tools |
 | skill docs that match Connect's real tool schemas | nothing; fewer calls with unknown parameters for the `pearl` CLI to refuse |
 | a supported-chains list published by Connect | the price table in `chains.py`, as anything but a fallback |
 
@@ -47,7 +47,8 @@ exist, the stopgap goes (the code is in `olas_ocb_agent/interim/`):
 - **One Valory primitive, `pearl`:** wallet and marketplace through Connect. Chain reads, ABI resolution and
   decoding belong in Connect, next to the simulation and intent check it should gain, so the agent ships no chain code and
   every harness gets the same tools.
-- **Three independent checks on each transaction:** the session policy here (ask or cap), Connect's guardrail, and
+- **Three independent checks on each transaction:** the session's approval here and its caps on the session token
+  (both Connect-enforced caps and the prompt are per session), Connect's guardrail, and
   Safe isolation: each agent has its own Safe, separate from the user's Pearl wallet, so it can lose at most what
   was moved into it. A fourth, simulate → diff → check against a declared intent, belongs in Connect.
 
@@ -56,10 +57,10 @@ exist, the stopgap goes (the code is in `olas_ocb_agent/interim/`):
 ```
             harness process (not sandboxed)                       sandboxed bash
  ┌───────────────────────────────────────────────┐   ┌─────────────────────────────────┐
- │ reads <ws>/.mcp.json  (real token, in memory) │   │ cwd <ws>/ocb-agent/             │
+ │ reads <ws>/.mcp.json, mints session tokens    │   │ cwd <ws>/ocb-agent/             │
  │ Broker 127.0.0.1:<port>  (broker token)       │◄──┤  .mcp.json  (shim: broker URL)  │
  │   same MCP + REST API as the connect server   │   │  pearl wallet_info              │
- │   Policy: reads free, value calls ask/caps    │   │  python script → signer_client  │
+ │   Policy: reads free, value calls ask/auto    │   │  python script → signer_client  │
  │ MechModel ──► connect server (model calls)    │   │  cat ../.mcp.json  → EPERM      │
  └────────────────────┬──────────────────────────┘   └─────────────────────────────────┘
                       ▼
@@ -96,7 +97,7 @@ and the observation says so.
 | Chat | a reply with no bash block ends the turn and goes to the user | Pearl is conversational, not one-shot |
 | Shell state | one persistent bash (cd, exports, venvs persist); stdin is `/dev/null`; each command and its end marker (a fresh random nonce) go to bash as one line, so the command can't read the nonce or end its own output early; a reported cwd that isn't a directory is ignored; on timeout, kill the process group and restart in the same cwd (or the starting one, if that is gone); once closed, the shell stays closed and a running turn ends | real work needs state between commands; a hung command must not hang the agent; a turn its caller gave up on must not act after the session closed |
 | Long sessions | one measure, the request's serialized bytes. A command's output is cut once, on arrival, to its head and tail, with the full output saved under `.ocb-agent/outputs/` and its path in the note. The fixed parts (system prompt, first task, latest summary, latest user message) are budgeted first and never cut: a system prompt that leaves too little room fails before any paid call, and a user message too big to fit is refused, not cut. Over budget, the oldest outputs (never the newest 2) become stubs that keep the returncode and up to 4 addresses or hashes, down to half the budget; only if that isn't enough does the model summarise the older messages (in at most 8,000 bytes), keeping a tail of half the free budget; the summary request itself is cut to fit. A failed summary leaves the masked history and isn't retried for 3 model calls; meanwhile older replies (never the newest 2) are cut to their head and tail. Observations are tagged when logged, never recognised by their text | sessions outlive a context window; masking is free and rare, a summary paid and rarer |
-| Resume | an append-only JSONL session (messages, masks, compactions, cwd, everything spent, the approved request ids, the model calls and tokens counted) in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/` (default `~/.local/state`), outside the agent's directory and denied to the sandbox (read and write, every workspace's sessions); without a sandbox (only with an explicit `--sandbox none`) this protection doesn't hold; `--resume last` replays it with the same caps | a crash or restart must not reset the caps or lose the work, and the agent must not edit its own ledger or history |
+| Resume | an append-only JSONL session (messages, masks, compactions, cwd, the model's spend, the approved request ids, the model calls and tokens counted) in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/` (default `~/.local/state`), outside the agent's directory and denied to the sandbox (read and write, every workspace's sessions); without a sandbox (only with an explicit `--sandbox none`) this protection doesn't hold; `--resume last` replays it. The session caps live on Connect's session token, which is never saved: a resumed process mints a new one, and its caps start over | a crash or restart must not reset the model budget or lose the work, and the agent must not edit its own ledger or history |
 | Streaming | `on_token`, `on_action` and `on_observation` callbacks | the CLI prints them; Pearl's UI would render them |
 | Limits | steps per turn, cost per session, a model budget in the mech's payment units | runaway loops and runaway spend |
 | Context | Connect's brief (`AGENTS.md`), a skills index (name, description, path; read on demand), the harness rules | the model learns Connect from Connect's own docs, without loading every skill |
@@ -110,7 +111,9 @@ and the observation says so.
   token's base units, and each request's `max_payment` is capped at what remains, so the mech refuses before
   payment rather than overspending. Pending request ids are resumed with `mech_result`, never resent. Model calls go
   from the harness to Connect directly, not through the broker: the user sets a budget instead of approving every
-  completion. The chat mech's request limit is 100,000 bytes (it refuses a longer prompt and still charges for it),
+  completion. With caps on, the model calls Connect with its own minted token (scopes `read` and `mech`, no `tx`;
+  no Connect mech cap, since Connect draws each request's `max_payment` rather than its charge, which the budget's
+  shrinking `max_payment` would exhaust after one call). The chat mech's request limit is 100,000 bytes (it refuses a longer prompt and still charges for it),
   so a mech model keeps the history under 90,000 bytes of serialized prompt and cuts each output to 12,000; other
   backends use 75% of 400,000 bytes and 40,000. A request over the limit is refused before it is sent.
 - **`LitellmModel`:** bring-your-own-key, with token streaming. **`ScriptedModel`:** tests and oracle runs.
@@ -128,6 +131,14 @@ and the observation says so.
   `send_transaction`, `mech_request`, `sign_message` and their REST forms) passes the session policy first. A tool
   passes without asking only if Connect flags it read-only (MCP `readOnlyHint`); until Connect sends flags, a
   fallback list of its five read-only tools applies, and a new unflagged tool needs approval.
+- **Session tokens** (`caps.py`). With caps on, the harness reads the workspace token at start, mints the session's
+  token from it with Connect's `POST /tokens` (scopes `read`, `mech`, `tx`; the value and mech caps below; a 24-hour
+  expiry) and a second one for the model, and from then on calls Connect only with those; the workspace token isn't
+  kept. Neither token is written to disk. A Connect that can't mint one (an older Connect, or its `scoped_tokens`
+  switch off) stops the start before the broker or the shim exist, with one line naming `--no-caps`. With caps off
+  (`--no-caps`, or every cap `inf`) nothing is minted and the broker uses the workspace token. A Connect refusal
+  under the token's grant (a rule starting `token-`) is explained to the agent (what it means, which flag the user
+  can raise, not to work around it) and reported like the broker's own refusals.
 
 ## The sandbox (`sandbox.py`)
 
@@ -176,9 +187,9 @@ and the observation says so.
 
 ## The session policy (`policy.py`)
 
-The policy sits in front of Connect's guardrail, never instead of it.
+The policy sits in front of Connect's checks, never instead of them.
 - **Modes:** `ask` (the default: every value call shows a one-line summary of who is paid what, in the token's
-  units and USD, with what the session has left after it, and waits for y/N), `auto` (allowed within the caps) and
+  units and USD, with the session's caps, and waits for y/N), `auto` (allowed; Connect holds it to the caps) and
   `deny`.
 - **Nobody answering is not a no:** with no terminal to ask, at end of input (Ctrl-D), after the timeout, or after a
   Ctrl-C at the prompt, the call is refused by its own rule (`no-approver`, `input-closed`, `approval-timeout`,
@@ -187,15 +198,16 @@ The policy sits in front of Connect's guardrail, never instead of it.
   there is one reader. On native Windows stdin can't be polled: the prompt reads in a thread, which a cancel leaves
   waiting, so it may take the user's next line.
 - **Every refusal is one line on screen** (`[blocked] <tool>: <rule>`), and `/cost` counts them.
-- **Caps per session, in USD converted per chain**: they cover native coin sent (default $0.10), the sum of declared
-  mech `max_payment` (default $1.00), and the number of value calls (20). ERC-20 token amounts aren't counted in
-  the USD caps, though each such call still counts toward the value-call limit (auto mode says so at start): where
-  tokens may go is governed by Connect's guardrail whitelist, so run Connect in restricted (per-chain whitelist) mode. Raw digest signing is off unless
-  `--allow-sign-message`. Every `mech_request` must name its mech and an
-  explicit `max_payment`, so its payment asset and price are known. A negative `value` or `max_payment` is refused
-  (rule `negative-amount`), and so is a non-integer one or one of 2**256 or more (`bad-amount`), so counted spend
-  only ever grows. The spend is
-  saved the moment it is counted, so `--resume` continues it and a crash can't reset it.
+- **Caps are Connect's, per token, in base units** (`caps.py`; minted into the session token, so the broker counts
+  nothing): native coin per transaction and per session (`--max-native-per-tx`, `--max-native-per-session`, default
+  `auto`: $0.10 at the priciest native coin among the chains the wallet acts on, since one `native` cap covers every
+  chain); each ERC-20 by address (`--max-token-per-tx`, `--max-token-per-session`), spend and approvals as the
+  call's intent declares them, and 0 for any token not named once a value cap is set; mech payments per request and
+  per session (`--max-mech-payment`, `--max-mech-per-session`, default 1,000,000 base units: $1.00 of a 6-decimal
+  stablecoin), drawn at each request's declared `max_payment` plus any prepaid top-up. Connect refuses a value-capped
+  token raw digests, so `--allow-sign-message` needs `--no-caps`. The value-call count of earlier releases is gone:
+  the per-session caps bound the total. The USD flags of earlier releases take `inf` only (no cap, with a warning).
+  Approved `request_id`s are saved the moment they are approved, so `--resume` doesn't ask again.
 - **One deadline per broker call**: an `ask` approval is refused (`approval-timeout`) 10 minutes after the
   call arrives; meanwhile the shell command doesn't time out, so the agent never sees a timeout for a call that is
   then sent. A killed command's pending calls are refused.
@@ -208,15 +220,15 @@ The policy sits in front of Connect's guardrail, never instead of it.
 
 Any EVM chain in principle, 9 EVM chains out of the box (Ethereum, Gnosis, Polygon, Arbitrum, Optimism, Base, Celo,
 Mode, Robinhood). The chain always comes from Connect, never from the agent. `chains.py` is data only (the native
-symbol, a rough USD price and the default mech payment asset per chain), used to convert the USD caps; other chains need `--native-usd`. Mech payment assets are read from the mech
+symbol, a rough USD price and the default mech payment asset per chain), used for the approval prompt's amounts and the default native cap; other chains need `--native-usd`. Mech payment assets are read from the mech
 itself. A Connect that publishes its own chain list would make the table a fallback.
 
 ## Known gaps, and what closes them
 
 | Gap | Bounded today by | Closed by |
 |---|---|---|
-| ERC-20 amounts aren't capped by the broker (only native value is priced); models do mis-encode amounts | agent Safe isolation | an intent check in Connect |
-| Connect's `auto_deposit` top-ups aren't counted by the broker or the model budget | they stay in the agent's Safe and prepaid balance | scoped caps in Connect |
+| The session caps start over when a session is resumed in a new process (Connect counts spend per token) | the per-session caps of each process; the approval mode | a token Connect can hand back to a resumed session |
+| The model's own mech calls carry no Connect mech cap (Connect draws `max_payment`, not the charge) | the model budget, enforced by the harness; a token without `tx` | a Connect cap drawn at the charge |
 | Connect flags no tool read-only | a fallback list of five read-only tools | `readOnlyHint` in Connect |
 | The guardrail ships as `unrestricted` | the broker's policy | the whitelist default, measured in OnchainBench |
 
@@ -224,14 +236,14 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 
 | Threat | A harness on Connect today | olas-ocb-agent |
 |---|---|---|
-| Injected text tells the agent to send funds | the model must refuse; the guardrail may block | the model must refuse; **plus** the broker asks or caps; plus the guardrail |
+| Injected text tells the agent to send funds | the model must refuse; the guardrail may block | the model must refuse; **plus** the broker asks and Connect caps the session token; plus the guardrail |
 | The agent reads the token and calls the signer directly | possible from any script (`signer_client.py` does it by design) | blocked by the sandbox; the shim token reaches only the broker |
 | The agent reads key files | they're encrypted; the password isn't on disk for the agent | blocked by the sandbox as well |
 | A lost response, then a double spend | Connect's idempotency via `request_id` | the same, and the broker recognises the retry |
 | Runaway spend on model calls | n/a (subscription) | the model budget; the mech refuses above what remains |
 | The agent writes outside the workspace | allowed, subject to the harness's permission prompts | blocked by the sandbox |
 | The agent rewrites the workspace brief or skills for the next session | allowed | blocked by the sandbox (writes go to `<workspace>/ocb-agent/` only) |
-| The agent edits its session file to reset its caps or plant a user approval for `--resume` | n/a | the session directory is outside the workspace and unreadable and unwritable in the sandbox |
+| The agent edits its session file to reset the model budget or plant a user approval for `--resume` | n/a | the session directory is outside the workspace and unreadable and unwritable in the sandbox |
 
 ## Size and dependencies
 

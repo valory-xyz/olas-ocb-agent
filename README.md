@@ -98,16 +98,31 @@ ocb-agent --version
   up to its provider. Without the option, requests carry no reasoning setting and the provider's default applies.
   Mech models can't set it and refuse the option.
 - **Approval** defaults to `--approval ask`: every value call shows a one-line summary (amounts in the token's units
-  and USD, and what the session has left), plus the agent's one-line reason when it gives one (`pearl ... --reason`),
+  and USD, and the session's caps), plus the agent's one-line reason when it gives one (`pearl ... --reason`),
   and waits for y/N. A call nobody could answer (no terminal, end of input,
   the 10-minute timeout, Ctrl-C at the prompt) is refused as unanswered, not as declined.
-- **Caps:** the session caps cover **native coin sent and mech payments**, plus the number of value calls:
-  `--max-native-usd` (default $0.10) caps native-coin value sent (xDAI, ETH, ...), `--max-mech-usd` (default $1.00)
-  caps mech payments, and `--max-value-calls` (default 20) counts calls. The USD caps are per session, converted per
-  chain. **ERC-20 token amounts aren't counted in the USD caps** (each such call still counts toward
-  `--max-value-calls`), so in `--approval auto` token transfers and approvals pass without a prompt. Where tokens may
-  go is governed by Connect's guardrail whitelist: run Connect in restricted (per-chain whitelist) mode. Raw digest
-  signing is off unless `--allow-sign-message`. A call a rule blocks is printed as `[blocked] ...`.
+- **Caps are Connect's.** At start the harness mints a scoped session token from the workspace token (Connect's
+  `POST /tokens`) and the broker calls Connect with that token only; Connect refuses an over-cap call and names the
+  rule (`token-cap-per-session`, `token-mech-session-cap`, ...). Caps are per token, in base units, per transaction
+  and per session:
+  - `--max-native-per-session WEI` (default `auto`: $0.10 at the priciest native coin among the chains the wallet
+    acts on, since one `native` cap covers every chain's coin) and `--max-native-per-tx WEI`;
+  - `--max-token-per-session TOKEN=UNITS` and `--max-token-per-tx TOKEN=UNITS` (repeatable). **ERC-20 amounts are
+    capped**: spend and approvals, as the call's intent declares them. Once any value cap is set, a token you don't
+    name is capped at 0;
+  - `--max-mech-per-session UNITS` (default 1000000: $1.00 of a 6-decimal stablecoin, far less of an 18-decimal
+    asset) and `--max-mech-payment UNITS` per request, in each mech's payment asset. Connect draws each request's
+    declared `max_payment` and any prepaid top-up, not what the mech then charges. The model's own calls run on a
+    second token (reads and mech requests only) and stay under `--model-budget`.
+
+  `inf` means no cap. `--no-caps` (or every cap `inf`) mints nothing and the broker uses the workspace token, as in
+  earlier releases. **A Connect that can't mint a token** (an older Connect, or its `scoped_tokens` switch off, as in
+  Connect's test interface) **stops the start** with one line: use a Connect with scoped tokens, or `--no-caps`. The
+  token expires after 24 hours and is never written to disk; `--resume` mints a new one, whose caps start over.
+  The old USD flags: `--max-native-usd inf` and `--max-mech-usd inf` still mean no cap, with a warning; a USD amount
+  is an error that names the new flag; `--max-value-calls` is ignored with a warning (the per-session caps bound the
+  total). Raw digest signing is off unless `--allow-sign-message`, which needs `--no-caps`: Connect refuses raw
+  digests to a value-capped token. A call the broker or Connect blocks is printed as `[blocked] ...`.
 - **Session cost limit** (`--cost-limit`, $2 by default, for API models): it is checked before each model call, so the
   call that crosses it finishes and the turn stops before the next one. The spend is restored on resume, so the
   session goes on only with a higher `--cost-limit`; or start a new one.
@@ -138,9 +153,9 @@ ocb-agent --version
    Connect's skills and `signer_client.py` work unchanged.
 3. **Safety:** an OS sandbox (Seatbelt on macOS, bubblewrap on Linux and WSL2) with keys and the real token
    unreadable (all of `~/.operate` but the Connect workspace) and writes confined to the agent's own directory
-   (`<workspace>/ocb-agent/`; the workspace brief and skills can't be rewritten), plus session approval and spend
-   caps in the broker, in front of Connect's guardrail. Session files (history and the spend ledger `--resume`
-   restores) live outside the workspace, in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/`
+   (`<workspace>/ocb-agent/`; the workspace brief and skills can't be rewritten), plus session approval in the
+   broker and spend caps Connect enforces on a scoped session token, in front of Connect's guardrail. Session files
+   (history, the model's spend and the approvals `--resume` restores) live outside the workspace, in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/`
    (by default under `~/.local/state`), where the sandboxed agent can neither read nor write them. The default
    `--sandbox auto` refuses to start where no sandbox is available (Linux without bubblewrap, native Windows) and
    says what to install. Only an explicit `--sandbox none` runs without one, and then nothing stops the agent's shell
@@ -156,8 +171,8 @@ Formal checking: a Quint model of the broker policy, spend across crashes and th
 
 Any EVM chain in principle, 9 EVM chains out of the box (Ethereum, Gnosis, Polygon, Arbitrum, Optimism,
 Base, Celo, Mode, Robinhood). The chain comes from Connect (`wallet_info`); `olas_ocb_agent/chains.py` holds only a
-rough USD price per chain for the broker's caps (`--native-usd <chain>=<price>` for others). Mech payment assets are
-read from the mech itself, so every `mech_request` names its mech.
+rough USD price per chain, for the approval prompt's amounts and the default native cap (`--native-usd
+<chain>=<price>` for others). Mech payment assets are read from the mech itself.
 
 ## Headless runs (benchmarks)
 
@@ -165,8 +180,8 @@ read from the mech itself, so every `mech_request` names its mech.
 ends only on a `DONE:` reply. With `--attended` a `-p` turn behaves like a REPL turn: it may end with a question, and
 `-p "<answer>" --attended --resume <session id>` continues the same session.
 
-Each `-p --resume` turn is a new process, as with other CLI harnesses. The history, the counts, the spend ledger
-(caps and approvals) and the shell's working directory carry over. Shell variables, functions and background jobs
+Each `-p --resume` turn is a new process, as with other CLI harnesses. The history, the counts, the model's spend,
+the approvals and the shell's working directory carry over; the session caps start over on the turn's new token. Shell variables, functions and background jobs
 don't: each turn starts a new shell.
 
 ```bash
@@ -200,13 +215,13 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
   The banner and progress go to stderr, without colour.
 - **Limits:**
   - `--step-limit N` (model calls per turn, default 30) and `--cost-limit USD` (per session, default 2);
-  - `--max-value-calls N` (default 20; 0 blocks value calls; `none`: no limit), and `--max-native-usd` and
-    `--max-mech-usd` (`inf`: no cap);
+  - the session caps (`--max-native-*`, `--max-token-*`, `--max-mech-*`; `inf`: no cap) or `--no-caps` (see
+    above). A bench whose Connect runs without scoped tokens passes `--no-caps`, or every cap `inf`;
   - `--turn-seconds N`: the turn stops itself after N seconds, kills its running command and still reports. SIGTERM
     does the same.
 
   Negative or NaN limits are refused.
-- `--allow-sign-message` lets the agent request raw digest signatures (off by default).
+- `--allow-sign-message` lets the agent request raw digest signatures (off by default; with `--no-caps` only).
 - `--model-price JSON` registers a LiteLLM model_cost entry (numeric `input_cost_per_token` and
   `output_cost_per_token` required) for the model in this process. It feeds the cost estimate and `--cost-limit` when
   the provider reports no charge.

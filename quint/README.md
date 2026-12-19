@@ -4,6 +4,10 @@ A Quint model of the broker's session policy, spend across crashes and `--resume
 the facilitator and Connect (`MarketplaceGate`), the deadline of a broker call against the shell's, and the turn's
 step limit.
 
+The session caps (`inv1_caps` and its findings) are modelled as the broker enforced them in earlier releases. They
+now live in Connect, on a scoped session token the harness mints at start, so those modules record history; the
+approval, deadline and step-limit parts still describe the shipped broker.
+
 The agent no longer has the facilitator backend or `MarketplaceGate`: every model call is a mech request through
 Connect, so the shipped design is the `one_payer` module. The gate's modules and findings (F5, A1) are kept as a
 record of that design.

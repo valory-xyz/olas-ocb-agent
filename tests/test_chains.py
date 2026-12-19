@@ -34,17 +34,34 @@ def test_chain_data_and_overrides():
 
 
 def test_any_evm_chain_with_a_user_price():
+    """A chain outside the table: its calls pass the policy (Connect caps them); the prompt prices them only with a
+    user's price."""
     tx = {"target": "0x" + "ab" * 20, "value": 10**16, "chain": "mychain"}
-    assert "--native-usd mychain=" in Policy(mode="auto").check("safe_transaction", tx).rule
-    assert Policy(mode="auto", native_prices={"mychain": 1.0}).check("safe_transaction", tx).allowed
+    assert Policy(mode="auto").check("safe_transaction", tx).allowed
+    shown = []
+    Policy(mode="ask", approver=shown.append, native_prices={"mychain": 2.0}).check("safe_transaction", tx)
+    Policy(mode="ask", approver=shown.append).check("safe_transaction", tx)
+    assert "0.01 native (about $0.02)" in shown[0] and f"{10**16} wei" in shown[1]
 
 
-def test_mech_payment_asset_resolution_in_the_broker():
+def test_mech_requests_need_no_named_mech_in_the_broker():
+    """No USD conversion any more: a mech request needn't name its mech or a max_payment for the policy (Connect
+    requires a max_payment under a mech session cap); the prompt shows the asset when the lookup knows it."""
     req = {"prompt": "q", "tool": "t", "max_payment": 10**6, "chain": "ethereum"}
-    assert "name the mech" in Policy(mode="auto").check("mech_request", req).rule  # always named
-    assert "isn't known" in Policy(mode="auto").check("mech_request", {**req, "priority_mech": "0x1"}).rule
-    p = Policy(mode="auto", mech_asset_lookup=lambda chain, mech: (6, 1.0))
-    assert p.check("mech_request", {**req, "priority_mech": "0x1"}).allowed and p.spent_mech == pytest.approx(1.0)
+    assert Policy(mode="auto").check("mech_request", req).allowed
+    assert Policy(mode="auto").check("mech_request", {"prompt": "q", "tool": "t"}).allowed
+    shown = []
+
+    def broken(chain, mech):
+        raise OSError("down")
+
+    Policy(mode="ask", approver=shown.append, mech_asset_lookup=lambda c, m: (6, 1.0, "USDC")).check(
+        "mech_request", {**req, "priority_mech": "0x1"}
+    )
+    Policy(mode="ask", approver=shown.append, mech_asset_lookup=broken).check(
+        "mech_request", {**req, "priority_mech": "0x1"}
+    )
+    assert "max_payment 1 USDC (about $1.00)" in shown[0] and "max_payment 1000000" in shown[1]
 
 
 # ---- runtime's token lookup ----------------------------------------------------------

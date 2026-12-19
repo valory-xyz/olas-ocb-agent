@@ -21,9 +21,9 @@ Only the latest release is supported with security fixes.
   what it's denied (keys, the real Connect token, session files, other services under `~/.operate`) or writing
   outside its own directory, including the workspace brief and skills.
 - **The broker and its policy** (`broker.py`, `policy.py`): a call that moves funds or signs without the approval
-  the session's `--approval` mode requires, a session cap (`--max-native-usd`, `--max-mech-usd`,
-  `--max-value-calls`, the model budget) that can be exceeded, or a spend that isn't counted, for example across a
-  crash or a `--resume`.
+  the session's `--approval` mode requires; a call that reaches Connect with the workspace token instead of the
+  session's scoped token while caps are on, or a session that starts with caps on and no scoped token; the model
+  budget exceeded, or its spend not counted across a crash or a `--resume`.
 - **Key and secret handling:** a private key, the Connect token or a provider API key reaching the agent, the model,
   a session file or the output (`--output json`'s `error_detail` included).
 - **Skill trust** (`skill_trust.py`): an untrusted `SKILL.md` that the agent is told to follow as instructions, or
@@ -32,9 +32,9 @@ Only the latest release is supported with security fixes.
 
 ## Out of scope
 
-- What a model chooses to do within the caps and approvals you set (for example `--approval auto` with high caps),
-  and ERC-20 amounts, which the broker's caps do not count: where tokens may go is up to Connect's guardrail
-  whitelist, so run Connect in restricted mode (documented in the README and docs/DESIGN.md).
+- What a model chooses to do within the caps and approvals you set (for example `--approval auto` with high caps,
+  or `--no-caps`). The caps themselves are enforced by Connect on the session token: a cap Connect fails to hold
+  is a Connect bug (see below).
 - Runs with `--sandbox none`, where there is no sandbox (the default `--sandbox auto` refuses to start where none is
   available, e.g. native Windows or Linux without bubblewrap).
 - Bugs in Pearl Connect, the mech marketplace or a model provider: report those to their
