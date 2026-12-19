@@ -123,7 +123,7 @@ def build(
     # wrapper itself is built below, once the paths it covers (the shim among them) exist.
     resolve_sandbox(sandbox)
     c = policy.caps
-    if c.active() and c.value_capped() and c.allow_sign_message:
+    if ws.connect and c.active() and c.value_capped() and c.allow_sign_message:
         raise ValueError(
             "--allow-sign-message needs a session without value caps (Connect refuses raw digests to a value-capped "
             "token, since a digest can authorize any transaction): pass --no-caps with it, or drop it"

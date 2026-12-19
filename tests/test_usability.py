@@ -94,7 +94,7 @@ def test_list_sessions_and_their_start_times(tmp_path):
     sdir = tmp_path / "sessions"
     sess = Session.new(sdir)
     sess.append({"type": "message", "message": {"role": "user", "content": "hello"}})
-    sess.append({"type": "state", "state": {"cost": 0.25, "spent_native": 0.05, "n_calls": 3, "last_request": "hi"}})
+    sess.append({"type": "state", "state": {"cost": 0.25, "model_usd": 0.05, "n_calls": 3, "last_request": "hi"}})
     (sdir / "broken.jsonl").write_text("{not json\n")  # unreadable: left out, not a crash
     rows = list_sessions(tmp_path, sdir)
     assert len(rows) == 1 and rows[0]["id"] == sess.id
@@ -154,11 +154,13 @@ def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monk
     assert "--reason '<why>'" in build_system_prompt(Workspace.open(connect_ws), sandbox.SEATBELT, 120)  # the brief
 
 
-def test_the_approval_prompt_shows_tokens_usd_and_whats_left():
+def test_the_approval_prompt_shows_tokens_usd_and_the_session_caps():
     asked = []
+    caps = SessionCaps(native_per_session=10**17, tokens_per_session={USDC: 5_000_000}, mech_per_request=10**4)
     p = Policy(
         mode="ask",
-        caps=SessionCaps(max_native_usd=0.10, max_value_calls=20),
+        caps=caps,
+        token_capped=True,
         approver=lambda s: asked.append(s) or True,
         default_chain="gnosis",
         token_lookup=lambda chain, token: (6, "USDC", 1.0),
@@ -167,25 +169,27 @@ def test_the_approval_prompt_shows_tokens_usd_and_whats_left():
     target = "0x" + "ab" * 20
     assert p.check("safe_transaction", {"target": target, "value": 10**16}).allowed
     assert "on gnosis: to 0x" in asked[-1] and "value 0.01 xDAI (about $0.01)" in asked[-1]
-    assert "left after this call: native $0.09 of $0.10, 19 of 20 value calls" in asked[-1]
+    assert (
+        f"session caps (Connect enforces them): native 0.1 xDAI per session, {USDC} 5000000 base units per session, "
+        "other ERC-20s 0, mech 10000 base units per request, mech 1000000 base units per session" in asked[-1]
+    )
     rcpt = "cd" * 20
     tr = "0xa9059cbb" + rcpt.rjust(64, "0") + hex(3_500_000)[2:].rjust(64, "0")
     assert p.check("safe_transaction", {"target": USDC, "data": tr}).allowed
-    assert f"recipient 0x{rcpt}, amount 3.5 USDC (about $3.50)" in asked[-1] and "not counted" in asked[-1]
+    assert f"recipient 0x{rcpt}, amount 3.5 USDC (about $3.50)" in asked[-1]
     ap = "0x095ea7b3" + rcpt.rjust(64, "0") + "f" * 64
     assert p.check("safe_transaction", {"target": USDC, "data": ap}).allowed
     assert f"spender 0x{rcpt}, amount unlimited USDC" in asked[-1] and "selector 0x095ea7b3" in asked[-1]
     mech = {"prompt": "q", "tool": "t", "max_payment": 10**4, "priority_mech": "0x1"}
     assert p.check("mech_request", mech).allowed
-    assert "max_payment 0.01 USDC (about $0.01)" in asked[-1] and "mech $0.99 of $1.00" in asked[-1]
+    assert "max_payment 0.01 USDC (about $0.01)" in asked[-1]
 
     def broken(chain, token):
         raise OSError("rpc down")
 
     q = Policy(mode="ask", approver=lambda s: asked.append(s) or True, default_chain="gnosis", token_lookup=broken)
-    q.caps = SessionCaps(max_native_usd=None, max_value_calls=None)
     assert q.check("safe_transaction", {"target": USDC, "data": tr}).allowed
-    assert "amount 3500000 base units" in asked[-1] and "left after this call" not in asked[-1]
+    assert "amount 3500000 base units" in asked[-1] and asked[-1].endswith("; no session caps")
     assert "value junk wei" in summarize("safe_transaction", {"value": "junk"}, native=("xDAI", 1.0))
     assert "max_payment x" in summarize("mech_request", {"max_payment": "x"}, mech=(6, 1.0))
 
@@ -372,7 +376,8 @@ def test_cli_flags_reach_the_runtime(tmp_path, monkeypatch):
 
 
 def test_blocked_calls_show_on_screen_and_in_cost_with_the_start_up_line(connect_ws, mock, monkeypatch, capsys):
-    """auto mode says what its cap covers; a call a rule blocks is one line on screen and counted in /cost."""
+    """The start says what the session's token caps; a call Connect refuses under them is one line on screen and
+    counted in /cost."""
     send = "```bash\npearl safe_transaction chain=gnosis target=0x" + "ab" * 20 + " value=1000000000000000000\n```"
     real = cli.build
     monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel([send, "Blocked."])}))
@@ -381,11 +386,15 @@ def test_blocked_calls_show_on_screen_and_in_cost_with_the_start_up_line(connect
     assert cli.main(["--dir", str(connect_ws), "--sandbox", "none", "--approval", "auto"]) == 0
     cap = capsys.readouterr()
     out, err = cap.out, cap.err
-    assert "auto: native value capped at $0.10 this session; ERC-20 transfers and approvals are not capped" in err
-    assert "[blocked] safe_transaction: broker: session native cap $0.10 would be exceeded" in err
-    assert "blocked calls: 1 (last: broker: session native cap" in out
-    assert "value calls: 0 of 20 (20 left)" in out and "native value sent: $0.00 of $0.10 ($0.10 left)" in out
-    assert "(session cost limit)" in out
+    caps = (
+        "session caps (Connect enforces them on this session's token): native 0.1 xDAI per session, other ERC-20s 0, "
+        "mech 1000000 base units per session"
+    )
+    assert caps in err and "nothing caps what they spend" not in err
+    assert "[blocked] safe_transaction: Connect: tools/call: rule 'token-cap-per-session'" in err
+    assert "blocked calls: 1 (last: Connect: tools/call: rule 'token-cap-per-session'" in out
+    assert caps in out and "(session cost limit)" in out
+    assert [e["kind"] for e in mock.s.ledger if e["kind"] == "tx"] == []  # nothing sent
 
 
 def test_ask_mode_without_a_terminal_warns_at_start(connect_ws, mock, monkeypatch, capsys):
@@ -419,11 +428,16 @@ def test_an_unexpected_error_in_the_repl_is_one_line(tmp_path, monkeypatch, caps
     assert cli.main(d) == 0 and "[error] LookupError" in capsys.readouterr().out
 
 
-def test_cost_report_with_no_caps(tmp_path):
-    rt = build(tmp_path, model=ScriptedModel([]), sandbox="none", caps=SessionCaps(None, None, None))
+def test_cost_report_with_no_caps(tmp_path, connect_ws, mock):
+    rt = build(connect_ws, model=ScriptedModel([]), sandbox="none", caps=SessionCaps(enabled=False))
+    try:
+        assert "session caps: none (no scoped token was minted)" in cli.cost_report(rt) and mock.minted == []
+    finally:
+        rt.close()
+    rt = build(tmp_path, model=ScriptedModel([]), sandbox="none", caps=SessionCaps(None, None))
     try:
         report = cli.cost_report(rt)
-        assert "value calls: 0 no cap" in report and "$0.00 (no cap)" in report and "blocked calls: 0" in report
+        assert "session caps" not in report and "blocked calls: 0" in report  # no Connect: no caps to state
         assert "tokens: 0 prompt, 0 completion\n" in report  # nothing in brackets the provider didn't report
         a = rt.agent
         a.prompt_tokens, a.cached_tokens, a.completion_tokens, a.reasoning_tokens = 120, 40, 30, 12
@@ -445,11 +459,11 @@ def test_the_brief_sets_retry_sleep_and_refusal_rules(tmp_path):
 def test_the_brief_states_the_safety_defaults(tmp_path, connect_ws):
     prompt = " ".join(build_system_prompt(Workspace.open(connect_ws), sandbox.SEATBELT, 120).split())
     assert "The OS sandbox fails closed" in prompt and "--sandbox none" in prompt
-    assert "USD caps cover native coin sent and mech payments" in prompt
-    assert "Token (ERC-20) amounts aren't in the USD caps" in prompt and "(--max-value-calls)" in prompt
-    assert "Where tokens may go is decided by Connect's whitelist" in prompt
+    assert "The session caps are Connect's, on this session's token" in prompt
+    assert "ERC-20 amounts (spend and approvals, as the call's intent declares them)" in prompt
+    assert "a rule starting 'token-'" in prompt
     plain = " ".join(build_system_prompt(Workspace.open(tmp_path), sandbox.SEATBELT, 120).split())
-    assert "USD caps" not in plain and "The OS sandbox fails closed" in plain  # no Connect: no caps to state
+    assert "session caps" not in plain and "The OS sandbox fails closed" in plain  # no Connect: no caps to state
 
 
 def test_a_plain_folders_brief_is_read_only_unless_the_user_allows_it(tmp_path, connect_ws):
@@ -687,37 +701,100 @@ def test_json_mode_keeps_new_status_lines_off_stdout(connect_ws, mock, monkeypat
     assert MODEL.startswith("litellm:")
     assert cli.main([*_args(connect_ws, tmp_path, "--output", "json"), "-p", "pay"]) == 0
     out, err = _json(capsys)
-    assert out["broker_refusals"] and "native cap" in out["broker_refusals"][0]["rule"]
-    assert "[blocked] safe_transaction" in err and "auto: native value capped at $0.10" in err
+    assert out["broker_refusals"] and "rule 'token-cap-per-session'" in out["broker_refusals"][0]["rule"]
+    assert "[blocked] safe_transaction" in err and "session caps (Connect enforces them" in err
     sid = out["session_id"]
     assert cli.main([*_args(connect_ws, tmp_path, "--output", "json", "--resume", sid), "-p", "again"]) == 0
     out, err = _json(capsys)
     assert out["session_id"] == sid and f"resumed session {sid}" in err
+    assert "the session caps start over on this process's new session token" in err  # a new token: caps anew
     assert cli.main([*_args(connect_ws, tmp_path, "--output", "json", "--resume", "nope"), "-p", "x"]) == 1
     out, err = _json(capsys)  # the report as in 0.3.10, and the sessions in --sessions-dir on stderr
     assert out["error"] == "harness" and sid in err
     assert cli.main([*_args(connect_ws, tmp_path, "--list-sessions")]) == 0 and sid in capsys.readouterr().out
 
 
-def test_inf_caps_read_as_no_cap(tmp_path, capsys, connect_ws, mock):
-    inf = float("inf")
-    asked = []
-    p = Policy(mode="ask", caps=SessionCaps(inf, inf, None), approver=lambda s: asked.append(s) or True)
-    assert p.check("safe_transaction", {"chain": "gnosis", "target": "0x1", "value": 1}).allowed
-    assert "native: no cap" in asked[-1] and "$inf" not in asked[-1]
-    rt = build(tmp_path, model=ScriptedModel([]), sandbox="none", caps=SessionCaps(inf, inf, 3))
+def test_unbounded_caps_mint_nothing_and_say_so(capsys, connect_ws, mock):
+    """Every cap 'inf': no scoped token (as --no-caps), and auto mode says nothing caps the spend."""
+    caps = SessionCaps(native_per_session=None, mech_per_session=None)
+    assert not caps.active() and caps.grant(1)["max_mech_payment_per_session"] == 2**256 - 1
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=caps)
     try:
-        report = cli.cost_report(rt)
-        assert "$0.00 (no cap)" in report and "$inf" not in report and "value calls: 0 of 3 (3 left)" in report
+        assert mock.minted == [] and not rt.policy.token_capped
+        assert rt.broker.upstream.token == mock.token  # caps off: the root token, as before
+        cli._announce(rt, cli.argparse.Namespace(approval="auto", resume=None))
+        err = capsys.readouterr().err
+        assert "session caps: none" in err and "nothing caps what they spend" in err
     finally:
         rt.close()
-    rt_args = cli.argparse.Namespace(approval="auto", max_native_usd=inf, resume=None)  # --max-native-usd inf
-    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+
+
+def test_caps_on_mint_a_scoped_token_and_drop_the_root_one(connect_ws, mock):
+    """The broker, the setup reads and the mech model each call Connect with a token minted at start; none holds
+    the root token. The grants are what the caps say, with an expiry."""
+    import time
+
+    from mock_connect.server import LLM_MECH
+
+    caps = SessionCaps(native_per_tx=5, tokens_per_session={USDC: 7}, mech_per_request=3)
+    rt = build(connect_ws, model=f"mech:chat@{LLM_MECH}", approval="auto", sandbox="none", caps=caps)
     try:
-        cli._announce(rt, rt_args)
-        assert "auto: native value not capped (no cap) this session" in capsys.readouterr().err
+        agent, model = mock.minted
+        assert agent["scopes"] == ["read", "mech", "tx"] and agent["max_value_per_tx"] == {"native": 5}
+        assert agent["max_value_per_session"] == {"native": 10**17, USDC: 7}  # auto native: $0.10 of xDAI
+        assert (agent["max_mech_payment"], agent["max_mech_payment_per_session"]) == (3, 1_000_000)
+        assert 0 < agent["expires_at"] - time.time() <= 24 * 3600
+        assert model == {"scopes": ["read", "mech"], "max_mech_payment_per_session": 2**256 - 1} | {
+            "expires_at": agent["expires_at"]
+        }
+        tokens = {rt.broker.upstream.token, rt.agent.model.client.token}
+        assert mock.token not in tokens and len(tokens) == 2 and all(t in mock.grants for t in tokens)
+        assert rt.policy.token_capped and rt.policy.caps.native_per_session == 10**17
     finally:
         rt.close()
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_a_connect_that_cant_mint_stops_the_start(connect_ws, monkeypatch, tmp_path, capsys, scoped):
+    """Fail closed: Connect's switch off (or an older Connect: no POST /tokens) or a refused grant stops the start
+    with one line saying how to go on, before the broker or the shim exist; --no-caps runs as before."""
+    from mock_connect.server import MockConnect, MockState
+
+    m = MockConnect(MockState(), scoped=scoped)
+    try:
+        (connect_ws / ".mcp.json").write_text(json.dumps(m.mcp_json()))
+        if scoped:  # a Connect that answers without a token
+            monkeypatch.setattr(m, "mint", lambda parent, body: {"grant": body})
+        args = ["--dir", str(connect_ws), "--sandbox", "none", "--approval", "auto", "-p", "hi"]
+        assert cli.main(args) == 2
+        err = capsys.readouterr().err.strip().splitlines()
+        assert len(err) == 1 and "caps are on, but Connect did not mint a scoped session token" in err[0]
+        assert ("no token in its answer" if scoped else "HTTP 404") in err[0]
+        assert "--no-caps" in err[0] and not (connect_ws / "ocb-agent" / ".mcp.json").exists()
+        real = cli.build
+        monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])}))
+        assert cli.main([*args, "--no-caps"]) == 0
+    finally:
+        m.stop()
+
+
+def test_connect_refuses_a_grant_wider_than_the_root(connect_ws, mock):
+    """The mock mirrors Connect's grant rules: expiry required, a mech session cap with 'mech', no widening."""
+    from olas_ocb_agent.caps import mint
+
+    c = ConnectClient(mock.url, mock.token)
+    future = int(__import__("time").time()) + 60
+    with pytest.raises(RuntimeError, match="token-expiry-required"):
+        mint(c, {"scopes": ["read"]})
+    with pytest.raises(RuntimeError, match="token-mech-cap-required"):
+        mint(c, {"scopes": ["mech"], "expires_at": future})
+    with pytest.raises(RuntimeError, match="HTTP 422"):
+        mint(c, {"scopes": ["read"], "expires_at": future, "extra": 1})
+    child = ConnectClient(mock.url, mint(c, {"scopes": ["read"], "expires_at": future, "max_value_per_tx": {}}))
+    with pytest.raises(RuntimeError, match="token-scope"):
+        mint(child, {"scopes": ["read", "tx"], "expires_at": future})  # wider than its parent
+    with pytest.raises(Exception, match="token-scope"):
+        child.call_tool("safe_transaction", {"chain": "gnosis", "target": "0x" + "ab" * 20})
 
 
 def test_a_failed_token_lookup_is_tried_again(mock):

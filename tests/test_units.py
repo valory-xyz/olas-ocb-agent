@@ -379,11 +379,10 @@ def test_policy_refusal_paths():
     tx = {"target": "0x" + "ab" * 20, "value": 10**15, "chain": "gnosis"}
     assert not Policy(mode="deny").check("safe_transaction", tx).allowed
     assert "signing is off" in Policy(mode="auto").check("sign_message", {"digest": "0x00"}).rule
-    assert "no USD price" in Policy(mode="auto").check("safe_transaction", {**tx, "chain": "x"}).rule
-    assert "max_payment" in Policy(mode="auto").check("mech_request", {"prompt": "q", "tool": "t"}).rule
-    p = Policy(mode="auto", caps=SessionCaps(max_value_calls=1))
-    assert p.check("safe_transaction", tx).allowed
-    assert "value calls" in p.check("safe_transaction", tx).rule
+    assert Policy(mode="auto", caps=SessionCaps(allow_sign_message=True)).check("sign_message", {"digest": "0x0"})
+    # no counts or prices any more: Connect holds each call to the token's caps
+    p = Policy(mode="auto")
+    assert all(p.check("safe_transaction", {**tx, "chain": "x"}).allowed for _ in range(30))
     assert "unknown tool" in Policy(mode="auto").check("weird_tool", {}).rule
     assert not Policy(mode="ask").check("safe_transaction", tx).allowed  # no approver: declined
 
@@ -393,42 +392,18 @@ def test_int_and_summaries():
     assert _int(None) == 0 and _int("0X10") == 16 and _int(True) == 1 and _int("-0") == 0
 
 
-def test_negative_and_junk_amounts_are_refused_never_counted():
+def test_amounts_the_prompt_reads_and_summaries():
+    """_int reads an amount for the approval prompt; anything else is shown as given (Connect refuses it)."""
     import pytest
 
-    from olas_ocb_agent.policy import NegativeAmount
-
-    for v in (-1, "-5", "-0x10"):
-        with pytest.raises(NegativeAmount):
-            _int(v)
-    for v in ("abc", 1.5, "0x"):
+    for v in (-1, "-5", "-0x10", "abc", 1.5, "0x", 10**400, 2**256, hex(2**256)):
         with pytest.raises(ValueError):
             _int(v)
-    # the repro: cap $0.10, a negative transfer used to lower the counter and let 1 xDAI through
-    p = Policy(mode="auto", mech_asset_lookup=lambda c, m: (18, 1.0))
-    tx = {"chain": "gnosis", "target": "0x" + "ab" * 20}
-    assert not p.check("safe_transaction", {**tx, "value": 10**18}).allowed
-    d = p.check("safe_transaction", {**tx, "value": -(10**20)})
-    assert not d.allowed and d.rule.startswith("broker: rule 'negative-amount'")
-    mech = {"chain": "gnosis", "prompt": "q", "tool": "t", "priority_mech": "0xm", "max_payment": "-1"}
-    assert "'negative-amount'" in p.check("mech_request", mech).rule
-    assert "'bad-amount'" in p.check("send_transaction", {**tx, "value": "ten"}).rule
-    for v in (10**400, 2**256, hex(2**256)):  # past a uint256 (and the float conversion): refused, and logged
-        d = p.check("safe_transaction", {**tx, "value": v})
-        assert not d.allowed and "'bad-amount'" in d.rule and p.log[-1]["rule"] == d.rule
-        assert "'bad-amount'" in p.check("mech_request", {**mech, "max_payment": v}).rule
     assert _int(2**256 - 1) == 2**256 - 1
     for v in ("1_000", "+5", "\u0665", "-", "0x-1", " 1 2 ", "9" * 5000):  # int() would take three of these
-        with pytest.raises(ValueError) as e:
+        with pytest.raises(ValueError):
             _int(v)
-        assert not isinstance(e.value, NegativeAmount)
-    # a negative price (the user's override) would count a negative amount: refused, nothing counted
-    q = Policy(mode="auto", native_prices={"gnosis": -1.0})
-    d = q.check("safe_transaction", {**tx, "value": 10**15})
-    assert not d.allowed and "'negative-amount'" in d.rule and (q.spent_native, q.value_calls) == (0, 0)
-    assert "native cap" in p.check("safe_transaction", {**tx, "value": 2**256 - 1}).rule  # the largest: capped
-    assert (p.spent_native, p.spent_mech, p.value_calls) == (0, 0, 0)
-    assert not p.check("safe_transaction", {**tx, "value": 10**18}).allowed  # the cap still holds
+    assert "value ten wei" in summarize("send_transaction", {"target": "0x1", "value": "ten"}, native=("xDAI", 1.0))
     assert "agent EOA" in summarize("send_transaction", {"target": "0x1", "value": 1, "data": "0xa9059cbb" + "0" * 8})
     assert "(plain transfer)" in summarize("safe_transaction", {"to": "0x1"})
     # ERC-20 transfers and approvals name the recipient or spender and the amount, so an approval can be judged
@@ -460,7 +435,7 @@ def test_read_only_tools_come_from_connect():
     assert read_only_from([{"name": "wallet_info"}]) is None  # no flags at all: keep the fallback
     p = Policy(mode="auto", read_only={"wallet_info", "safe_transaction"})
     tx = {"target": "0x" + "ab" * 20, "value": 10**15, "chain": "gnosis"}
-    assert p.check("safe_transaction", tx).allowed and p.value_calls == 1  # counted as a value call
+    assert p.check("safe_transaction", tx).allowed and p.log[-1]["tool"] == "safe_transaction"  # a value call
     assert "unknown tool" in p.check("mech_tools", {}).rule  # not flagged here: needs asking
     assert Policy().read_only == FALLBACK_READ_ONLY
 

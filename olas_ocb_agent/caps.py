@@ -83,7 +83,8 @@ class SessionCaps:
             ("per session", self.native_per_session, self.tokens_per_session),
         ):
             if native is not None:
-                out.append(f"native {fmt_amount(native, 18, sym)} {what}")
+                amount = native if native == AUTO else fmt_amount(native, 18, sym)  # AUTO: not resolved yet
+                out.append(f"native {amount} {what}")
             out += [f"{t} {'no cap' if n is None else f'{n} base units'} {what}" for t, n in tokens.items()]
         if self.value_capped():
             out.append("other ERC-20s 0")

@@ -5,12 +5,13 @@ import shutil
 from pathlib import Path
 
 import pytest
-from mock_connect.server import LLM_MECH, SAFE
+from mock_connect.server import LLM_MECH, PRED_MECH, SAFE
 
 from olas_ocb_agent.agent import Agent, AgentConfig, Session
+from olas_ocb_agent.caps import SessionCaps
 from olas_ocb_agent.connect_client import ConnectClient
 from olas_ocb_agent.model import MechModel, ScriptedModel
-from olas_ocb_agent.policy import Policy, SessionCaps
+from olas_ocb_agent.policy import Policy
 from olas_ocb_agent.runtime import build
 from olas_ocb_agent.shell import PersistentShell
 
@@ -347,7 +348,7 @@ def test_broker_policy_ask_auto_caps_and_idempotency(connect_ws, mock):
         approval="ask",
         sandbox="none",
         approver=lambda s: answers.pop(0) if answers else False,
-        caps=SessionCaps(max_native_usd=0.01, max_value_calls=5),
+        caps=SessionCaps(native_per_session=10**16),
     )
     try:
         cli = ConnectClient(rt.broker.url, rt.broker.token)
@@ -359,13 +360,15 @@ def test_broker_policy_ask_auto_caps_and_idempotency(connect_ws, mock):
         assert not cli.call_tool_raw("safe_transaction", tx).get("isError")  # retry, same id: no new prompt
         assert len([e for e in mock.s.ledger if e["kind"] == "tx"]) == 1
         rt.policy.mode = "auto"
-        big = {"to": "0x" + "ab" * 20, "value": 10**16, "request_id": "r2"}
+        big = {"to": "0x" + "ab" * 20, "value": 10**16, "request_id": "r2"}  # 0.001 + 0.01 > the 0.01 cap
         res = cli.call_tool_raw("safe_transaction", big)
-        assert res["isError"] and "native cap" in res["content"][0]["text"]
+        text = res["content"][0]["text"]
+        assert res["isError"] and "rule 'token-cap-per-session'" in text and "--max-native-per-session" in text
         assert not cli.call_tool_raw("wallet_info", {}).get("isError")  # reads never gated
-        # signer_client.py's REST route is gated the same way
-        with pytest.raises(Exception, match="native cap"):
+        # signer_client.py's REST route is capped the same way, by Connect
+        with pytest.raises(Exception, match="token-cap-per-session"):
             cli.rest("POST", "/safe-transaction", {**big, "chain": "gnosis"})
+        assert len([e for e in mock.s.ledger if e["kind"] == "tx"]) == 1
     finally:
         rt.close()
 
@@ -673,28 +676,76 @@ def test_shell_deadline_and_clean_env(tmp_path, monkeypatch):
 
 def test_retry_with_same_id_but_different_args_needs_approval():
     answers = [True, False]
-    p = Policy(
-        mode="ask", caps=SessionCaps(max_native_usd=1.0), approver=lambda s: answers.pop(0), default_chain="gnosis"
-    )
+    p = Policy(mode="ask", approver=lambda s: answers.pop(0), default_chain="gnosis")
     tx = {"target": "0x" + "ab" * 20, "value": 1, "request_id": "r", "chain": "gnosis"}
     assert p.check("safe_transaction", tx).allowed
     assert p.check("safe_transaction", dict(tx)).allowed  # true retry: no prompt
-    assert not p.check(
-        "safe_transaction", {**tx, "value": 10**17}
-    ).allowed  # $0.10 on gnosis: asked, declined  # same id, bigger value: asked, declined
+    assert not p.check("safe_transaction", {**tx, "value": 10**17}).allowed  # same id, bigger value: asked, declined
 
 
-def test_mech_cap_binds_in_usd_on_gnosis():
-    p = Policy(
-        mode="auto",
-        caps=SessionCaps(max_mech_usd=1.0),
-        default_chain="gnosis",
-        mech_asset_lookup=lambda chain, mech: (18, 1.0),
+def test_mech_session_cap_binds_in_connect(connect_ws, mock):
+    """The agent's mech requests draw their max_payment on the token's mech session cap, in Connect."""
+    rt = build(
+        connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=SessionCaps(mech_per_session=10**17)
     )
-    req = {"prompt": "q", "tool": "prediction-online", "max_payment": 6 * 10**17, "priority_mech": "0x1"}  # 0.6 xDAI
-    assert p.check("mech_request", {**req, "request_id": "a"}).allowed
-    d = p.check("mech_request", {**req, "request_id": "b"})  # 1.2 xDAI in total > $1
-    assert not d.allowed and "mech payment cap" in d.rule
+    try:
+        cli = ConnectClient(rt.broker.url, rt.broker.token)
+        req = {"prompt": "q", "tool": "prediction-online", "max_payment": 6 * 10**16, "priority_mech": PRED_MECH}
+        mock.s.prepaid = 10**18  # no top-ups
+        assert not cli.call_tool_raw("mech_request", {**req, "request_id": "a"}).get("isError")
+        res = cli.call_tool_raw("mech_request", {**req, "request_id": "b"})  # 0.12 drawn in total > 0.1
+        assert res["isError"] and "rule 'token-mech-session-cap'" in res["content"][0]["text"]
+        assert "--max-mech-per-session" in res["content"][0]["text"]
+    finally:
+        rt.close()
+
+
+def test_erc20_amounts_are_capped_in_connect(connect_ws, mock):
+    """With value caps on, an ERC-20 the user didn't name is capped at 0; a named one at its cap (spend and
+    approvals together)."""
+    from mock_connect.server import USDC
+
+    rcpt = "cd" * 20
+
+    def transfer(n, rid):
+        data = "0xa9059cbb" + rcpt.rjust(64, "0") + hex(n)[2:].rjust(64, "0")
+        return {"chain": "gnosis", "target": USDC, "data": data, "request_id": rid}
+
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    try:
+        cli = ConnectClient(rt.broker.url, rt.broker.token)
+        res = cli.call_tool_raw("safe_transaction", transfer(1, "t0"))
+        assert res["isError"] and f"0 of {USDC} in all" in res["content"][0]["text"]
+        assert "--max-token-per-session" in res["content"][0]["text"]
+    finally:
+        rt.close()
+    caps = SessionCaps(tokens_per_session={USDC: 3_000_000})
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=caps)
+    try:
+        cli = ConnectClient(rt.broker.url, rt.broker.token)
+        assert not cli.call_tool_raw("safe_transaction", transfer(2_000_000, "t1")).get("isError")
+        assert not cli.call_tool_raw("safe_transaction", transfer(2_000_000, "t1")).get("isError")  # a retry: free
+        res = cli.call_tool_raw("safe_transaction", transfer(2_000_000, "t2"))  # 4 USDC in all > 3
+        assert res["isError"] and "token-cap-per-session" in res["content"][0]["text"]
+        assert [e["decoded"]["erc20_transfer"]["amount"] for e in mock.s.ledger if e["kind"] == "tx"] == [2_000_000]
+    finally:
+        rt.close()
+
+
+def test_the_default_native_cap_follows_the_wallets_chains():
+    from olas_ocb_agent.caps import AUTO, auto_native_cap
+
+    gnosis = {"gnosis": {"actionable": True}, "base": {"actionable": False}}
+    assert auto_native_cap(gnosis, {}) == 10**17  # $0.10 of xDAI
+    assert auto_native_cap({"gnosis": {}, "base": {}}, {}) == int(0.1 / 3000 * 10**18)  # none actionable: all
+    assert auto_native_cap({"gnosis": {"actionable": True}}, {"gnosis": 2.0}) == 5 * 10**16  # a user's price
+    assert auto_native_cap({"mychain": {"actionable": True}}, {}) == int(0.1 / 3000 * 10**18)  # unknown: the priciest
+    assert auto_native_cap({"gnosis": {"actionable": True}}, {"gnosis": -1.0}) == 0  # a nonsense price: nothing
+    caps = SessionCaps(tokens_per_tx={"0x" + "aa" * 20: None})
+    assert caps.resolved({}, {}).native_per_session == int(0.1 / 3000 * 10**18) and caps.native_per_session == AUTO
+    assert SessionCaps(native_per_session=1).resolved().native_per_session == 1
+    assert "0x" + "aa" * 20 + " no cap per tx" in caps.describe("gnosis")
+    assert caps.grant(9)["max_value_per_tx"] == {"native": 2**256 - 1, "0x" + "aa" * 20: 2**256 - 1}
 
 
 def test_an_unanswered_approval_is_refused_by_its_own_rule_not_declined():
@@ -706,7 +757,7 @@ def test_an_unanswered_approval_is_refused_by_its_own_rule_not_declined():
         p = Policy(mode="ask", approver=lambda s, a=answer: a)
         d = p.check("safe_transaction", tx)
         assert not d.allowed and d.rule == UNANSWERED[answer] and f"rule '{answer}'" in d.rule
-        assert p.value_calls == 0
+        assert p.approved == set()
     for answer in (False, "y", None):  # a no, or anything that isn't a yes
         assert Policy(mode="ask", approver=lambda s, a=answer: a).check("safe_transaction", tx).rule == DECLINED
     assert Policy(mode="ask").check("safe_transaction", tx).rule == UNANSWERED[NO_APPROVER]  # no approver at all
