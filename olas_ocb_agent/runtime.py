@@ -13,10 +13,11 @@ from pathlib import Path
 from . import __version__
 from .agent import Agent, AgentConfig, Session, count_turns
 from .broker import Broker
+from .caps import SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
 from .model import LitellmModel, MechModel, parse_spec
-from .policy import CALL_DEADLINE_S, Policy, SessionCaps, read_only_from
+from .policy import CALL_DEADLINE_S, Policy, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
 from .shell import PersistentShell
@@ -121,24 +122,40 @@ def build(
     # refuse a sandbox that can't run before anything starts: no broker thread, no .mcp.json shim to a dead port. The
     # wrapper itself is built below, once the paths it covers (the shim among them) exist.
     resolve_sandbox(sandbox)
+    c = policy.caps
+    if c.active() and c.value_capped() and c.allow_sign_message:
+        raise ValueError(
+            "--allow-sign-message needs a session without value caps (Connect refuses raw digests to a value-capped "
+            "token, since a digest can authorize any transaction): pass --no-caps with it, or drop it"
+        )
     broker = upstream = None
     env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
     if ws.connect:
-        upstream = ConnectClient(*ws.upstream_mcp())
-        # the broker gets its own upstream session; the model client is separate so a long
-        # mech model call never blocks the agent's own `pearl` calls
-        broker = Broker(ConnectClient(upstream.mcp_url, upstream.token), policy).start()
+        url, root = ws.upstream_mcp()
+        setup = ConnectClient(url, root)
         chains = {}
-        try:  # the chain that calls omitting `chain` act on, for USD caps
-            chains = upstream.rest("GET", "/wallet").get("chains") or {}
+        try:  # the chain that calls omitting `chain` act on, and the chains the default native cap covers
+            chains = setup.rest("GET", "/wallet").get("chains") or {}
             policy.default_chain = next((c for c, e in chains.items() if e.get("actionable")), None)
         except Exception:  # noqa: BLE001 - best effort; without a default chain, value calls need `chain`
             policy.default_chain = None
-        policy.mech_asset_lookup = mech_asset_lookup(upstream, chains, policy.native_prices)
+        policy.caps = policy.caps.resolved(chains, policy.native_prices)
+        # caps on: the session's tokens, minted from the root token, which is dropped here (fail closed: a Connect
+        # that can't mint one stops the start, before the broker or the shim exist). Caps off: the root token.
+        tokens = session_tokens(setup, policy.caps, model_token=kind in NEEDS_CONNECT)
+        policy.token_capped = tokens is not None
+        agent_token, model_token = tokens or (root, root)
+        setup.token = agent_token
+        del root
+        # the broker gets its own upstream session; the model client is separate so a long
+        # mech model call never blocks the agent's own `pearl` calls
+        upstream = ConnectClient(url, model_token or agent_token)
+        broker = Broker(ConnectClient(url, agent_token), policy).start()
+        policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
         policy.token_lookup = token_lookup(chains)  # the approval prompt's ERC-20 amounts
         # read-only tools as Connect declares them; best effort: the fallback list until it does
         with contextlib.suppress(Exception):
-            policy.read_only = read_only_from(upstream.list_tools()) or policy.read_only
+            policy.read_only = read_only_from(setup.list_tools()) or policy.read_only
         ws.install_shim(broker.shim_mcp_json())
     # the session file holds the spend ledger and the history --resume replays: the harness's alone, kept outside
     # the agent's directory and denied to the sandbox (read and write; every workspace's sessions, not just this one's)
@@ -209,7 +226,7 @@ def build(
             config=config or AgentConfig(),
             ledger=ledger,
         )
-    policy.on_record = agent._save_state  # spend counted by the broker is saved at once
+    policy.on_record = agent._save_state  # a call the broker approved is saved at once
     return Runtime(
         agent=agent,
         workspace=ws,
@@ -240,7 +257,7 @@ def list_sessions(root: Path, sessions_dir: Path | None = None) -> list[dict]:
             continue  # unreadable: not resumable either
         sid = p.stem
         started = session_started(sid)
-        usd = sum(float(state.get(k) or 0) for k in ("cost", "spent_native", "spent_mech", "model_usd"))
+        usd = sum(float(state.get(k) or 0) for k in ("cost", "model_usd"))
         out.append(
             {
                 "id": sid,
@@ -255,28 +272,24 @@ def list_sessions(root: Path, sessions_dir: Path | None = None) -> list[dict]:
 
 
 class SpendLedger:
-    """What the session spent outside the agent (broker caps, model budget), saved in the
-    session's JSONL so `--resume` continues the same caps."""
+    """What the session spent and approved outside the agent (the model budget, the approved calls), saved in the
+    session's JSONL so `--resume` continues them. The session caps are Connect's, on the session token: a new
+    process mints a new token, whose caps start over."""
 
-    POLICY = ("spent_native", "spent_mech", "value_calls")
     MODEL = ("spent",)
 
     def __init__(self, policy: Policy, model, asset: tuple | None = None):
         self.policy, self.model, self.asset = policy, model, asset
 
     def snapshot(self) -> dict:
-        out = {k: getattr(self.policy, k) for k in self.POLICY}
-        # the approved (request_id, arguments hash) pairs, so a retry after --resume isn't counted as new spend
-        out["approved"] = sorted(map(list, self.policy.approved.copy()))  # copy: the broker thread may add one
+        # the approved (request_id, arguments hash) pairs, so a retry after --resume isn't asked about again
+        out = {"approved": sorted(map(list, self.policy.approved.copy()))}  # copy: the broker thread may add one
         out.update({f"model_{k}": getattr(self.model, k) for k in self.MODEL if hasattr(self.model, k)})
         if self.asset is not None and hasattr(self.model, "spent"):  # the marketplace model's spend in USD (listings)
             out["model_usd"] = self.model.spent / 10 ** self.asset[0] * self.asset[1]
         return out
 
     def restore(self, state: dict) -> None:
-        for k in self.POLICY:
-            if k in state:
-                setattr(self.policy, k, state[k])
         self.policy.approved = {tuple(x) for x in state.get("approved") or []}
         for k in self.MODEL:
             if f"model_{k}" in state and hasattr(self.model, k):

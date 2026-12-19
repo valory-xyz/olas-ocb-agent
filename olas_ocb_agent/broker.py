@@ -1,10 +1,13 @@
 """Local broker between the sandboxed agent and the connect server.
 
-The harness process reads the real .mcp.json (as Claude Code does) and keeps
-the connect token in memory. The agent only ever sees a shim .mcp.json that
-points here with a broker token. The broker speaks the same MCP and REST API
-as the connect server, so Connect's skills, signer_client.py and the `pearl`
-CLI work unchanged; every value call passes the session Policy first.
+The harness process reads the real .mcp.json (as Claude Code does), mints the
+session's scoped token from it when caps are on (olas_ocb_agent/caps.py), and
+keeps the token it calls Connect with in memory. The agent only ever sees a
+shim .mcp.json that points here with a broker token. The broker speaks the same
+MCP and REST API as the connect server, so Connect's skills, signer_client.py
+and the `pearl` CLI work unchanged; every value call passes the session Policy
+(ask, auto or deny) first, and Connect enforces the caps on the token. A Connect
+refusal under the token's caps is explained to the agent and reported to the user.
 """
 
 from __future__ import annotations
@@ -17,7 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from . import __version__
-from .connect_client import ConnectClient, ConnectError
+from .caps import explain, token_rule
+from .connect_client import ConnectClient, ConnectError, decode_tool_result
 from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, Policy
 
 KILLED = "broker: the command that made this call was stopped (timed out) before it was sent; not sent"
@@ -45,6 +49,7 @@ class Broker:
         self._count_lock = threading.Lock()
         self.on_refusal = None  # called (tool, args, rule) when policy refuses a call; the eval logs these
         self.on_list = None  # called (tools) when the agent lists tools: the eval records what it saw
+        self.connect_refusals: list[dict] = []  # Connect's refusals under the session token's caps (for /cost)
         broker = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -81,7 +86,7 @@ class Broker:
                     with broker._lock:
                         self._send(200, broker.upstream.rest("GET", self.path))
                 except ConnectError as e:
-                    self._send(400, {"detail": str(e)})
+                    self._send(400, {"detail": explain(str(e))})
 
             def do_POST(self):
                 with broker.counting():
@@ -114,7 +119,7 @@ class Broker:
                         return self._send(400, {"detail": KILLED})
                     self._send(200, res)
                 except ConnectError as e:
-                    self._send(400, {"detail": str(e)})
+                    self._send(400, {"detail": broker.connect_refused(tool, body, str(e))})
 
             def _mcp(self, msg: dict):
                 mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
@@ -152,11 +157,20 @@ class Broker:
                         if not d.allowed:
                             broker.refused(name, args, d.rule)
                             return ok({"content": [{"type": "text", "text": d.rule}], "isError": True})
-                        forwarded, res = broker._forward(
-                            epoch, name, args, lambda: broker.upstream.call_tool_raw(name, args)
-                        )
+                        try:
+                            forwarded, res = broker._forward(
+                                epoch, name, args, lambda: broker.upstream.call_tool_raw(name, args)
+                            )
+                        except ConnectError as e:
+                            text = broker.connect_refused(name, args, str(e))
+                            return ok({"content": [{"type": "text", "text": text}], "isError": True})
                         if not forwarded:  # killed since it arrived: nothing was sent
                             return ok({"content": [{"type": "text", "text": KILLED}], "isError": True})
+                        if isinstance(res, dict) and res.get("isError"):
+                            text = decode_tool_result(res)
+                            if isinstance(text, str) and token_rule(text):
+                                text = broker.connect_refused(name, args, text)
+                                return ok({"content": [{"type": "text", "text": text}], "isError": True})
                         return ok(res)
                 except ConnectError as e:
                     return ok({"content": [{"type": "text", "text": str(e)}], "isError": True})
@@ -177,6 +191,17 @@ class Broker:
         if self.on_refusal is not None:
             with contextlib.suppress(Exception):  # reporting must never change what the agent gets back
                 self.on_refusal(tool, args, rule)
+
+    def connect_refused(self, tool: str, args: dict, text: str) -> str:
+        """What the agent gets for Connect's refusal of a forwarded call. One under the session token's caps
+        ('token-...') is explained, and reported like the broker's own refusals (the user's [blocked] note, the
+        eval's log)."""
+        if token_rule(text) is None:
+            return text
+        rule = f"Connect: {text}"
+        self.connect_refusals.append({"tool": tool, "args": args, "allowed": False, "rule": rule})
+        self.refused(tool, args, rule)
+        return explain(text)
 
     @contextlib.contextmanager
     def counting(self):
