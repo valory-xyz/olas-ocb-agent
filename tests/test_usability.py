@@ -16,6 +16,7 @@ from mock_connect.server import USDC
 
 from olas_ocb_agent import __version__, cli, sandbox
 from olas_ocb_agent.agent import COST_LIMIT, Agent, AgentConfig, Session, count_turns
+from olas_ocb_agent.caps import PROBE_TTL_S, auto_native_cap, session_tokens
 from olas_ocb_agent.chains import fmt_amount, fmt_usd, native_symbol, parse_prices
 from olas_ocb_agent.connect_client import ConnectClient
 from olas_ocb_agent.model import LitellmModel, ModelError, ScriptedModel
@@ -217,8 +218,15 @@ def test_help_shows_the_defaults_and_explains_approval_and_sandbox(monkeypatch, 
         cli.main(["--help"])
     out = capsys.readouterr().out
     assert e.value.code == 0
+    flat = " ".join(out.split())  # a group's description wraps even at 400 columns
+    assert "no ERC-721 or ERC-1155 position (a staked service NFT, a Uniswap v3 LP position)" in flat
     assert "(default: mech:chat," in out and "default: 0.05)" in out  # --model, --model-budget
-    assert "ask = prompt for each one (default); auto = allow them within the session caps; deny =" in out
+    assert "ask = prompt for each one (default; no session caps unless a --max-* flag is given)" in out
+    assert "auto = allow them within the session caps (on by default); deny = refuse them all" in out
+    # what a value cap brings, and the caps' scope: one native figure, ERC-20s by address, mech across assets
+    assert "undeclared outflows and EOA sends are refused by its intent gate" in flat
+    assert "one figure shared by every chain" in out and "shares one cap across them" in out
+    assert "one figure across payment assets" in out and "18-decimal asset such as xDAI or OLAS" in out
     assert "auto = Seatbelt on macOS, bubblewrap on Linux" in out and "none = no sandbox" in out
     assert "a launcher such as Pearl passes one for each skill it ships" in out  # --trusted-skill-hash
 
@@ -387,10 +395,12 @@ def test_blocked_calls_show_on_screen_and_in_cost_with_the_start_up_line(connect
     cap = capsys.readouterr()
     out, err = cap.out, cap.err
     caps = (
-        "session caps (Connect enforces them on this session's token): native 0.1 xDAI per session, other ERC-20s 0, "
-        "mech 1000000 base units per session"
+        "caps (Connect enforces them on this session's token): native 0.000033333333333333 xDAI per session, other "
+        "ERC-20s 0, mech 1000000 base units per session"
     )
     assert caps in err and "nothing caps what they spend" not in err
+    assert "the native cap is one figure shared by every chain (a Gnosis-only session can raise it" in err
+    assert "no NFT position may leave the safe" in err
     assert "[blocked] safe_transaction: Connect: tools/call: rule 'token-cap-per-session'" in err
     assert "blocked calls: 1 (last: Connect: tools/call: rule 'token-cap-per-session'" in out
     assert caps in out and "(session cost limit)" in out
@@ -431,7 +441,12 @@ def test_an_unexpected_error_in_the_repl_is_one_line(tmp_path, monkeypatch, caps
 def test_cost_report_with_no_caps(tmp_path, connect_ws, mock):
     rt = build(connect_ws, model=ScriptedModel([]), sandbox="none", caps=SessionCaps(enabled=False))
     try:
-        assert "session caps: none (no scoped token was minted)" in cli.cost_report(rt) and mock.minted == []
+        assert "caps: off (each value call is approved by you" in cli.cost_report(rt) and mock.minted == []
+    finally:
+        rt.close()
+    rt = build(connect_ws, model=ScriptedModel([]), sandbox="none", approval="deny")
+    try:  # deny: nothing is sent, so nothing is minted
+        assert "caps: off (value calls are refused)" in cli.cost_report(rt) and mock.minted == []
     finally:
         rt.close()
     rt = build(tmp_path, model=ScriptedModel([]), sandbox="none", caps=SessionCaps(None, None))
@@ -459,9 +474,11 @@ def test_the_brief_sets_retry_sleep_and_refusal_rules(tmp_path):
 def test_the_brief_states_the_safety_defaults(tmp_path, connect_ws):
     prompt = " ".join(build_system_prompt(Workspace.open(connect_ws), sandbox.SEATBELT, 120).split())
     assert "The OS sandbox fails closed" in prompt and "--sandbox none" in prompt
-    assert "The session caps are Connect's, on this session's token" in prompt
+    assert "Session caps, when this session has them, are Connect's, on this session's token" in prompt
     assert "ERC-20 amounts (spend and approvals, as the call's intent declares them)" in prompt
-    assert "a rule starting 'token-'" in prompt
+    assert "no NFT position (a staked service, an LP position) may leave the safe" in prompt
+    assert "a grant rule such as 'token-cap-per-session'" in prompt and "'undeclared-recipient'" in prompt
+    assert "a rule starting 'token-'" not in prompt  # gate refusals don't
     plain = " ".join(build_system_prompt(Workspace.open(tmp_path), sandbox.SEATBELT, 120).split())
     assert "session caps" not in plain and "The OS sandbox fails closed" in plain  # no Connect: no caps to state
 
@@ -702,7 +719,7 @@ def test_json_mode_keeps_new_status_lines_off_stdout(connect_ws, mock, monkeypat
     assert cli.main([*_args(connect_ws, tmp_path, "--output", "json"), "-p", "pay"]) == 0
     out, err = _json(capsys)
     assert out["broker_refusals"] and "rule 'token-cap-per-session'" in out["broker_refusals"][0]["rule"]
-    assert "[blocked] safe_transaction" in err and "session caps (Connect enforces them" in err
+    assert "[blocked] safe_transaction" in err and "caps (Connect enforces them on this" in err
     sid = out["session_id"]
     assert cli.main([*_args(connect_ws, tmp_path, "--output", "json", "--resume", sid), "-p", "again"]) == 0
     out, err = _json(capsys)
@@ -724,7 +741,7 @@ def test_unbounded_caps_mint_nothing_and_say_so(capsys, connect_ws, mock):
         assert rt.broker.upstream.token == mock.token  # caps off: the root token, as before
         cli._announce(rt, cli.argparse.Namespace(approval="auto", resume=None))
         err = capsys.readouterr().err
-        assert "session caps: none" in err and "nothing caps what they spend" in err
+        assert "caps: off (no scoped token was minted)" in err and "nothing caps what they spend" in err
     finally:
         rt.close()
 
@@ -738,18 +755,21 @@ def test_caps_on_mint_a_scoped_token_and_drop_the_root_one(connect_ws, mock):
 
     caps = SessionCaps(native_per_tx=5, tokens_per_session={USDC: 7}, mech_per_request=3)
     rt = build(connect_ws, model=f"mech:chat@{LLM_MECH}", approval="auto", sandbox="none", caps=caps)
+    native = auto_native_cap({}, {})  # $0.10 at the priciest native coin of any chain, not Gnosis's xDAI
+    assert native == int(0.1 / 3000 * 10**18)
     try:
-        agent, model = mock.minted
+        probe_agent, probe_model, agent, model = mock.minted  # a short-lived pair first: no long-lived orphan
+        assert probe_agent["expires_at"] == probe_model["expires_at"] <= time.time() + PROBE_TTL_S
         assert agent["scopes"] == ["read", "mech", "tx"] and agent["max_value_per_tx"] == {"native": 5}
-        assert agent["max_value_per_session"] == {"native": 10**17, USDC: 7}  # auto native: $0.10 of xDAI
+        assert agent["max_value_per_session"] == {"native": native, USDC: 7}
         assert (agent["max_mech_payment"], agent["max_mech_payment_per_session"]) == (3, 1_000_000)
-        assert 0 < agent["expires_at"] - time.time() <= 24 * 3600
+        assert 3600 < agent["expires_at"] - time.time() <= 24 * 3600
         assert model == {"scopes": ["read", "mech"], "max_mech_payment_per_session": 2**256 - 1} | {
             "expires_at": agent["expires_at"]
         }
         tokens = {rt.broker.upstream.token, rt.agent.model.client.token}
         assert mock.token not in tokens and len(tokens) == 2 and all(t in mock.grants for t in tokens)
-        assert rt.policy.token_capped and rt.policy.caps.native_per_session == 10**17
+        assert rt.policy.token_capped and rt.policy.caps.native_per_session == native
     finally:
         rt.close()
 
@@ -795,6 +815,88 @@ def test_connect_refuses_a_grant_wider_than_the_root(connect_ws, mock):
         mint(child, {"scopes": ["read", "tx"], "expires_at": future})  # wider than its parent
     with pytest.raises(Exception, match="token-scope"):
         child.call_tool("safe_transaction", {"chain": "gnosis", "target": "0x" + "ab" * 20})
+
+
+@pytest.mark.parametrize(
+    "approval, flags, minted, line",
+    [
+        ("ask", [], False, "caps: off (each value call is approved by you"),  # Pearl's default: as before
+        ("ask", ["--max-native-per-session", "1e15"], True, "caps (Connect enforces them"),
+        ("ask", ["--max-mech-per-session", "5"], True, "caps (Connect enforces them"),
+        ("auto", [], True, "caps (Connect enforces them"),
+        ("auto", ["--no-caps"], False, "caps: off (no scoped token was minted)"),
+        ("deny", ["--max-native-per-session", "1e15"], False, "caps: off (value calls are refused)"),
+    ],
+)
+def test_the_approval_mode_decides_whether_caps_are_on(
+    connect_ws, mock, monkeypatch, capsys, approval, flags, minted, line
+):
+    """ask: no caps unless a cap flag is given (each value call is approved by the user), and then the defaults
+    cover what isn't set; auto: caps on unless --no-caps; deny: nothing is sent, so nothing is minted."""
+    real, got = cli.build, {}
+
+    def build_(*a, **k):
+        got["rt"] = real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])})
+        return got["rt"]
+
+    monkeypatch.setattr(cli, "build", build_)
+    args = ["--dir", str(connect_ws), "--sandbox", "none", "--approval", approval, *flags, "-p", "hi"]
+    assert cli.main(args) == 0
+    err = capsys.readouterr().err
+    assert line in err and bool(mock.minted) is minted
+    if minted:
+        (agent,) = mock.minted  # no mech model: one token
+        native = 10**15 if "--max-native-per-session" in flags else auto_native_cap({}, {})
+        assert agent["max_value_per_session"] == {"native": native}  # unset caps take their defaults
+        assert agent["max_mech_payment_per_session"] == (5 if "--max-mech-per-session" in flags else 1_000_000)
+        assert agent["expires_at"] <= __import__("time").time() + cli.PRINT_TOKEN_TTL_S  # a -p turn: short lived
+    else:
+        assert got["rt"].broker.upstream.token == mock.token  # the workspace token, as in earlier releases
+
+
+def test_pearls_launch_command_mints_nothing(connect_ws, mock, monkeypatch, capsys):
+    """Pearl's launch (no cap flags, ask mode, a mech model and a model budget): no scoped token, as in 0.1.2."""
+    from mock_connect.server import LLM_MECH
+
+    replies = iter(["/exit"])
+    monkeypatch.setattr("builtins.input", lambda *a: next(replies))
+    args = ["--dir", str(connect_ws), "--model", f"mech:chat@{LLM_MECH}", "--model-budget", "0.05"]
+    assert cli.main([*args, "--trusted-skill-hash", "ab" * 32, "--sandbox", "none"]) == 0
+    assert mock.minted == [] and "caps: off (each value call is approved by you" in capsys.readouterr().err
+
+
+def test_a_turns_token_lives_for_its_deadline_and_a_margin():
+    ns = cli.argparse.Namespace
+    assert cli.token_ttl(ns(prompt=None, turn_seconds=None)) == 24 * 3600  # the REPL: a day
+    assert cli.token_ttl(ns(prompt="hi", turn_seconds=None)) == cli.PRINT_TOKEN_TTL_S
+    assert cli.token_ttl(ns(prompt="hi", turn_seconds=30.5)) == 31 + cli.PRINT_TOKEN_MARGIN_S
+
+
+def test_a_failed_second_mint_leaves_only_a_short_lived_token(mock):
+    """Connect can't revoke a token: a mech model's pair is first minted short-lived, so a refused second mint
+    (here Connect's 'token-limit') leaves no day-long orphan; the error names the rule, the hint and the leftover."""
+    c = ConnectClient(mock.url, mock.token)
+    mock.max_children = 1
+    with pytest.raises(RuntimeError) as e:
+        session_tokens(c, SessionCaps(enabled=True).resolved(), model_token=True, now=1e10)
+    text = str(e.value)
+    assert "rule 'token-limit'" in text and "on 'token-limit' (too many live tokens) wait for" in text
+    assert "the session token minted before it stays live until" in text
+    (left,) = mock.minted
+    assert left["expires_at"] == int(1e10) + PROBE_TTL_S
+    mock.max_children = 64
+    agent, model = session_tokens(c, SessionCaps(enabled=True).resolved(), model_token=True, ttl=60)
+    assert len(mock.minted) == 3 and agent and model  # a pair no longer than the probe: minted once
+    mock.max_live = len(mock.grants)
+    with pytest.raises(RuntimeError, match="token-limit"):  # 1024 live tokens in all, the other limit
+        session_tokens(c, SessionCaps(enabled=True).resolved(), model_token=False)
+
+
+def test_the_mech_cap_hint_says_it_is_one_figure_across_assets():
+    from olas_ocb_agent.caps import explain
+
+    text = explain("rule 'token-mech-session-cap': this token pays mechs at most 1000000 base units in all")
+    assert "one figure in each mech's payment-asset base units" in text and "18-decimal asset (xDAI, OLAS)" in text
 
 
 def test_a_failed_token_lookup_is_tried_again(mock):

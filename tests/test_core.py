@@ -348,7 +348,7 @@ def test_broker_policy_ask_auto_caps_and_idempotency(connect_ws, mock):
         approval="ask",
         sandbox="none",
         approver=lambda s: answers.pop(0) if answers else False,
-        caps=SessionCaps(native_per_session=10**16),
+        caps=SessionCaps(native_per_session=10**16, enabled=True),  # in 'ask', a cap flag turns caps on
     )
     try:
         cli = ConnectClient(rt.broker.url, rt.broker.token)
@@ -701,15 +701,16 @@ def test_mech_session_cap_binds_in_connect(connect_ws, mock):
 
 
 def test_erc20_amounts_are_capped_in_connect(connect_ws, mock):
-    """With value caps on, an ERC-20 the user didn't name is capped at 0; a named one at its cap (spend and
-    approvals together)."""
+    """With value caps on, Connect draws what the intent declares: an ERC-20 the user didn't name is capped at 0, a
+    named one at its cap (spend and approvals together)."""
     from mock_connect.server import USDC
 
     rcpt = "cd" * 20
 
-    def transfer(n, rid):
+    def transfer(n, rid, declared=None):
         data = "0xa9059cbb" + rcpt.rjust(64, "0") + hex(n)[2:].rjust(64, "0")
-        return {"chain": "gnosis", "target": USDC, "data": data, "request_id": rid}
+        intent = {"spend": {USDC: n if declared is None else declared}, "recipients": ["0x" + rcpt]}
+        return {"chain": "gnosis", "target": USDC, "data": data, "request_id": rid, "intent": intent}
 
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
     try:
@@ -727,20 +728,80 @@ def test_erc20_amounts_are_capped_in_connect(connect_ws, mock):
         assert not cli.call_tool_raw("safe_transaction", transfer(2_000_000, "t1")).get("isError")  # a retry: free
         res = cli.call_tool_raw("safe_transaction", transfer(2_000_000, "t2"))  # 4 USDC in all > 3
         assert res["isError"] and "token-cap-per-session" in res["content"][0]["text"]
+        approve = "0x095ea7b3" + rcpt.rjust(64, "0") + hex(2_000_000)[2:].rjust(64, "0")
+        intent = {"approvals": [{"token": USDC, "spender": "0x" + rcpt, "amount": 2_000_000}]}
+        res = cli.call_tool_raw(
+            "safe_transaction", {"chain": "gnosis", "target": USDC, "data": approve, "intent": intent}
+        )
+        assert res["isError"] and "token-cap-per-session" in res["content"][0]["text"]  # approvals draw on it too
         assert [e["decoded"]["erc20_transfer"]["amount"] for e in mock.s.ledger if e["kind"] == "tx"] == [2_000_000]
     finally:
         rt.close()
 
 
-def test_the_default_native_cap_follows_the_wallets_chains():
+def test_under_value_caps_the_intent_gate_refuses_what_the_intent_doesnt_declare(connect_ws, mock):
+    """A value-capped token holds every call to its intent (Connect's intent.Capped): an undeclared ERC-20 outflow
+    or approval is refused by the intent gate, not by a 'token-cap-' rule, and no NFT position may leave the safe.
+    Those refusals are session-cap blocks too: explained with the flag that allows it, and reported. Caps off,
+    the same calls go through."""
+    from mock_connect.server import USDC
+
+    rcpt, nft = "cd" * 20, "0x" + "ef" * 20
+    transfer = "0xa9059cbb" + rcpt.rjust(64, "0") + hex(5)[2:].rjust(64, "0")
+    approve = "0x095ea7b3" + rcpt.rjust(64, "0") + hex(5)[2:].rjust(64, "0")
+    move_nft = "0x23b872dd" + "5afe".rjust(64, "0") + rcpt.rjust(64, "0") + hex(7)[2:].rjust(64, "0")
+    caps = SessionCaps(tokens_per_session={USDC: 10**9})
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=caps)
+    seen = []
+    rt.broker.on_refusal = lambda tool, args, rule: seen.append(rule)
+    try:
+        cli = ConnectClient(rt.broker.url, rt.broker.token)
+
+        def send(data, target=USDC, **extra):
+            res = cli.call_tool_raw("safe_transaction", {"chain": "gnosis", "target": target, "data": data, **extra})
+            return res.get("isError"), res.get("content", [{}])[0].get("text", "")
+
+        err, text = send(transfer)  # no intent: held to an implied one, which spends no USDC
+        assert err and "intent gate: rule 'overspend'" in text and "token-cap-" not in text
+        assert "a session cap Connect enforces" in text and "--max-token-per-session" in text and "--no-caps" in text
+        err, text = send(approve, intent={"spend": {}})
+        assert err and "rule 'undeclared-approval'" in text and "a session cap Connect enforces" in text
+        err, text = send(move_nft, target=nft, intent={"spend": {}})
+        assert err and "rule 'token-cap-positions'" in text and "staked service NFT" in text and "--no-caps" in text
+        assert len(rt.broker.connect_refusals) == len(seen) == 3 and "overspend" in seen[0]
+        assert not send(transfer, intent={"spend": {USDC: 5}, "recipients": ["0x" + rcpt]})[0]  # declared: sent
+    finally:
+        rt.close()
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=SessionCaps(enabled=False))
+    try:
+        cli = ConnectClient(rt.broker.url, rt.broker.token)
+        res = cli.call_tool_raw("safe_transaction", {"chain": "gnosis", "target": nft, "data": move_nft})
+        assert not res.get("isError") and rt.broker.connect_refusals == []
+    finally:
+        rt.close()
+
+
+def test_a_gate_refusal_is_a_cap_block_only_under_value_caps():
+    from olas_ocb_agent.caps import cap_rule, explain
+
+    gate = "intent gate: rule 'undeclared-recipient' (0x" + "ab" * 20 + "). Nothing was sent."
+    assert cap_rule(gate) is None and explain(gate) == gate  # caps off: the gate's own refusal, as it is
+    assert cap_rule(gate, capped=True) == "undeclared-recipient" and "--no-caps" in explain(gate, capped=True)
+    assert cap_rule("intent gate: rule 'reverts' (x)", capped=True) is None  # not one the caps bring
+
+
+def test_the_default_native_cap_is_never_looser_than_ten_cents_on_any_chain():
     from olas_ocb_agent.caps import AUTO, auto_native_cap
 
-    gnosis = {"gnosis": {"actionable": True}, "base": {"actionable": False}}
-    assert auto_native_cap(gnosis, {}) == 10**17  # $0.10 of xDAI
-    assert auto_native_cap({"gnosis": {}, "base": {}}, {}) == int(0.1 / 3000 * 10**18)  # none actionable: all
-    assert auto_native_cap({"gnosis": {"actionable": True}}, {"gnosis": 2.0}) == 5 * 10**16  # a user's price
-    assert auto_native_cap({"mychain": {"actionable": True}}, {}) == int(0.1 / 3000 * 10**18)  # unknown: the priciest
-    assert auto_native_cap({"gnosis": {"actionable": True}}, {"gnosis": -1.0}) == 0  # a nonsense price: nothing
+    # Connect's "native" cap is one figure for every chain, and a chain may become actionable while the token lives:
+    # the cap is $0.10 at the priciest native coin of any chain, never looser than $0.10 anywhere
+    top = int(0.1 / 3000 * 10**18)
+    assert auto_native_cap({"gnosis": {"actionable": True}, "base": {"actionable": False}}, {}) == top
+    assert auto_native_cap({"gnosis": {"actionable": True}}, {}) == top  # Gnosis-only too: not 0.1 xDAI
+    assert auto_native_cap({"gnosis": {"actionable": True}}, {"gnosis": 2.0}) == top  # a cheap price can't loosen it
+    assert auto_native_cap({"mychain": {"actionable": True}}, {}) == top  # unknown: the priciest
+    assert auto_native_cap({}, {"mychain": 10_000.0}) == 10**13  # a pricier coin, by the user's price: tighter
+    assert auto_native_cap({"gnosis": {"actionable": True}}, {"gnosis": -1.0}) == top  # a nonsense price: no change
     caps = SessionCaps(tokens_per_tx={"0x" + "aa" * 20: None})
     assert caps.resolved({}, {}).native_per_session == int(0.1 / 3000 * 10**18) and caps.native_per_session == AUTO
     assert SessionCaps(native_per_session=1).resolved().native_per_session == 1

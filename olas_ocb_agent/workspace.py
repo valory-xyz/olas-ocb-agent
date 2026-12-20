@@ -233,9 +233,13 @@ To send a call you checked with preflight_transaction, use `pearl safe_transacti
 it prints): that sends exactly the checked call, so never retype its calldata.
 Calls that move funds may wait for the user's approval or be refused by a session cap. A refusal names
 its rule: don't work around it (for example by switching from the safe to the EOA); tell the user what was blocked.
-The session caps are Connect's, on this session's token: native coin, ERC-20 amounts (spend and approvals, as the
-call's intent declares them) and mech payments, per transaction and per session. Connect refuses an over-cap call
-with a rule starting 'token-' (for example 'token-cap-per-session').
+Session caps, when this session has them, are Connect's, on this session's token: native coin (one figure for every
+chain), ERC-20 amounts (spend and approvals, as the call's intent declares them) and mech payments, per transaction
+and per session. Under them Connect also holds every call to its intent: declare each call's spend, recipients and
+approvals (a call without an intent may send only its own native value to its own target), and no NFT position
+(a staked service, an LP position) may leave the safe. A refusal names its rule: a grant rule such as
+'token-cap-per-session' or 'token-cap-positions', or an intent-gate rule such as 'overspend' or
+'undeclared-recipient'.
 """
 
 

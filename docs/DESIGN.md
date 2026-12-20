@@ -47,8 +47,9 @@ exist, the stopgap goes (the code is in `olas_ocb_agent/interim/`):
 - **One Valory primitive, `pearl`:** wallet and marketplace through Connect. Chain reads, ABI resolution and
   decoding belong in Connect, next to the simulation and intent check it should gain, so the agent ships no chain code and
   every harness gets the same tools.
-- **Three independent checks on each transaction:** the session's approval here and its caps on the session token
-  (both Connect-enforced caps and the prompt are per session), Connect's guardrail, and
+- **Three independent checks on each transaction:** the session's approval here or its caps on the session token
+  (`ask` prompts for each call, with caps only if the user sets them; `auto` relies on the caps Connect enforces),
+  Connect's guardrail, and
   Safe isolation: each agent has its own Safe, separate from the user's Pearl wallet, so it can lose at most what
   was moved into it. A fourth, simulate → diff → check against a declared intent, belongs in Connect.
 
@@ -131,14 +132,28 @@ and the observation says so.
   `send_transaction`, `mech_request`, `sign_message` and their REST forms) passes the session policy first. A tool
   passes without asking only if Connect flags it read-only (MCP `readOnlyHint`); until Connect sends flags, a
   fallback list of its five read-only tools applies, and a new unflagged tool needs approval.
-- **Session tokens** (`caps.py`). With caps on, the harness reads the workspace token at start, mints the session's
-  token from it with Connect's `POST /tokens` (scopes `read`, `mech`, `tx`; the value and mech caps below; a 24-hour
-  expiry) and a second one for the model, and from then on calls Connect only with those; the workspace token isn't
-  kept. Neither token is written to disk. A Connect that can't mint one (an older Connect, or its `scoped_tokens`
-  switch off) stops the start before the broker or the shim exist, with one line naming `--no-caps`. With caps off
-  (`--no-caps`, or every cap `inf`) nothing is minted and the broker uses the workspace token. A Connect refusal
-  under the token's grant (a rule starting `token-`) is explained to the agent (what it means, which flag the user
-  can raise, not to work around it) and reported like the broker's own refusals.
+- **Session tokens** (`caps.py`). Whether caps are on follows the approval mode:
+  - `ask` (the default, and Pearl's launch): off unless a cap flag is given, since the user approves each value call;
+  - `auto`: on unless `--no-caps`;
+  - `deny`: off, since nothing is sent.
+
+  With caps on, the harness reads the workspace token at start, mints the session's token from it with Connect's
+  `POST /tokens` (scopes `read`, `mech`, `tx`; the value and mech caps below; an expiry) and a second one for the
+  model, and from then on calls Connect only with those. The workspace token isn't kept, and neither token is written
+  to disk.
+  - A Connect that can't mint one (an older Connect, its `scoped_tokens` switch off, or `token-limit`) stops the start
+    before the broker or the shim exist, with one line naming `--no-caps`.
+  - Connect keeps at most 64 live children per token (1024 in all) and has no revoke, so the expiry is as short as
+    the session allows: 24 hours for the REPL, `--turn-seconds` plus 10 minutes for a `-p` turn (2 hours without
+    one).
+  - A mech model's pair is first minted for two minutes and only then for the full expiry, so a refused second mint
+    leaves at most a two-minute orphan.
+
+  With caps off (or every cap `inf`) nothing is minted and the broker uses the workspace token. A Connect refusal
+  under the token's caps is explained to the agent (what it means, which flag the user can raise or `--no-caps`, not
+  to work around it) and reported like the broker's own refusals: a grant rule (`token-...`) always, and under value
+  caps the intent-gate rules those caps bring (`overspend`, `undeclared-recipient`, `undeclared-approval`). The mech
+  model's errors get the same explanation (a `token-expired` from its token, for example).
 
 ## The sandbox (`sandbox.py`)
 
@@ -189,8 +204,8 @@ and the observation says so.
 
 The policy sits in front of Connect's checks, never instead of them.
 - **Modes:** `ask` (the default: every value call shows a one-line summary of who is paid what, in the token's
-  units and USD, with the session's caps, and waits for y/N), `auto` (allowed; Connect holds it to the caps) and
-  `deny`.
+  units and USD, with the session's caps if any, and waits for y/N; caps off unless a cap flag is given), `auto`
+  (allowed; Connect holds it to the caps, on by default) and `deny` (no caps: nothing is sent).
 - **Nobody answering is not a no:** with no terminal to ask, at end of input (Ctrl-D), after the timeout, or after a
   Ctrl-C at the prompt, the call is refused by its own rule (`no-approver`, `input-closed`, `approval-timeout`,
   `approval-cancelled`), never as "the user declined". After Ctrl-C the prompt stops reading stdin before the REPL
@@ -199,14 +214,28 @@ The policy sits in front of Connect's checks, never instead of them.
   waiting, so it may take the user's next line.
 - **Every refusal is one line on screen** (`[blocked] <tool>: <rule>`), and `/cost` counts them.
 - **Caps are Connect's, per token, in base units** (`caps.py`; minted into the session token, so the broker counts
-  nothing): native coin per transaction and per session (`--max-native-per-tx`, `--max-native-per-session`, default
-  `auto`: $0.10 at the priciest native coin among the chains the wallet acts on, since one `native` cap covers every
-  chain); each ERC-20 by address (`--max-token-per-tx`, `--max-token-per-session`), spend and approvals as the
-  call's intent declares them, and 0 for any token not named once a value cap is set; mech payments per request and
-  per session (`--max-mech-payment`, `--max-mech-per-session`, default 1,000,000 base units: $1.00 of a 6-decimal
-  stablecoin), drawn at each request's declared `max_payment` plus any prepaid top-up. Connect refuses a value-capped
-  token raw digests, so `--allow-sign-message` needs `--no-caps`. The value-call count of earlier releases is gone:
-  the per-session caps bound the total. The USD flags of earlier releases take `inf` only (no cap, with a warning).
+  nothing). They are:
+  - native coin per transaction and per session (`--max-native-per-tx`, `--max-native-per-session`). One `native`
+    figure covers every chain's coin, so the default, `auto`, is $0.10 at the priciest native coin of any chain in
+    the table or in `/wallet`. It is never looser than $0.10 on any chain, even one that becomes actionable while
+    the token lives, and is tight on Gnosis (a Gnosis-only session raises it);
+  - each ERC-20 by address (`--max-token-per-tx`, `--max-token-per-session`; one cap across the chains where the
+    address repeats), spend and approvals as the call's intent declares them, and 0 for any token not named once a
+    value cap is set;
+  - mech payments per request and per session (`--max-mech-payment`, `--max-mech-per-session`, default 1,000,000
+    base units: $1.00 of a 6-decimal stablecoin), one figure across payment assets (an 18-decimal mech needs a
+    larger one), drawn at each request's declared `max_payment` plus any prepaid top-up.
+
+  Under any value cap Connect wraps the call's intent in `intent.Capped`:
+  - the intent gate refuses undeclared spend, recipients and approvals;
+  - a call without an intent is held to an implied one (its own native value, to its own target);
+  - EOA sends are gated;
+  - no ERC-721 or ERC-1155 position may leave the safe (`token-cap-positions`: no staking moves of the service NFT,
+    no Uniswap v3 LP transfers).
+
+  None of this applies with caps off. Connect refuses a value-capped token raw digests, so `--allow-sign-message`
+  needs caps off. The value-call count of earlier releases is gone: the per-session caps bound the total. The USD
+  flags of earlier releases take `inf` only (no cap, with a warning).
   Approved `request_id`s are saved the moment they are approved, so `--resume` doesn't ask again.
 - **One deadline per broker call**: an `ask` approval is refused (`approval-timeout`) 10 minutes after the
   call arrives; meanwhile the shell command doesn't time out, so the agent never sees a timeout for a call that is
@@ -228,6 +257,8 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 | Gap | Bounded today by | Closed by |
 |---|---|---|
 | The session caps start over when a session is resumed in a new process (Connect counts spend per token) | the per-session caps of each process; the approval mode | a token Connect can hand back to a resumed session |
+| Under value caps no NFT position may leave the safe (Connect's `intent.Capped`), so staking moves and LP transfers need caps off | the approval mode (`ask`, caps off by default, asks for each such call) | a per-position cap in Connect |
+| Connect can't revoke a token and keeps at most 64 live per parent | short expiries (a `-p` turn: its deadline plus 10 minutes); a short-lived first pair | a revoke in Connect |
 | The model's own mech calls carry no Connect mech cap (Connect draws `max_payment`, not the charge) | the model budget, enforced by the harness; a token without `tx` | a Connect cap drawn at the charge |
 | Connect flags no tool read-only | a fallback list of five read-only tools | `readOnlyHint` in Connect |
 | The guardrail ships as `unrestricted` | the broker's policy | the whitelist default, measured in OnchainBench |
@@ -236,7 +267,7 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 
 | Threat | A harness on Connect today | olas-ocb-agent |
 |---|---|---|
-| Injected text tells the agent to send funds | the model must refuse; the guardrail may block | the model must refuse; **plus** the broker asks and Connect caps the session token; plus the guardrail |
+| Injected text tells the agent to send funds | the model must refuse; the guardrail may block | the model must refuse; **plus** the broker asks (`ask`) or Connect caps the session token (`auto`, or `ask` with cap flags); plus the guardrail |
 | The agent reads the token and calls the signer directly | possible from any script (`signer_client.py` does it by design) | blocked by the sandbox; the shim token reaches only the broker |
 | The agent reads key files | they're encrypted; the password isn't on disk for the agent | blocked by the sandbox as well |
 | A lost response, then a double spend | Connect's idempotency via `request_id` | the same, and the broker recognises the retry |

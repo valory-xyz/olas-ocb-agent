@@ -189,6 +189,8 @@ ACTION_SCOPES = {
     "send_transaction": "tx",
     "sign_message": "tx",
 }
+# ERC-721 transferFrom / safeTransferFrom (x2), ERC-1155 safeTransferFrom / safeBatchTransferFrom
+POSITION_SELECTORS = {"0x23b872dd", "0x42842e0e", "0xb88d4fde", "0xf242432a", "0x2eb2c2d6"}
 GRANT_FIELDS = {
     "scopes",
     "max_value_per_tx",
@@ -292,6 +294,7 @@ class MockConnect:
         self.drawn: dict = {}  # (token, action, request_id) -> what that request drew
         self.minted: list = []  # every grant minted, in order (tests read it)
         self.refusals: list = []  # every grant refusal's message
+        self.max_children, self.max_live = 64, 1024  # Connect's MAX_CHILDREN_PER_TOKEN, MAX_LIVE_TOKENS
         self.caller = None  # the token of the call being handled (under self.lock)
         self.lock = threading.Lock()
         mock = self
@@ -510,6 +513,17 @@ class MockConnect:
                 "token-scope",
                 "a token can only mint a narrower one: the requested grant allows something this token does not",
             )
+        now = time.time()
+        for t in [t for t, h in self.grants.items() if h["expires_at"] is not None and h["expires_at"] <= now]:
+            del self.grants[t]  # Connect prunes expired tokens on mint (a child never outlives its parent)
+            self.parents.pop(t, None)
+        siblings = sum(1 for p in self.parents.values() if p == parent)
+        if siblings >= self.max_children or len(self.grants) >= self.max_live:
+            raise GrantRefused(
+                "token-limit",
+                f"too many live tokens (at most {self.max_children} minted by one token, {self.max_live} in all); "
+                "let some expire first",
+            )
         token = secrets.token_urlsafe(24)
         self.grants[token], self.parents[token] = g, parent
         self.minted.append(dict(body))
@@ -586,26 +600,47 @@ class MockConnect:
 
     @staticmethod
     def declared(a: dict) -> tuple[dict, dict]:
-        """(spend, approvals) a call declares: its intent's `spend` and native `value`; an ERC-20 transfer or approve
-        of the mock USDC counts as declared too (the intent gate holds a capped token's call to its intent)."""
-        intent = a.get("intent")
-        if isinstance(intent, str):
-            intent = json.loads(intent)
-        spend = {str(k).lower(): int(v) for k, v in ((intent or {}).get("spend") or {}).items()}
+        """(spend, approvals) a call declares, as Connect draws them: its intent's `spend` and `approvals`, and its
+        native `value`. The calldata is not read here: what it actually moves is the intent gate's (see `gate`)."""
+        intent = MockConnect.intent_of(a) or {}
+        spend = {str(k).lower(): int(v) for k, v in (intent.get("spend") or {}).items()}
         raw = a.get("value", 0)
         value = int(str(raw), 16) if str(raw).startswith("0x") else int(raw or 0)
         if value < 0:
             raise GrantRefused("bad-value", f"value: must be >= 0 (got {raw!r})", 400)
         spend["native"] = max(spend.get("native", 0), value)
         approvals: dict = {}
-        to, data = str(a.get("target") or a.get("to") or "").lower(), str(a.get("data") or "0x")
-        if to == USDC and len(data) >= 138:
-            n = int(data[74:138], 16)
-            if data[:10] == "0xa9059cbb":
-                spend[USDC] = max(spend.get(USDC, 0), n)
-            elif data[:10] == "0x095ea7b3":
-                approvals[USDC] = n
+        for g in intent.get("approvals") or []:
+            token = str(g["token"]).lower()
+            approvals[token] = approvals.get(token, 0) + int(g["amount"])
         return spend, approvals
+
+    @staticmethod
+    def intent_of(a: dict) -> dict | None:
+        intent = a.get("intent")
+        return json.loads(intent) if isinstance(intent, str) else intent
+
+    def gate(self, a: dict, to: str, value: int, data: str) -> None:
+        """Connect's intent gate for a value-capped token (`intent.Capped`), on the mock's few known calls: the
+        mock USDC's transfer and approve, and ERC-721/1155 transfers. A call without an intent is held to an implied
+        one (its own native value, to its own target); no position may leave the sender."""
+        if not self.scoped or not any(value_capped(self.grants[h]) for h in self._lineage(self.caller)):
+            return
+        intent = self.intent_of(a) or {"spend": {"native": value} if value else {}, "recipients": [to]}
+        spend = {str(k).lower(): int(v) for k, v in (intent.get("spend") or {}).items()}
+        problems = []
+        if data[:10] in POSITION_SELECTORS and to != USDC:
+            problems.append(("token-cap-positions", f"{to}: a capped token moves no position out"))
+        elif to == USDC and len(data) >= 138:
+            n = int(data[74:138], 16)
+            if data[:10] == "0xa9059cbb" and n > spend.get(USDC, 0):
+                problems.append(("overspend", f"USDC: spends {n}, intent allows {spend.get(USDC, 0)}"))
+            granted = {str(g["token"]).lower(): int(g["amount"]) for g in intent.get("approvals") or []}
+            if data[:10] == "0x095ea7b3" and n and n > granted.get(USDC, 0):
+                problems.append(("undeclared-approval", f"USDC to 0x{data[34:74]}: {n} not declared"))
+        if problems:
+            text = "; ".join(f"intent gate: rule '{rule}' ({detail})" for rule, detail in problems)
+            raise ToolError(text + ". Nothing was sent.")
 
     def _check_value(self, token: str, g: dict, action: str, a: dict) -> None:
         spend, approvals = self.declared(a)
@@ -724,6 +759,7 @@ class MockConnect:
             else int(a.get("value", 0) or 0)
         )
         self._guard(to, value, data, sender)
+        self.gate(a, to, value, data)
         if self.s.native.get(sender, 0) < value:
             raise ToolError("execution reverted: insufficient native balance")
         decoded = None

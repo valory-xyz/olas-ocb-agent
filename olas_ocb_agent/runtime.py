@@ -13,7 +13,7 @@ from pathlib import Path
 from . import __version__
 from .agent import Agent, AgentConfig, Session, count_turns
 from .broker import Broker
-from .caps import SessionCaps, session_tokens
+from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
 from .model import LitellmModel, MechModel, parse_spec
@@ -106,6 +106,7 @@ def build(
     agent_subdir: str = "ocb-agent",
     shell_env: dict | None = None,
     allow_brief_edits: bool = False,
+    token_ttl: int = SESSION_TOKEN_TTL_S,
 ) -> Runtime:
     """model_budget: USD that marketplace model calls may consume this session (default $0.05),
     converted to the payment asset's base units here. It replaces cost_limit for
@@ -115,7 +116,8 @@ def build(
     ws = Workspace.open(
         Path(root), agent_subdir=agent_subdir, trusted_skills=trusted_skills, allow_brief_edits=allow_brief_edits
     )  # skills beyond these are unverified
-    policy = Policy(mode=approval, caps=caps or SessionCaps(), approver=approver, native_prices=native_prices or {})
+    caps = (caps or SessionCaps()).for_mode(approval)  # on by default in 'auto' only; never in 'deny'
+    policy = Policy(mode=approval, caps=caps, approver=approver, native_prices=native_prices or {})
     kind = model.split(":")[0] if isinstance(model, str) else ""
     if kind in NEEDS_CONNECT and not ws.connect:  # before the budget conversion, which needs Connect's chain
         raise ValueError(NEEDS_CONNECT[kind])
@@ -142,7 +144,7 @@ def build(
         policy.caps = policy.caps.resolved(chains, policy.native_prices)
         # caps on: the session's tokens, minted from the root token, which is dropped here (fail closed: a Connect
         # that can't mint one stops the start, before the broker or the shim exist). Caps off: the root token.
-        tokens = session_tokens(setup, policy.caps, model_token=kind in NEEDS_CONNECT)
+        tokens = session_tokens(setup, policy.caps, model_token=kind in NEEDS_CONNECT, ttl=token_ttl)
         policy.token_capped = tokens is not None
         agent_token, model_token = tokens or (root, root)
         setup.token = agent_token

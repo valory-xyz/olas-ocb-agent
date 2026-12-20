@@ -107,6 +107,9 @@ def test_mech_model_pending_then_delivered_and_errors():
         MechModel(_Client([ConnectError("down")]), tool="chat").query([])
     with pytest.raises(ModelError, match="budget exhausted"):
         MechModel(_Client([]), tool="chat", budget=0).query([])
+    expired = ConnectError("HTTP 401: rule 'token-expired': this token expired")  # the model's session token
+    with pytest.raises(ModelError, match=r"the user can restart ocb-agent \(--resume continues the session\)"):
+        MechModel(_Client([expired]), tool="chat").query([])
 
 
 def test_mech_model_real_answers():

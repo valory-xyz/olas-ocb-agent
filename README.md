@@ -101,28 +101,57 @@ ocb-agent --version
   and USD, and the session's caps), plus the agent's one-line reason when it gives one (`pearl ... --reason`),
   and waits for y/N. A call nobody could answer (no terminal, end of input,
   the 10-minute timeout, Ctrl-C at the prompt) is refused as unanswered, not as declined.
-- **Caps are Connect's.** At start the harness mints a scoped session token from the workspace token (Connect's
-  `POST /tokens`) and the broker calls Connect with that token only; Connect refuses an over-cap call and names the
-  rule (`token-cap-per-session`, `token-mech-session-cap`, ...). Caps are per token, in base units, per transaction
-  and per session:
-  - `--max-native-per-session WEI` (default `auto`: $0.10 at the priciest native coin among the chains the wallet
-    acts on, since one `native` cap covers every chain's coin) and `--max-native-per-tx WEI`;
-  - `--max-token-per-session TOKEN=UNITS` and `--max-token-per-tx TOKEN=UNITS` (repeatable). **ERC-20 amounts are
-    capped**: spend and approvals, as the call's intent declares them. Once any value cap is set, a token you don't
-    name is capped at 0;
-  - `--max-mech-per-session UNITS` (default 1000000: $1.00 of a 6-decimal stablecoin, far less of an 18-decimal
-    asset) and `--max-mech-payment UNITS` per request, in each mech's payment asset. Connect draws each request's
-    declared `max_payment` and any prepaid top-up, not what the mech then charges. The model's own calls run on a
-    second token (reads and mech requests only) and stay under `--model-budget`.
+- **Session caps are Connect's, and the approval mode decides whether they're on.**
+  - `--approval ask` (the default, and how Pearl launches the agent): **caps are off**, since you approve each value
+    call. Nothing is minted and the broker calls Connect with the workspace token, as in earlier releases (the
+    broker's own USD caps are gone). Pass any cap flag below and caps go on, the defaults covering what you don't set.
+  - `--approval auto` (nobody approves): **caps are on** by default. `--no-caps` turns them off.
+  - `--approval deny`: caps are off, since nothing is sent.
 
-  `inf` means no cap. `--no-caps` (or every cap `inf`) mints nothing and the broker uses the workspace token, as in
-  earlier releases. **A Connect that can't mint a token** (an older Connect, or its `scoped_tokens` switch off, as in
-  Connect's test interface) **stops the start** with one line: use a Connect with scoped tokens, or `--no-caps`. The
-  token expires after 24 hours and is never written to disk; `--resume` mints a new one, whose caps start over.
-  The old USD flags: `--max-native-usd inf` and `--max-mech-usd inf` still mean no cap, with a warning; a USD amount
-  is an error that names the new flag; `--max-value-calls` is ignored with a warning (the per-session caps bound the
-  total). Raw digest signing is off unless `--allow-sign-message`, which needs `--no-caps`: Connect refuses raw
-  digests to a value-capped token. A call the broker or Connect blocks is printed as `[blocked] ...`.
+  The start-up line says which applies: `caps: off (each value call is approved by you ...)`, or the list of caps.
+  With caps on, the harness mints a scoped session token from the workspace token (Connect's `POST /tokens`) and the
+  broker calls Connect with that token only. Connect refuses an over-cap call and names the rule
+  (`token-cap-per-session`, `token-mech-session-cap`, ...). Caps are per token, in base units, per transaction and per
+  session:
+  - `--max-native-per-session WEI` and `--max-native-per-tx WEI`. Connect's `native` cap is **one figure shared by
+    every chain's coin**. The default, `auto`, is $0.10 at the priciest native coin of any chain (about 0.00003 xDAI),
+    so it is never looser than $0.10 anywhere, even if a pricier chain becomes actionable. A Gnosis-only session can
+    raise it (e.g. `--max-native-per-session 1e17` for 0.1 xDAI);
+  - `--max-token-per-session TOKEN=UNITS` and `--max-token-per-tx TOKEN=UNITS` (repeatable). **ERC-20 amounts are
+    capped**: spend and approvals, as the call's intent declares them. Caps key by address, so an address that exists
+    on several chains shares one cap across them. Once any value cap is set, a token you don't name is capped at 0;
+  - `--max-mech-per-session UNITS` (default 1000000) and `--max-mech-payment UNITS` per request. This is **one figure
+    across payment assets**, in base units of each mech's own: the default is $1.00 of a 6-decimal stablecoin, but a
+    mech paid in an 18-decimal asset (xDAI, OLAS) needs far more (e.g. `1e17`). Connect draws each request's declared
+    `max_payment` and any prepaid top-up, not what the mech then charges. The model's own calls run on a second token
+    (reads and mech requests only) and stay under `--model-budget`.
+
+  **Under any value cap, Connect also holds every call to its intent** (its `intent.Capped`):
+  - spend, recipients and approvals the intent doesn't declare are refused by the intent gate (`overspend`,
+    `undeclared-recipient`, `undeclared-approval`), not by a `token-cap-*` rule;
+  - a call with no intent is held to an implied one (its own native value, to its own target);
+  - EOA sends are gated too;
+  - **no ERC-721 or ERC-1155 position may leave the safe** (`token-cap-positions`): no staking moves of the service
+    NFT, no Uniswap v3 LP position transfers.
+
+  Use `--no-caps` (or `--approval ask` without cap flags) for those. With caps off, none of this applies. The agent
+  is told what each such refusal means and which flag allows it, and you see it as `[blocked] ...`.
+
+  `inf` means no cap; every cap `inf` mints nothing either. **A Connect that can't mint a token** (an older Connect,
+  its `scoped_tokens` switch off as in Connect's test interface, or `token-limit`) **stops the start** with one line
+  that says how to go on. Connect keeps at most 64 live tokens per parent and can't revoke one, so tokens are short
+  lived where they can be:
+  - a REPL's lasts 24 hours;
+  - a `-p` turn's lasts `--turn-seconds` plus 10 minutes, or 2 hours without a deadline;
+  - a mech model's pair is first minted for two minutes, so a failed second mint leaves no day-long orphan.
+
+  Tokens are never written to disk; `--resume` mints new ones, whose caps start over. The old USD flags:
+  - `--max-native-usd inf` and `--max-mech-usd inf` still mean no cap, with a warning;
+  - a USD amount is an error that names the new flag;
+  - `--max-value-calls` is ignored with a warning (the per-session caps bound the total).
+
+  Raw digest signing is off unless `--allow-sign-message`, which can't be combined with value caps: Connect refuses
+  raw digests to a value-capped token. A call the broker or Connect blocks is printed as `[blocked] ...`.
 - **Session cost limit** (`--cost-limit`, $2 by default, for API models): it is checked before each model call, so the
   call that crosses it finishes and the turn stops before the next one. The spend is restored on resume, so the
   session goes on only with a higher `--cost-limit`; or start a new one.
@@ -216,12 +245,13 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
 - **Limits:**
   - `--step-limit N` (model calls per turn, default 30) and `--cost-limit USD` (per session, default 2);
   - the session caps (`--max-native-*`, `--max-token-*`, `--max-mech-*`; `inf`: no cap) or `--no-caps` (see
-    above). A bench whose Connect runs without scoped tokens passes `--no-caps`, or every cap `inf`;
+    above). With `--approval auto` they're on by default, so a bench whose Connect runs without scoped tokens passes
+    `--no-caps`, or every cap `inf`. Its token lives for `--turn-seconds` plus 10 minutes;
   - `--turn-seconds N`: the turn stops itself after N seconds, kills its running command and still reports. SIGTERM
     does the same.
 
   Negative or NaN limits are refused.
-- `--allow-sign-message` lets the agent request raw digest signatures (off by default; with `--no-caps` only).
+- `--allow-sign-message` lets the agent request raw digest signatures (off by default; not with value caps, so with `--approval auto` add `--no-caps`).
 - `--model-price JSON` registers a LiteLLM model_cost entry (numeric `input_cost_per_token` and
   `output_cost_per_token` required) for the model in this process. It feeds the cost estimate and `--cost-limit` when
   the provider reports no charge.

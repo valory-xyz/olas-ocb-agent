@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from . import __version__
-from .caps import explain, token_rule
+from .caps import cap_rule, explain
 from .connect_client import ConnectClient, ConnectError, decode_tool_result
 from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, Policy
 
@@ -168,7 +168,7 @@ class Broker:
                             return ok({"content": [{"type": "text", "text": KILLED}], "isError": True})
                         if isinstance(res, dict) and res.get("isError"):
                             text = decode_tool_result(res)
-                            if isinstance(text, str) and token_rule(text):
+                            if isinstance(text, str) and cap_rule(text, broker.capped()):
                                 text = broker.connect_refused(name, args, text)
                                 return ok({"content": [{"type": "text", "text": text}], "isError": True})
                         return ok(res)
@@ -194,14 +194,19 @@ class Broker:
 
     def connect_refused(self, tool: str, args: dict, text: str) -> str:
         """What the agent gets for Connect's refusal of a forwarded call. One under the session token's caps
-        ('token-...') is explained, and reported like the broker's own refusals (the user's [blocked] note, the
-        eval's log)."""
-        if token_rule(text) is None:
+        ('token-...', or an intent-gate rule the capped intent brings) is explained, and reported like the broker's
+        own refusals (the user's [blocked] note, the eval's log)."""
+        capped = self.capped()
+        if cap_rule(text, capped) is None:
             return text
         rule = f"Connect: {text}"
         self.connect_refusals.append({"tool": tool, "args": args, "allowed": False, "rule": rule})
         self.refused(tool, args, rule)
-        return explain(text)
+        return explain(text, capped)
+
+    def capped(self) -> bool:
+        """Whether the upstream token carries value caps, so Connect holds every call to its intent."""
+        return bool(self.policy.token_capped and self.policy.caps.value_capped())
 
     @contextlib.contextmanager
     def counting(self):
