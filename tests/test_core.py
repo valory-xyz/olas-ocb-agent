@@ -761,14 +761,17 @@ def test_under_value_caps_the_intent_gate_refuses_what_the_intent_doesnt_declare
             res = cli.call_tool_raw("safe_transaction", {"chain": "gnosis", "target": target, "data": data, **extra})
             return res.get("isError"), res.get("content", [{}])[0].get("text", "")
 
-        err, text = send(transfer)  # no intent: held to an implied one, which spends no USDC
+        err, text = send(transfer)  # no intent: held to an implied one, which spends no USDC and pays only USDC
         assert err and "intent gate: rule 'overspend'" in text and "token-cap-" not in text
+        assert f"rule 'undeclared-recipient' (0x{rcpt})" in text and "declare the call's spend, recipients" in text
         assert "a session cap Connect enforces" in text and "--max-token-per-session" in text and "--no-caps" in text
-        err, text = send(approve, intent={"spend": {}})
+        err, text = send(approve)
         assert err and "rule 'undeclared-approval'" in text and "a session cap Connect enforces" in text
-        err, text = send(move_nft, target=nft, intent={"spend": {}})
+        err, text = send(move_nft, target=nft, intent={"spend": {}})  # positions: a cap's, intent or not
         assert err and "rule 'token-cap-positions'" in text and "staked service NFT" in text and "--no-caps" in text
-        assert len(rt.broker.connect_refusals) == len(seen) == 3 and "overspend" in seen[0]
+        res = cli.call_tool_raw("send_transaction", {"chain": "gnosis", "target": USDC, "data": transfer})
+        assert res["isError"] and "rule 'undeclared-recipient'" in res["content"][0]["text"]  # EOA sends: gated too
+        assert len(rt.broker.connect_refusals) == len(seen) == 4 and "overspend" in seen[0]
         assert not send(transfer, intent={"spend": {USDC: 5}, "recipients": ["0x" + rcpt]})[0]  # declared: sent
     finally:
         rt.close()
@@ -777,17 +780,47 @@ def test_under_value_caps_the_intent_gate_refuses_what_the_intent_doesnt_declare
         cli = ConnectClient(rt.broker.url, rt.broker.token)
         res = cli.call_tool_raw("safe_transaction", {"chain": "gnosis", "target": nft, "data": move_nft})
         assert not res.get("isError") and rt.broker.connect_refusals == []
+        res = cli.call_tool_raw("send_transaction", {"chain": "gnosis", "target": USDC, "data": transfer})
+        assert "intent gate" not in json.dumps(res)  # no caps, no intent: the gate doesn't check it
     finally:
         rt.close()
 
 
-def test_a_gate_refusal_is_a_cap_block_only_under_value_caps():
-    from olas_ocb_agent.caps import cap_rule, explain
+@pytest.mark.parametrize("capped", [False, True])
+def test_a_declared_intents_mismatch_is_no_caps_refusal(connect_ws, mock, capped):
+    """Connect's gate refuses a call that does more than its declared intent, capped or not: that is the agent's
+    intent not matching its calldata, explained as such, with no flag to raise and no [blocked] report."""
+    from mock_connect.server import USDC
+
+    rcpt = "cd" * 20
+    transfer = "0xa9059cbb" + rcpt.rjust(64, "0") + hex(5)[2:].rjust(64, "0")
+    caps = SessionCaps(tokens_per_session={USDC: 10**9}, enabled=capped)
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=caps)
+    try:
+        cli = ConnectClient(rt.broker.url, rt.broker.token)
+        intent = {"spend": {USDC: 4}, "recipients": ["0x" + rcpt]}  # declares 4, sends 5
+        res = cli.call_tool_raw(
+            "safe_transaction", {"chain": "gnosis", "target": USDC, "data": transfer, "intent": intent}
+        )
+        text = res["content"][0]["text"]
+        assert res["isError"] and "rule 'overspend'" in text and "doesn't match what its calldata does" in text
+        assert "--no-caps" not in text and "a session cap" not in text and rt.broker.connect_refusals == []
+    finally:
+        rt.close()
+
+
+def test_a_gate_refusal_is_a_cap_block_only_for_a_call_without_an_intent_under_value_caps():
+    from olas_ocb_agent.caps import INTENT_MISMATCH, cap_rule, explain
 
     gate = "intent gate: rule 'undeclared-recipient' (0x" + "ab" * 20 + "). Nothing was sent."
-    assert cap_rule(gate) is None and explain(gate) == gate  # caps off: the gate's own refusal, as it is
+    assert cap_rule(gate) is None and explain(gate) == f"{gate} ({INTENT_MISMATCH})"  # caps off: a declared intent's
     assert cap_rule(gate, capped=True) == "undeclared-recipient" and "--no-caps" in explain(gate, capped=True)
+    assert cap_rule(gate, capped=True, intent=True) is None  # the call's own intent: no cap's
+    assert "--no-caps" not in explain(gate, capped=True, intent=True)
+    positions = "intent gate: rule 'token-cap-positions' (0x" + "ef" * 20 + ")"
+    assert cap_rule(positions, capped=True, intent=True) == "token-cap-positions"  # always a cap's
     assert cap_rule("intent gate: rule 'reverts' (x)", capped=True) is None  # not one the caps bring
+    assert explain("intent gate: rule 'reverts' (x)") == "intent gate: rule 'reverts' (x)"
 
 
 def test_the_default_native_cap_is_never_looser_than_ten_cents_on_any_chain():

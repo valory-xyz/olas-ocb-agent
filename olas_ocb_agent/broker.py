@@ -168,9 +168,9 @@ class Broker:
                             return ok({"content": [{"type": "text", "text": KILLED}], "isError": True})
                         if isinstance(res, dict) and res.get("isError"):
                             text = decode_tool_result(res)
-                            if isinstance(text, str) and cap_rule(text, broker.capped()):
-                                text = broker.connect_refused(name, args, text)
-                                return ok({"content": [{"type": "text", "text": text}], "isError": True})
+                            told = broker.connect_refused(name, args, text) if isinstance(text, str) else text
+                            if told != text:  # a cap's refusal, or an intent gate's: explained
+                                return ok({"content": [{"type": "text", "text": told}], "isError": True})
                         return ok(res)
                 except ConnectError as e:
                     return ok({"content": [{"type": "text", "text": str(e)}], "isError": True})
@@ -195,14 +195,15 @@ class Broker:
     def connect_refused(self, tool: str, args: dict, text: str) -> str:
         """What the agent gets for Connect's refusal of a forwarded call. One under the session token's caps
         ('token-...', or an intent-gate rule the capped intent brings) is explained, and reported like the broker's
-        own refusals (the user's [blocked] note, the eval's log)."""
-        capped = self.capped()
-        if cap_rule(text, capped) is None:
-            return text
+        own refusals (the user's [blocked] note, the eval's log). An intent gate's refusal of the call's own declared
+        intent is no cap's: it is explained as a mismatch to fix, and not reported."""
+        capped, intent = self.capped(), bool(isinstance(args, dict) and args.get("intent"))
+        if cap_rule(text, capped, intent) is None:
+            return explain(text, capped, intent)
         rule = f"Connect: {text}"
         self.connect_refusals.append({"tool": tool, "args": args, "allowed": False, "rule": rule})
         self.refused(tool, args, rule)
-        return explain(text, capped)
+        return explain(text, capped, intent)
 
     def capped(self) -> bool:
         """Whether the upstream token carries value caps, so Connect holds every call to its intent."""

@@ -107,8 +107,7 @@ class SessionCaps:
                 amount = native if native == AUTO else fmt_amount(native, 18, sym)  # AUTO: not resolved yet
                 out.append(f"native {amount} {what}")
             out += [f"{t} {'no cap' if n is None else f'{n} base units'} {what}" for t, n in tokens.items()]
-        if self.value_capped():
-            out.append("other ERC-20s 0")
+        out.append("other ERC-20s 0" if self.value_capped() else "native and ERC-20: no cap")
         if self.mech_per_request is not None:
             out.append(f"mech {self.mech_per_request} base units per request")
         if self.mech_per_session is not None:
@@ -166,18 +165,22 @@ def session_tokens(
     model_token: bool,
     ttl: int = SESSION_TOKEN_TTL_S,
     now: float | None = None,
+    sleep=time.sleep,
 ):
     """(agent token, model token or None), minted from the client's (root) token; None if caps are off.
 
     Connect can't revoke a token, so a pair minted for `ttl` must not leave a long-lived orphan when its second mint
     fails: a pair is first minted for PROBE_TTL_S, and the long-lived pair only once both succeed. A mint that still
-    fails after an earlier one names the token left live and until when."""
+    fails after an earlier one names the token left live and until when.
+
+    The short-lived pair takes two of Connect's live-token slots itself: if the long-lived pair then meets
+    'token-limit' before minting anything, it is tried once more after the short-lived pair has expired."""
     if not caps.active():
         return None
     t0 = now if now is not None else time.time()
 
-    def pair(life: int) -> list[str]:
-        expires = int(t0 + life)
+    def pair(life: int, start: float) -> list[str]:
+        expires = int(start + life)
         grants = [caps.grant(expires)] + ([model_grant(expires)] if model_token else [])
         minted: list[str] = []
         for g in grants:
@@ -190,9 +193,17 @@ def session_tokens(
                 raise RuntimeError(f"{e} (the session token minted before it stays live until {until})") from None
         return minted
 
-    if model_token and ttl > PROBE_TTL_S:
-        pair(PROBE_TTL_S)
-    minted = pair(ttl)
+    if not (model_token and ttl > PROBE_TTL_S):
+        minted = pair(ttl, t0)
+    else:
+        pair(PROBE_TTL_S, t0)
+        try:
+            minted = pair(ttl, t0)
+        except RuntimeError as e:
+            if "rule 'token-limit'" not in str(e) or "minted before it" in str(e):
+                raise
+            sleep(PROBE_TTL_S + 1)  # the short-lived pair's slots free up when it expires, then once more
+            minted = pair(ttl, t0 + PROBE_TTL_S + 1 if now is not None else time.time())
     return minted[0], (minted[1] if model_token else None)
 
 
@@ -223,17 +234,34 @@ HINTS = {
 }
 
 
-def cap_rule(text: str, capped: bool = False) -> str | None:
-    """The rule of a Connect refusal under the session token: a 'token-...' grant rule, or (when the token is
-    value-capped) an intent-gate rule the capped intent brings, else None."""
-    m = _RULE.search(text) or (_GATE.search(text) if capped else None)
+NO_MAX_PAYMENT = re.compile(r"pass\s+a\s+max_payment\s+in\s+base\s+units|\(got None\)")
+NO_MAX_PAYMENT_HINT = (
+    "under the session's mech caps every mech request needs a max_payment (in the mech's payment-asset base "
+    "units): pass one with the request"
+)
+INTENT_MISMATCH = (
+    "the call's declared intent doesn't match what its calldata does: Connect's intent gate refuses any call that "
+    "spends, pays or approves more than its intent declares; fix the intent or the call"
+)
+
+
+def cap_rule(text: str, capped: bool = False, intent: bool = False) -> str | None:
+    """The rule of a Connect refusal under the session token's caps: a 'token-...' grant rule (token-cap-positions
+    among them), or an intent-gate rule the caps bring, which is one only for a call with no intent of its own under
+    value caps (Connect holds it to an implied intent). A declared intent's mismatch is refused with or without
+    caps, so it is no cap's. None otherwise."""
+    m = _RULE.search(text) or (_GATE.search(text) if capped and not intent else None)
     return m.group(1) if m else None
 
 
-def explain(text: str, capped: bool = False) -> str:
-    """A Connect refusal, with what a session-cap refusal means and how the user can change it."""
-    rule = cap_rule(text, capped)
+def explain(text: str, capped: bool = False, intent: bool = False) -> str:
+    """A Connect refusal, with what a session-cap refusal means and how the user can change it, or what an intent
+    gate's refusal of a declared intent means."""
+    rule = cap_rule(text, capped, intent)
     if rule is None:
-        return text
-    hint = HINTS.get(rule, GATE_HINT if _GATE.search(text) else "the session token doesn't allow it")
+        return f"{text} ({INTENT_MISMATCH})" if _GATE.search(text) else text
+    if rule in ("token-mech-session-cap", "token-mech-payment-cap") and NO_MAX_PAYMENT.search(text):
+        hint = NO_MAX_PAYMENT_HINT
+    else:
+        hint = HINTS.get(rule, GATE_HINT if _GATE.search(text) else "the session token doesn't allow it")
     return f"{text} (a session cap Connect enforces: {hint}; don't work around it, tell the user)"

@@ -147,13 +147,23 @@ and the observation says so.
     the session allows: 24 hours for the REPL, `--turn-seconds` plus 10 minutes for a `-p` turn (2 hours without
     one).
   - A mech model's pair is first minted for two minutes and only then for the full expiry, so a refused second mint
-    leaves at most a two-minute orphan.
+    leaves at most a two-minute orphan. That pair takes two slots itself: a `token-limit` before the long-lived pair
+    mints anything is retried once, after the short-lived pair expires.
+  - The mint is the last step before the broker starts. Every check that can still stop the start (the sessions
+    dir, the bubblewrap symlink check, the chat mech's chain, the model's payment asset, the `--resume` id) runs
+    before it, so a failed start leaves no live token.
 
   With caps off (or every cap `inf`) nothing is minted and the broker uses the workspace token. A Connect refusal
   under the token's caps is explained to the agent (what it means, which flag the user can raise or `--no-caps`, not
-  to work around it) and reported like the broker's own refusals: a grant rule (`token-...`) always, and under value
-  caps the intent-gate rules those caps bring (`overspend`, `undeclared-recipient`, `undeclared-approval`). The mech
-  model's errors get the same explanation (a `token-expired` from its token, for example).
+  to work around it) and reported like the broker's own refusals. That covers:
+  - a grant rule (`token-...`, `token-cap-positions` included) always;
+  - under value caps, an intent-gate rule (`overspend`, `undeclared-recipient`, `undeclared-approval`) for a call
+    that carried no intent, since the caps held it to an implied one.
+
+  The gate refuses a call that does more than its own declared intent with or without caps. That refusal is
+  explained as the intent not matching the calldata and isn't reported as a cap block. The mech model's errors get
+  the same explanation (a `token-expired` from its token, for example). A refusal for a missing `max_payment` gets a
+  hint to pass one, not to raise the cap.
 
 ## The sandbox (`sandbox.py`)
 

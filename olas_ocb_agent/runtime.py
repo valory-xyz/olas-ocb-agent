@@ -123,14 +123,40 @@ def build(
         raise ValueError(NEEDS_CONNECT[kind])
     # refuse a sandbox that can't run before anything starts: no broker thread, no .mcp.json shim to a dead port. The
     # wrapper itself is built below, once the paths it covers (the shim among them) exist.
-    resolve_sandbox(sandbox)
+    kind_of_sandbox = resolve_sandbox(sandbox)
     c = policy.caps
     if ws.connect and c.active() and c.value_capped() and c.allow_sign_message:
         raise ValueError(
             "--allow-sign-message needs a session without value caps (Connect refuses raw digests to a value-capped "
             "token, since a digest can authorize any transaction): pass --no-caps with it, or drop it"
         )
+    if kind_of_sandbox == BWRAP and not ws.connect and (links := [p.name for p in ws.deny_write if p.is_symlink()]):
+        # a mount can cover a file, not a link: the agent could remove the link and write a brief of its own
+        raise RuntimeError(
+            f"{', '.join(links)} in {ws.root} is a symlink, which bubblewrap can't keep read-only: replace it with "
+            "a copy, or pass --allow-brief-edits to let the agent edit the brief"
+        )
+    # the session file holds the spend ledger and the history --resume replays: the harness's alone, kept outside
+    # the agent's directory and denied to the sandbox (read and write; every workspace's sessions, not just this one's)
+    sdir = Path(sessions_dir) if sessions_dir else default_sessions_dir(ws.root)
+    sdir.mkdir(parents=True, exist_ok=True)
+    all_sessions = STATE_DIR / "sessions"
+    all_sessions.mkdir(parents=True, exist_ok=True)
+    agent_dir, real_sdir = ws.agent_dir.resolve(), sdir.resolve()
+    if agent_dir.is_relative_to(real_sdir) or real_sdir.is_relative_to(agent_dir):
+        raise ValueError(f"the sessions dir {sdir} must be outside the agent's working directory {ws.agent_dir}")
+    path = None
+    if resume:
+        path = (
+            sdir / f"{resume}.jsonl"
+            if resume != "last"
+            else max(sdir.glob("*.jsonl"), default=None, key=lambda p: p.stat().st_mtime)
+        )
+        if path is None or not path.exists():
+            what = "no saved session to resume" if resume == "last" else f"no session {resume!r}"
+            raise SessionNotFound(f"{what} for {ws.root}", sdir)
     broker = upstream = None
+    budget = asset = None
     env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
     if ws.connect:
         url, root = ws.upstream_mcp()
@@ -142,32 +168,38 @@ def build(
         except Exception:  # noqa: BLE001 - best effort; without a default chain, value calls need `chain`
             policy.default_chain = None
         policy.caps = policy.caps.resolved(chains, policy.native_prices)
-        # caps on: the session's tokens, minted from the root token, which is dropped here (fail closed: a Connect
-        # that can't mint one stops the start, before the broker or the shim exist). Caps off: the root token.
+        policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
+        policy.token_lookup = token_lookup(chains)  # the approval prompt's ERC-20 amounts
+        if model == "mech:chat":  # no address: the session chain's chat mech
+            if policy.default_chain not in CHAT_MECHS:
+                raise ValueError(f"no chat mech on {policy.default_chain}; pass --model mech:chat@<address>")
+            model = f"mech:chat@{CHAT_MECHS[policy.default_chain]}"
+        if model_budget is not None and kind == "mech":
+            chain, mech = policy.default_chain, model.partition("@")[2]
+            asset = policy.mech_asset_lookup(chain, mech) if mech else None
+            if asset is None or asset[1] is None:
+                raise ValueError(
+                    f"the model's payment asset on {chain!r} isn't known, so the ${model_budget} model budget can't "
+                    "be converted: name the mech (mech:<tool>@<address>, paid in native or a USD stablecoin)"
+                )
+            budget = int(model_budget / asset[1] * 10 ** asset[0])  # USD -> base units
+        # read-only tools as Connect declares them; best effort: the fallback list until it does
+        with contextlib.suppress(Exception):
+            policy.read_only = read_only_from(setup.list_tools()) or policy.read_only
+        # caps on: the session's tokens, minted from the root token, which is dropped here. The mint is the last
+        # check before the broker starts (fail closed: a Connect that can't mint one stops the start before the
+        # broker or the shim exist, and nothing that can still fail after it leaves a minted token behind; Connect
+        # can't revoke one). Caps off: the root token.
         tokens = session_tokens(setup, policy.caps, model_token=kind in NEEDS_CONNECT, ttl=token_ttl)
         policy.token_capped = tokens is not None
         agent_token, model_token = tokens or (root, root)
-        setup.token = agent_token
+        setup.token = agent_token  # the lookups above keep this client: from here on, the session token
         del root
         # the broker gets its own upstream session; the model client is separate so a long
         # mech model call never blocks the agent's own `pearl` calls
         upstream = ConnectClient(url, model_token or agent_token)
         broker = Broker(ConnectClient(url, agent_token), policy).start()
-        policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
-        policy.token_lookup = token_lookup(chains)  # the approval prompt's ERC-20 amounts
-        # read-only tools as Connect declares them; best effort: the fallback list until it does
-        with contextlib.suppress(Exception):
-            policy.read_only = read_only_from(setup.list_tools()) or policy.read_only
         ws.install_shim(broker.shim_mcp_json())
-    # the session file holds the spend ledger and the history --resume replays: the harness's alone, kept outside
-    # the agent's directory and denied to the sandbox (read and write; every workspace's sessions, not just this one's)
-    sdir = Path(sessions_dir) if sessions_dir else default_sessions_dir(ws.root)
-    sdir.mkdir(parents=True, exist_ok=True)
-    all_sessions = STATE_DIR / "sessions"
-    all_sessions.mkdir(parents=True, exist_ok=True)
-    agent_dir, real_sdir = ws.agent_dir.resolve(), sdir.resolve()
-    if agent_dir.is_relative_to(real_sdir) or real_sdir.is_relative_to(agent_dir):
-        raise ValueError(f"the sessions dir {sdir} must be outside the agent's working directory {ws.agent_dir}")
     # the shell may write its own directory only, not the workspace root that holds the brief and the skills (nor
     # rename it or add files to it, even when the root sits under a temp dir)
     # ~/.operate is denied as a whole (other services' keys and configs); the workspace inside it is read again
@@ -179,45 +211,14 @@ def build(
         mode=sandbox,
         allow_read=[ws.root],
     )
-    if sandbox_desc == BWRAP and not ws.connect and (links := [p.name for p in ws.deny_write if p.is_symlink()]):
-        # a mount can cover a file, not a link: the agent could remove the link and write a brief of its own
-        raise RuntimeError(
-            f"{', '.join(links)} in {ws.root} is a symlink, which bubblewrap can't keep read-only: replace it with "
-            "a copy, or pass --allow-brief-edits to let the agent edit the brief"
-        )
     shell = PersistentShell(str(ws.agent_dir), env=env, wrapper=wrapper, timeout=timeout)
     if broker is not None:
         shell.hold, shell.max_hold = broker.busy, CALL_DEADLINE_S
         shell.on_kill = broker.command_killed  # its calls not yet sent are refused
     system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
-    budget = asset = None
-    if model == "mech:chat":  # no address: the session chain's chat mech
-        if policy.default_chain not in CHAT_MECHS:
-            raise ValueError(f"no chat mech on {policy.default_chain}; pass --model mech:chat@<address>")
-        model = f"mech:chat@{CHAT_MECHS[policy.default_chain]}"
-    if model_budget is not None and kind == "mech":
-        chain, mech = policy.default_chain, model.partition("@")[2]
-        asset = policy.mech_asset_lookup(chain, mech) if (mech and policy.mech_asset_lookup) else None
-        if asset is None or asset[1] is None:
-            raise ValueError(
-                f"the model's payment asset on {chain!r} isn't known, so the ${model_budget} model budget can't "
-                "be converted: name the mech (mech:<tool>@<address>, paid in native or a USD stablecoin)"
-            )
-        budget = int(model_budget / asset[1] * 10 ** asset[0])  # USD -> base units
     m = make_model(model, upstream, budget)
     ledger = SpendLedger(policy, m, asset)
-    if resume:
-        path = (
-            sdir / f"{resume}.jsonl"
-            if resume != "last"
-            else max(sdir.glob("*.jsonl"), default=None, key=lambda p: p.stat().st_mtime)
-        )
-        if path is None or not path.exists():
-            shell.close()
-            if broker is not None:
-                broker.stop()
-            what = "no saved session to resume" if resume == "last" else f"no session {resume!r}"
-            raise SessionNotFound(f"{what} for {ws.root}", sdir)
+    if path is not None:
         agent = Agent.resume(Session(path), m, shell, system, config, ledger=ledger)
     else:
         agent = Agent(

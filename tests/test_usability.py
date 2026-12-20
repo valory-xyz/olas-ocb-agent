@@ -785,14 +785,14 @@ def test_a_connect_that_cant_mint_stops_the_start(connect_ws, monkeypatch, tmp_p
         (connect_ws / ".mcp.json").write_text(json.dumps(m.mcp_json()))
         if scoped:  # a Connect that answers without a token
             monkeypatch.setattr(m, "mint", lambda parent, body: {"grant": body})
+        real = cli.build
+        monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])}))
         args = ["--dir", str(connect_ws), "--sandbox", "none", "--approval", "auto", "-p", "hi"]
         assert cli.main(args) == 2
         err = capsys.readouterr().err.strip().splitlines()
         assert len(err) == 1 and "caps are on, but Connect did not mint a scoped session token" in err[0]
         assert ("no token in its answer" if scoped else "HTTP 404") in err[0]
         assert "--no-caps" in err[0] and not (connect_ws / "ocb-agent" / ".mcp.json").exists()
-        real = cli.build
-        monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])}))
         assert cli.main([*args, "--no-caps"]) == 0
     finally:
         m.stop()
@@ -897,6 +897,70 @@ def test_the_mech_cap_hint_says_it_is_one_figure_across_assets():
 
     text = explain("rule 'token-mech-session-cap': this token pays mechs at most 1000000 base units in all")
     assert "one figure in each mech's payment-asset base units" in text and "18-decimal asset (xDAI, OLAS)" in text
+    # Connect's other token-mech-session-cap refusal: the request named no max_payment, so raising the cap won't help
+    missing = explain(
+        "rule 'token-mech-session-cap': this token's mech payments draw on a session budget; pass a "
+        "max_payment in base units"
+    )
+    assert "every mech request needs a max_payment" in missing and "--max-mech-per-session" not in missing
+    missing = explain(
+        "rule 'token-mech-payment-cap': this token pays a mech at most 5 base units; pass a max_payment "
+        "no higher than that (got None)"
+    )
+    assert "every mech request needs a max_payment" in missing and "--max-mech-payment" not in missing
+
+
+def test_the_start_up_line_says_value_calls_are_uncapped_on_a_mech_only_token():
+    caps = SessionCaps(native_per_session=None, enabled=True)
+    assert caps.active() and not caps.value_capped()
+    assert caps.describe("gnosis") == "native and ERC-20: no cap, mech 1000000 base units per session"
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"resume": "nope"},  # a --resume id with no session
+        {"model": "mech:chat@0x" + "12" * 20},  # a model whose payment asset isn't known
+    ],
+)
+def test_a_start_that_fails_after_the_checks_mints_nothing(connect_ws, mock, kw):
+    """Connect can't revoke a token: every check that can stop the start runs before the mint, so a failed start
+    leaves no live token behind."""
+    with pytest.raises((SessionNotFound, ValueError)):
+        build(connect_ws, **{"model": ScriptedModel([]), **kw}, approval="auto", sandbox="none")
+    assert mock.minted == []
+
+
+def test_the_long_lived_pair_is_tried_again_once_the_short_lived_one_expires(mock):
+    """The short-lived pair takes two of Connect's live-token slots itself: a 'token-limit' on the long-lived pair
+    is tried once more after it expires; a second 'token-limit' stops the start."""
+    c = ConnectClient(mock.url, mock.token)
+    mock.max_children, waits = 2, []
+
+    def sleep(s):  # the short-lived pair expires meanwhile
+        waits.append(s)
+        for t in list(mock.parents):
+            mock.grants[t]["expires_at"] = 1
+
+    agent, model = session_tokens(c, SessionCaps(enabled=True).resolved(), model_token=True, sleep=sleep)
+    assert waits == [PROBE_TTL_S + 1] and len(mock.minted) == 4 and {agent, model} <= set(mock.grants)
+    from olas_ocb_agent.connect_client import ConnectError
+
+    class Refuses:  # mints the short-lived pair, then refuses for another reason: no wait, no retry
+        n = 0
+
+        def rest(self, method, path, body):
+            self.n += 1
+            if self.n > 2:
+                raise ConnectError("HTTP 403: rule 'token-scope': wider than its parent")
+            return {"token": f"t{self.n}"}
+
+    with pytest.raises(RuntimeError, match="token-scope"):
+        session_tokens(Refuses(), SessionCaps(enabled=True).resolved(), model_token=True, sleep=waits.append)
+    assert waits == [PROBE_TTL_S + 1]
+    mock.max_children = 0  # nothing frees up: the retry fails too
+    with pytest.raises(RuntimeError, match="token-limit"):
+        session_tokens(c, SessionCaps(enabled=True).resolved(), model_token=True, sleep=lambda s: None)
 
 
 def test_a_failed_token_lookup_is_tried_again(mock):

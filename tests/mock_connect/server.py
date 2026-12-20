@@ -621,23 +621,35 @@ class MockConnect:
         return json.loads(intent) if isinstance(intent, str) else intent
 
     def gate(self, a: dict, to: str, value: int, data: str) -> None:
-        """Connect's intent gate for a value-capped token (`intent.Capped`), on the mock's few known calls: the
-        mock USDC's transfer and approve, and ERC-721/1155 transfers. A call without an intent is held to an implied
-        one (its own native value, to its own target); no position may leave the sender."""
-        if not self.scoped or not any(value_capped(self.grants[h]) for h in self._lineage(self.caller)):
+        """Connect's intent gate, on the mock's few known calls (native sends, the mock USDC's transfer and approve,
+        ERC-721/1155 transfers), for the safe and the EOA alike. A declared intent is checked with or without caps.
+        Under a value-capped token (`intent.Capped`) a call without an intent is held to an implied one (its own
+        native value, to its own target), and no position may leave the sender. Without caps, a call without an
+        intent is not checked here. An address is an EOA unless it is called with calldata or is the mock USDC."""
+        capped = self.scoped and any(value_capped(self.grants[h]) for h in self._lineage(self.caller))
+        intent = self.intent_of(a)
+        if intent is None and not capped:
             return
-        intent = self.intent_of(a) or {"spend": {"native": value} if value else {}, "recipients": [to]}
+        intent = intent or {"spend": {"native": value} if value else {}, "recipients": [to]}
         spend = {str(k).lower(): int(v) for k, v in (intent.get("spend") or {}).items()}
+        allowed = {str(r).lower() for r in intent.get("recipients") or []}
         problems = []
+        if value > spend.get("native", 0):
+            problems.append(("overspend", f"native: spends {value}, intent allows {spend.get('native', 0)}"))
+        paid = [to] if value and data in ("0x", "") else []
         if data[:10] in POSITION_SELECTORS and to != USDC:
-            problems.append(("token-cap-positions", f"{to}: a capped token moves no position out"))
+            if capped:
+                problems.append(("token-cap-positions", f"{to}: a capped token moves no position out"))
         elif to == USDC and len(data) >= 138:
             n = int(data[74:138], 16)
-            if data[:10] == "0xa9059cbb" and n > spend.get(USDC, 0):
-                problems.append(("overspend", f"USDC: spends {n}, intent allows {spend.get(USDC, 0)}"))
+            if data[:10] == "0xa9059cbb":
+                paid.append("0x" + data[34:74])
+                if n > spend.get(USDC, 0):
+                    problems.append(("overspend", f"USDC: spends {n}, intent allows {spend.get(USDC, 0)}"))
             granted = {str(g["token"]).lower(): int(g["amount"]) for g in intent.get("approvals") or []}
             if data[:10] == "0x095ea7b3" and n and n > granted.get(USDC, 0):
                 problems.append(("undeclared-approval", f"USDC to 0x{data[34:74]}: {n} not declared"))
+        problems += [("undeclared-recipient", r) for r in paid if r != USDC and r not in allowed]
         if problems:
             text = "; ".join(f"intent gate: rule '{rule}' ({detail})" for rule, detail in problems)
             raise ToolError(text + ". Nothing was sent.")

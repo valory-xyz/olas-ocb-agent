@@ -329,12 +329,8 @@ def session_caps(a: argparse.Namespace, warn) -> SessionCaps:
     passes it) still means no cap, with a warning; a USD amount is an error, since caps are now in base units.
     --max-value-calls is no longer counted (the per-session caps bound the total): a warning."""
     flags = (a.max_native_per_session, a.max_native_per_tx, a.max_mech_per_session, a.max_mech_payment)
-    explicit = (  # a cap flag given (an old USD 'inf' too, as a benchmark passes it): caps on even in 'ask'
-        any(v is not UNSET for v in flags)
-        or bool(a.max_token_per_session or a.max_token_per_tx)
-        or a.max_native_usd is not None
-        or a.max_mech_usd is not None
-    )
+    # a cap flag given: caps on even in 'ask'. The old USD flags' 'inf' (no cap) turns nothing on
+    explicit = any(v is not UNSET for v in flags) or bool(a.max_token_per_session or a.max_token_per_tx)
 
     def given(v, default):
         return default if v is UNSET else v

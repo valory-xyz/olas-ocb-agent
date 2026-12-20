@@ -126,16 +126,18 @@ ocb-agent --version
     `max_payment` and any prepaid top-up, not what the mech then charges. The model's own calls run on a second token
     (reads and mech requests only) and stay under `--model-budget`.
 
-  **Under any value cap, Connect also holds every call to its intent** (its `intent.Capped`):
-  - spend, recipients and approvals the intent doesn't declare are refused by the intent gate (`overspend`,
-    `undeclared-recipient`, `undeclared-approval`), not by a `token-cap-*` rule;
-  - a call with no intent is held to an implied one (its own native value, to its own target);
+  Connect's intent gate refuses a call that spends, pays or approves more than its declared intent (`overspend`,
+  `undeclared-recipient`, `undeclared-approval`), capped or not. **Under any value cap, Connect also holds every
+  call to an intent** (its `intent.Capped`):
+  - a call with no intent is held to an implied one (its own native value, to its own target), so its undeclared
+    outflows are refused by the intent gate, not by a `token-cap-*` rule;
   - EOA sends are gated too;
   - **no ERC-721 or ERC-1155 position may leave the safe** (`token-cap-positions`): no staking moves of the service
     NFT, no Uniswap v3 LP position transfers.
 
   Use `--no-caps` (or `--approval ask` without cap flags) for those. With caps off, none of this applies. The agent
-  is told what each such refusal means and which flag allows it, and you see it as `[blocked] ...`.
+  is told what each such refusal means and which flag allows it, and you see it as `[blocked] ...`. A call whose own
+  declared intent doesn't match its calldata is no cap's: the agent is told to fix the intent or the call.
 
   `inf` means no cap; every cap `inf` mints nothing either. **A Connect that can't mint a token** (an older Connect,
   its `scoped_tokens` switch off as in Connect's test interface, or `token-limit`) **stops the start** with one line
@@ -143,10 +145,15 @@ ocb-agent --version
   lived where they can be:
   - a REPL's lasts 24 hours;
   - a `-p` turn's lasts `--turn-seconds` plus 10 minutes, or 2 hours without a deadline;
-  - a mech model's pair is first minted for two minutes, so a failed second mint leaves no day-long orphan.
+  - a mech model's pair is first minted for two minutes, so a failed second mint leaves no day-long orphan. If that
+    short-lived pair's own slots are what hits `token-limit`, the long-lived pair is tried once more after it expires;
+  - the mint is the last step before the broker starts, so a start that fails (a bad `--resume` id, an unknown
+    model payment asset, ...) mints nothing.
 
-  Tokens are never written to disk; `--resume` mints new ones, whose caps start over. The old USD flags:
-  - `--max-native-usd inf` and `--max-mech-usd inf` still mean no cap, with a warning;
+  Tokens are never written to disk; `--resume` and each `-p` process mint new ones, whose caps start over (a
+  documented limit: see SECURITY.md). The old USD flags:
+  - `--max-native-usd inf` and `--max-mech-usd inf` still mean no cap, with a warning, and are not cap flags (in
+    `ask` they turn nothing on);
   - a USD amount is an error that names the new flag;
   - `--max-value-calls` is ignored with a warning (the per-session caps bound the total).
 
