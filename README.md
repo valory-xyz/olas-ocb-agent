@@ -147,8 +147,10 @@ ocb-agent --version
   - a `-p` turn's lasts `--turn-seconds` plus 10 minutes, or 2 hours without a deadline;
   - a mech model's pair is first minted for two minutes, so a failed second mint leaves no day-long orphan. If that
     short-lived pair's own slots are what hits `token-limit`, the long-lived pair is tried once more after it expires;
-  - the mint is the last step before the broker starts, so a start that fails (a bad `--resume` id, an unknown
-    model payment asset, ...) mints nothing.
+  - every check that can stop the start runs before the mint, so a start that fails on one (a bad `--resume` id or
+    session file, an unknown model spec or payment asset, litellm not installed, ...) mints nothing. If what has to
+    come after the mint fails (binding the broker, writing the shim), the start stops and says until when the
+    minted tokens stay live.
 
   Tokens are never written to disk; `--resume` and each `-p` process mint new ones, whose caps start over (a
   documented limit: see SECURITY.md). The old USD flags:

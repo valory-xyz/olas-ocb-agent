@@ -630,7 +630,8 @@ class MockConnect:
         intent = self.intent_of(a)
         if intent is None and not capped:
             return
-        intent = intent or {"spend": {"native": value} if value else {}, "recipients": [to]}
+        if intent is None:  # only None is no intent: {} declares nothing, and is held to that
+            intent = {"spend": {"native": value} if value else {}, "recipients": [to]}
         spend = {str(k).lower(): int(v) for k, v in (intent.get("spend") or {}).items()}
         allowed = {str(r).lower() for r in intent.get("recipients") or []}
         problems = []

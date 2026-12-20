@@ -921,17 +921,52 @@ def test_the_start_up_line_says_value_calls_are_uncapped_on_a_mech_only_token():
     [
         {"resume": "nope"},  # a --resume id with no session
         {"model": "mech:chat@0x" + "12" * 20},  # a model whose payment asset isn't known
+        {"model": "foo:bar"},  # an unknown model spec
+        {"model": "mech:chat?reasoning_effort=high"},  # an option a mech model can't take
+        {"model": "litellm:x?reasoning_effort=extreme"},  # a bad litellm option
+        {"resume": "bad"},  # a session file that can't be replayed
     ],
 )
-def test_a_start_that_fails_after_the_checks_mints_nothing(connect_ws, mock, kw):
+def test_a_start_that_fails_after_the_checks_mints_nothing(connect_ws, mock, tmp_path, kw):
     """Connect can't revoke a token: every check that can stop the start runs before the mint, so a failed start
     leaves no live token behind."""
-    with pytest.raises((SessionNotFound, ValueError)):
-        build(connect_ws, **{"model": ScriptedModel([]), **kw}, approval="auto", sandbox="none")
+    sdir = tmp_path / "sessions"
+    sdir.mkdir()
+    (sdir / "bad.jsonl").write_text("not json\n")
+    with pytest.raises((SessionNotFound, ValueError)) as e:
+        build(connect_ws, **{"model": ScriptedModel([]), **kw}, approval="auto", sandbox="none", sessions_dir=sdir)
+    assert mock.minted == []
+    if kw.get("resume") == "bad":
+        assert "can't be replayed (JSONDecodeError" in str(e.value)
+
+
+def test_litellm_not_installed_stops_the_start_before_the_mint(connect_ws, mock, monkeypatch):
+    monkeypatch.setitem(sys.modules, "litellm", None)  # import litellm fails
+    with pytest.raises(ModelError, match=r"olas-ocb-agent\[litellm\]"):
+        build(connect_ws, model="litellm:x", approval="auto", sandbox="none")
     assert mock.minted == []
 
 
-def test_the_long_lived_pair_is_tried_again_once_the_short_lived_one_expires(mock):
+@pytest.mark.parametrize("capped", [True, False])
+def test_a_failure_after_the_mint_stops_cleanly_and_names_the_live_tokens(
+    connect_ws, mock, monkeypatch, capsys, capped
+):
+    """What has to come after the mint (the broker, the shim, the shell, the model) can still fail: the broker and
+    the shell are stopped, and with tokens minted, the user is told until when they stay live."""
+    import olas_ocb_agent.runtime as runtime
+
+    stopped = []
+    real_stop = runtime.Broker.stop
+    monkeypatch.setattr(runtime.Broker, "stop", lambda self: (stopped.append(self), real_stop(self))[1])
+    monkeypatch.setattr(runtime, "make_model", lambda *a, **k: {}["the model"])
+    with pytest.raises(KeyError):
+        build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=SessionCaps(enabled=capped))
+    err = capsys.readouterr().err
+    assert len(stopped) == 1 and bool(mock.minted) is capped
+    assert ("they stay live until" in err) is capped and ("Connect can't revoke a token" in err) is capped
+
+
+def test_the_long_lived_pair_is_tried_again_once_the_short_lived_one_expires(mock, capsys):
     """The short-lived pair takes two of Connect's live-token slots itself: a 'token-limit' on the long-lived pair
     is tried once more after it expires; a second 'token-limit' stops the start."""
     c = ConnectClient(mock.url, mock.token)
@@ -944,6 +979,7 @@ def test_the_long_lived_pair_is_tried_again_once_the_short_lived_one_expires(moc
 
     agent, model = session_tokens(c, SessionCaps(enabled=True).resolved(), model_token=True, sleep=sleep)
     assert waits == [PROBE_TTL_S + 1] and len(mock.minted) == 4 and {agent, model} <= set(mock.grants)
+    assert "ocb-agent: waiting 121 s for Connect's token slots to free up…" in capsys.readouterr().err  # not silent
     from olas_ocb_agent.connect_client import ConnectError
 
     class Refuses:  # mints the short-lived pair, then refuses for another reason: no wait, no retry

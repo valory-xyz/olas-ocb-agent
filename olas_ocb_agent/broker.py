@@ -27,6 +27,16 @@ from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, Policy
 KILLED = "broker: the command that made this call was stopped (timed out) before it was sent; not sent"
 
 
+def has_intent(args) -> bool:
+    """Whether a call carries an intent, as Connect reads it: a JSON string is decoded first (one that isn't JSON
+    stays the string, which Connect then refuses as a bad intent), and only None (or no `intent`) is no intent."""
+    raw = args.get("intent") if isinstance(args, dict) else None
+    if isinstance(raw, str):
+        with contextlib.suppress(ValueError):
+            raw = json.loads(raw)
+    return raw is not None
+
+
 def rpc_error(e: Exception) -> dict:
     """A JSON-RPC error for a request the broker couldn't handle: malformed JSON, or a crash."""
     code = -32700 if isinstance(e, json.JSONDecodeError) else -32603
@@ -197,7 +207,7 @@ class Broker:
         ('token-...', or an intent-gate rule the capped intent brings) is explained, and reported like the broker's
         own refusals (the user's [blocked] note, the eval's log). An intent gate's refusal of the call's own declared
         intent is no cap's: it is explained as a mismatch to fix, and not reported."""
-        capped, intent = self.capped(), bool(isinstance(args, dict) and args.get("intent"))
+        capped, intent = self.capped(), has_intent(args)
         if cap_rule(text, capped, intent) is None:
             return explain(text, capped, intent)
         rule = f"Connect: {text}"

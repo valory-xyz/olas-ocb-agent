@@ -29,6 +29,7 @@ lived where they can be: a `-p` turn's last its deadline plus a margin.
 from __future__ import annotations
 
 import re
+import sys
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -202,6 +203,7 @@ def session_tokens(
         except RuntimeError as e:
             if "rule 'token-limit'" not in str(e) or "minted before it" in str(e):
                 raise
+            print(f"ocb-agent: waiting {PROBE_TTL_S + 1} s for Connect's token slots to free up…", file=sys.stderr)
             sleep(PROBE_TTL_S + 1)  # the short-lived pair's slots free up when it expires, then once more
             minted = pair(ttl, t0 + PROBE_TTL_S + 1 if now is not None else time.time())
     return minted[0], (minted[1] if model_token else None)

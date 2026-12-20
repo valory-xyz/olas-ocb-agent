@@ -6,8 +6,11 @@ import contextlib
 import hashlib
 import json
 import os
+import sys
+import time
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
@@ -16,7 +19,7 @@ from .broker import Broker
 from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
-from .model import LitellmModel, MechModel, parse_spec
+from .model import LitellmModel, MechModel, import_litellm, parse_spec
 from .policy import CALL_DEADLINE_S, Policy, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
@@ -76,17 +79,30 @@ def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | No
     the payment asset (build() converts from USD)."""
     if not isinstance(spec, str):
         return spec
+    check_spec(spec)
     kind, _, rest = spec.partition(":")
-    if kind in NEEDS_CONNECT and "reasoning_effort" in parse_spec(rest)[1]:
-        raise ValueError(f"reasoning_effort is for a litellm: model; a {kind} model can't set it")
     if kind in NEEDS_CONNECT and upstream is None:
         raise ValueError(NEEDS_CONNECT[kind])
     if kind == "mech":
         tool, _, mech = rest.partition("@")
         return MechModel(upstream, tool=tool, priority_mech=mech or None, budget=model_budget)
-    if kind == "litellm":  # litellm:<model>[?tools=1&provider=<openrouter provider>&reasoning_effort=<level>]
-        return LitellmModel.from_spec(rest)
-    raise ValueError(f"unknown model spec {spec!r}")
+    return LitellmModel.from_spec(rest)  # litellm:<model>[?tools=1&provider=<provider>&reasoning_effort=<level>]
+
+
+def check_spec(spec) -> None:
+    """Refuse a model spec that can't run: an unknown kind, reasoning_effort on a mech model, a bad litellm option, or
+    litellm not installed. build() runs it before anything is minted (Connect can't revoke a token)."""
+    if not isinstance(spec, str):
+        return
+    kind, _, rest = spec.partition(":")
+    if kind in NEEDS_CONNECT:
+        if "reasoning_effort" in parse_spec(rest)[1]:
+            raise ValueError(f"reasoning_effort is for a litellm: model; a {kind} model can't set it")
+        return
+    if kind != "litellm":
+        raise ValueError(f"unknown model spec {spec!r}")
+    LitellmModel.from_spec(rest)  # its options
+    import_litellm()  # the extra
 
 
 def build(
@@ -121,6 +137,7 @@ def build(
     kind = model.split(":")[0] if isinstance(model, str) else ""
     if kind in NEEDS_CONNECT and not ws.connect:  # before the budget conversion, which needs Connect's chain
         raise ValueError(NEEDS_CONNECT[kind])
+    check_spec(model)  # a model that can't run stops the start before anything is minted
     # refuse a sandbox that can't run before anything starts: no broker thread, no .mcp.json shim to a dead port. The
     # wrapper itself is built below, once the paths it covers (the shim among them) exist.
     kind_of_sandbox = resolve_sandbox(sandbox)
@@ -155,7 +172,11 @@ def build(
         if path is None or not path.exists():
             what = "no saved session to resume" if resume == "last" else f"no session {resume!r}"
             raise SessionNotFound(f"{what} for {ws.root}", sdir)
-    broker = upstream = None
+        try:  # a session file that can't be replayed stops the start before anything is minted
+            Session(path).replay()
+        except (ValueError, KeyError, TypeError) as e:
+            raise ValueError(f"the session file {path} can't be replayed ({type(e).__name__}: {e})") from None
+    broker = upstream = shell = tokens = None
     budget = asset = None
     env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
     if ws.connect:
@@ -186,49 +207,64 @@ def build(
         # read-only tools as Connect declares them; best effort: the fallback list until it does
         with contextlib.suppress(Exception):
             policy.read_only = read_only_from(setup.list_tools()) or policy.read_only
-        # caps on: the session's tokens, minted from the root token, which is dropped here. The mint is the last
-        # check before the broker starts (fail closed: a Connect that can't mint one stops the start before the
-        # broker or the shim exist, and nothing that can still fail after it leaves a minted token behind; Connect
-        # can't revoke one). Caps off: the root token.
+        # caps on: the session's tokens, minted from the root token, which is dropped here. Every check that can stop
+        # the start runs before the mint (fail closed: a Connect that can't mint one stops the start before the
+        # broker or the shim exist; Connect can't revoke a token). Caps off: the root token.
         tokens = session_tokens(setup, policy.caps, model_token=kind in NEEDS_CONNECT, ttl=token_ttl)
         policy.token_capped = tokens is not None
         agent_token, model_token = tokens or (root, root)
         setup.token = agent_token  # the lookups above keep this client: from here on, the session token
         del root
-        # the broker gets its own upstream session; the model client is separate so a long
-        # mech model call never blocks the agent's own `pearl` calls
-        upstream = ConnectClient(url, model_token or agent_token)
-        broker = Broker(ConnectClient(url, agent_token), policy).start()
-        ws.install_shim(broker.shim_mcp_json())
-    # the shell may write its own directory only, not the workspace root that holds the brief and the skills (nor
-    # rename it or add files to it, even when the root sits under a temp dir)
-    # ~/.operate is denied as a whole (other services' keys and configs); the workspace inside it is read again
-    wrapper, sandbox_desc = wrapper_for(
-        ws.agent_dir,
-        deny_read=[*ws.deny_read, sdir, all_sessions],
-        deny_write=ws.deny_write,
-        protect=[ws.root] if ws.connect else [],
-        mode=sandbox,
-        allow_read=[ws.root],
-    )
-    shell = PersistentShell(str(ws.agent_dir), env=env, wrapper=wrapper, timeout=timeout)
-    if broker is not None:
-        shell.hold, shell.max_hold = broker.busy, CALL_DEADLINE_S
-        shell.on_kill = broker.command_killed  # its calls not yet sent are refused
-    system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
-    m = make_model(model, upstream, budget)
-    ledger = SpendLedger(policy, m, asset)
-    if path is not None:
-        agent = Agent.resume(Session(path), m, shell, system, config, ledger=ledger)
-    else:
-        agent = Agent(
-            model=m,
-            shell=shell,
-            system_prompt=system,
-            session=Session.new(sdir),
-            config=config or AgentConfig(),
-            ledger=ledger,
+    minted_at = time.time()
+    try:  # what can still fail after the mint (binding the broker, writing the shim) stops cleanly and says so
+        if ws.connect:
+            # the broker gets its own upstream session; the model client is separate so a long
+            # mech model call never blocks the agent's own `pearl` calls
+            upstream = ConnectClient(url, model_token or agent_token)
+            broker = Broker(ConnectClient(url, agent_token), policy).start()
+            ws.install_shim(broker.shim_mcp_json())
+        # the shell may write its own directory only, not the workspace root that holds the brief and the skills (nor
+        # rename it or add files to it, even when the root sits under a temp dir)
+        # ~/.operate is denied as a whole (other services' keys and configs); the workspace inside it is read again
+        wrapper, sandbox_desc = wrapper_for(
+            ws.agent_dir,
+            deny_read=[*ws.deny_read, sdir, all_sessions],
+            deny_write=ws.deny_write,
+            protect=[ws.root] if ws.connect else [],
+            mode=sandbox,
+            allow_read=[ws.root],
         )
+        shell = PersistentShell(str(ws.agent_dir), env=env, wrapper=wrapper, timeout=timeout)
+        if broker is not None:
+            shell.hold, shell.max_hold = broker.busy, CALL_DEADLINE_S
+            shell.on_kill = broker.command_killed  # its calls not yet sent are refused
+        system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
+        m = make_model(model, upstream, budget)
+        ledger = SpendLedger(policy, m, asset)
+        if path is not None:
+            agent = Agent.resume(Session(path), m, shell, system, config, ledger=ledger)
+        else:
+            agent = Agent(
+                model=m,
+                shell=shell,
+                system_prompt=system,
+                session=Session.new(sdir),
+                config=config or AgentConfig(),
+                ledger=ledger,
+            )
+    except BaseException:
+        if shell is not None:
+            shell.close()
+        if broker is not None:
+            broker.stop()
+        if tokens is not None:
+            until = datetime.fromtimestamp(minted_at + token_ttl, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            print(
+                f"ocb-agent: the start failed after the session tokens were minted; they stay live until {until} "
+                "(Connect can't revoke a token)",
+                file=sys.stderr,
+            )
+        raise
     policy.on_record = agent._save_state  # a call the broker approved is saved at once
     return Runtime(
         agent=agent,

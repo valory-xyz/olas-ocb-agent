@@ -149,9 +149,11 @@ and the observation says so.
   - A mech model's pair is first minted for two minutes and only then for the full expiry, so a refused second mint
     leaves at most a two-minute orphan. That pair takes two slots itself: a `token-limit` before the long-lived pair
     mints anything is retried once, after the short-lived pair expires.
-  - The mint is the last step before the broker starts. Every check that can still stop the start (the sessions
-    dir, the bubblewrap symlink check, the chat mech's chain, the model's payment asset, the `--resume` id) runs
-    before it, so a failed start leaves no live token.
+  - Every check that can stop the start runs before the mint, so a start that fails on one leaves no live token.
+    The checks are the sessions dir, the bubblewrap symlink check, the model spec (kind, options, the litellm
+    extra), the chat mech's chain, the model's payment asset, and the `--resume` id and its replay. What has to come
+    after the mint (binding the broker, writing the shim, the shell, the model) stops the broker and the shell if it
+    fails. The user is then told until when the minted tokens stay live.
 
   With caps off (or every cap `inf`) nothing is minted and the broker uses the workspace token. A Connect refusal
   under the token's caps is explained to the agent (what it means, which flag the user can raise or `--no-caps`, not

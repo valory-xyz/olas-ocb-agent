@@ -809,6 +809,36 @@ def test_a_declared_intents_mismatch_is_no_caps_refusal(connect_ws, mock, capped
         rt.close()
 
 
+@pytest.mark.parametrize(
+    "intent, cap_block",
+    [
+        ({}, False),  # an empty intent is an intent: it declares nothing, so a USDC transfer is its mismatch
+        ("{}", False),  # the same, as a JSON string
+        ("null", True),  # JSON null is no intent: the caps hold the call to an implied one
+        (None, True),
+    ],
+)
+def test_no_intent_means_none_as_connect_reads_it(connect_ws, mock, intent, cap_block):
+    from mock_connect.server import USDC
+
+    from olas_ocb_agent.broker import has_intent
+
+    transfer = "0xa9059cbb" + ("cd" * 20).rjust(64, "0") + hex(5)[2:].rjust(64, "0")
+    caps = SessionCaps(tokens_per_session={USDC: 10**9})
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=caps)
+    try:
+        cli = ConnectClient(rt.broker.url, rt.broker.token)
+        args = {"chain": "gnosis", "target": USDC, "data": transfer} | ({} if intent is None else {"intent": intent})
+        res = cli.call_tool_raw("safe_transaction", args)
+        text = res["content"][0]["text"]
+        assert res["isError"] and "intent gate: rule 'overspend'" in text
+        assert ("--no-caps" in text) is cap_block and ("doesn't match what its calldata does" in text) is not cap_block
+        assert len(rt.broker.connect_refusals) == int(cap_block)
+    finally:
+        rt.close()
+    assert has_intent({"intent": "not json"}) and not has_intent({}) and not has_intent(None)  # a bad string: one
+
+
 def test_a_gate_refusal_is_a_cap_block_only_for_a_call_without_an_intent_under_value_caps():
     from olas_ocb_agent.caps import INTENT_MISMATCH, cap_rule, explain
 
