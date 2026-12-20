@@ -3,7 +3,9 @@
 - MechModel: buys each completion from an Olas marketplace mech through
   Connect's off-chain flow (signed digest, prepaid balance; no transaction,
   no API key). The CLI's default, on the chat mech.
-- LitellmModel: any provider litellm supports (bring-your-own-key, evals); needs the [litellm] extra.
+- LitellmModel: any provider litellm supports (bring-your-own-key, evals); needs the [litellm] extra. Also the chat
+  mech through Connect's OpenAI-compatible endpoint (`LitellmModel.for_connect`, the `connect:` spec), once Connect
+  serves it.
 - ScriptedModel: deterministic replies for tests and oracle runs.
 """
 
@@ -79,6 +81,70 @@ def parse_spec(spec: str) -> tuple[str, dict]:
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
+STOP = "<returncode>"  # the model must not write the observation itself
+
+# Connect's chat completions endpoint (POST /v1/chat/completions): its error types say whether anything was paid
+NOT_CHARGED, CHARGED, POSSIBLY_CHARGED = "connect_not_charged", "connect_charged", "connect_possibly_charged"
+# the not-charged refusals a later attempt may clear: the mech not reached, every completion slot taken, the same
+# Idempotency-Key still running (its answer is replayed once it settles). Others (funds, a token cap, a bad request)
+# would be refused again.
+CONNECT_RETRYABLE = ("mech-not-sent", "completions-busy", "request-in-flight")
+CONNECT_RETRIES = 3
+CONNECT_BACKOFF_S = 2.0  # doubled each attempt: 2, 4, 8 s
+CONNECT_HINTS = {
+    "invalid-message": "the chat mech serves text messages only: no tool messages or tool calls",
+    "completions-busy": "Connect is serving as many completions as it runs at once; nothing was paid: try again",
+    "request-in-flight": "Connect is still answering an earlier attempt of this call; nothing more was paid",
+    "mech-not-sent": "the chat mech wasn't reached; nothing was paid: try again",
+    "insufficient-funds": "the safe can't fund the mech's prepaid balance; nothing was paid: the user can top it up",
+    "model_not_found": "pick a model Connect serves: --model connect:chat@<chain>",
+}
+
+
+class ConnectRefusal:
+    """An error answer of Connect's chat completions endpoint: OpenAI's {"error": {type, code, message}}, plus the
+    `x-should-retry` header."""
+
+    def __init__(self, kind: str, code: str, message: str, should_retry: str | None):
+        self.kind, self.code, self.message, self.should_retry = kind, code, message, should_retry
+
+    @classmethod
+    def of(cls, e: BaseException) -> ConnectRefusal | None:
+        """The refusal a LiteLLM (OpenAI client) error carries in its HTTP response, or None (no Connect body)."""
+        resp = getattr(e, "response", None)
+        try:
+            err = resp.json()["error"]
+        except Exception:  # noqa: BLE001 - no response, not JSON, not OpenAI's error shape: not a Connect answer
+            return None
+        if not isinstance(err, dict):
+            return None
+        headers = getattr(resp, "headers", None) or {}
+        fields = (str(err.get(k) or "") for k in ("type", "code", "message"))
+        return cls(*fields, headers.get("x-should-retry"))
+
+    def retryable(self) -> bool:
+        """Never after a paid or possibly paid answer; a not-charged refusal a retry may clear, or the server's
+        `x-should-retry: true`."""
+        if self.kind in (CHARGED, POSSIBLY_CHARGED):
+            return False
+        return (self.kind == NOT_CHARGED and self.code in CONNECT_RETRYABLE) or self.should_retry == "true"
+
+    def error(self) -> ModelError:
+        """The refusal as the agent tells the user: what it means, and what to do."""
+        if self.code == "context_length_exceeded":
+            return ContextTooLarge(f"{self.message}; /compact, or start a new session")
+        if self.kind in (CHARGED, POSSIBLY_CHARGED):
+            return ModelError(
+                f"Connect's model call failed: {self.message} (it may have been paid for: not resent; its cost is "
+                "unknown, so it isn't counted)"
+            )
+        text = self.message
+        if self.code.startswith("token-") and "rule '" not in text:  # read by caps.explain, as Connect's refusals
+            text = f"rule '{self.code}': {text}"
+        hint = CONNECT_HINTS.get(self.code)
+        return ModelError(f"Connect's model call failed: {explain(text)}" + (f" ({hint})" if hint else ""))
+
+
 def billed_cost(chunks: list) -> float | None:
     """What the provider charged for a streamed call: OpenRouter's `usage.cost` on the stream's usage chunk."""
     for ch in reversed(chunks):
@@ -97,6 +163,9 @@ class LitellmModel:
     """tools=True: native tool calling with one `bash` tool. provider=<slug>: pin an OpenRouter provider
     (no fallbacks), as the harness leaderboard pins one provider per run. reasoning_effort=<level>: sent as
     LiteLLM's top-level `reasoning_effort` (left out of the request when not set)."""
+
+    connect = False  # the chat mech through Connect's endpoint (for_connect)
+    sleep = staticmethod(time.sleep)  # between Connect retries (tests replace it)
 
     def __init__(self, name: str, tools: bool = False, provider: str | None = None, **kwargs):
         self.name = name
@@ -119,33 +188,76 @@ class LitellmModel:
             extra["reasoning_effort"] = effort
         return cls(name, tools=bool(opts.get("tools")), provider=opts.get("provider"), **extra)
 
+    @classmethod
+    def for_connect(cls, model: str, base_url: str, token: str) -> LitellmModel:
+        """The chat mech through Connect's OpenAI-compatible endpoint: `model` is Connect's model id (`chat@<chain>`
+        or `chat@<mech address>`), `base_url` Connect's (its REST routes' root), `token` the bearer token the mech
+        path uses. No retries by LiteLLM or the OpenAI client: query retries only what Connect says sent nothing,
+        under one Idempotency-Key. The chat mech's 100,000-byte request limit holds here too."""
+        m = cls(f"openai/{model}", api_base=f"{base_url.rstrip('/')}/v1", api_key=token, num_retries=0, max_retries=0)
+        m.connect = True
+        m.max_prompt_bytes, m.target_bytes, m.output_bytes = (
+            MechModel.max_prompt_bytes,
+            MechModel.target_bytes,
+            MechModel.output_bytes,
+        )
+        return m
+
+    def _completion(self, litellm, messages: list[dict], kwargs: dict):
+        return litellm.completion(
+            model=self.name, messages=messages, stream=True, stream_options={"include_usage": True}, **kwargs
+        )
+
+    def _connect_completion(self, litellm, messages: list[dict], kwargs: dict):
+        """One logical call to Connect: its retries reuse one Idempotency-Key, so a retry never pays twice, and only
+        a refusal that sent nothing (or `x-should-retry: true`) is retried; anything else stops here."""
+        kwargs["extra_headers"] = {**kwargs.get("extra_headers", {}), "Idempotency-Key": uuid.uuid4().hex}
+        for attempt in range(CONNECT_RETRIES + 1):
+            try:
+                return self._completion(litellm, messages, kwargs)
+            except Exception as e:
+                refusal = ConnectRefusal.of(e)
+                if refusal is None:
+                    raise
+                if attempt == CONNECT_RETRIES or not refusal.retryable():
+                    raise refusal.error() from e
+                self.sleep(CONNECT_BACKOFF_S * 2**attempt)
+        raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
+
     def query(self, messages: list[dict], on_token: Callable[[str], None] | None = None) -> dict:
         litellm = import_litellm()
 
-        # the model must not write the observation itself; rate limits and timeouts are retried with backoff
-        kwargs = {"stop": ["<returncode>"], "num_retries": 3, **self.kwargs}
+        # rate limits and timeouts are retried with backoff
+        kwargs = {"stop": [STOP], "num_retries": 3, **self.kwargs}
         if self.tools:
             kwargs.update(tools=[BASH_TOOL], tool_choice="auto")
-        try:
-            resp = litellm.completion(
-                model=self.name, messages=messages, stream=True, stream_options={"include_usage": True}, **kwargs
-            )
-        except litellm.exceptions.BadRequestError:
-            kwargs.pop("stop")  # some providers reject stop sequences
-            resp = litellm.completion(
-                model=self.name, messages=messages, stream=True, stream_options={"include_usage": True}, **kwargs
-            )
+        if self.connect:
+            kwargs.pop("stop")  # the chat mech ignores it: the reply is cut below instead
+            resp = self._connect_completion(litellm, messages, kwargs)
+        else:
+            try:
+                resp = self._completion(litellm, messages, kwargs)
+            except litellm.exceptions.BadRequestError:
+                kwargs.pop("stop")  # some providers reject stop sequences
+                resp = self._completion(litellm, messages, kwargs)
         chunks, parts = [], []
         for ch in resp:
             chunks.append(ch)
             delta = ch.choices[0].delta.content if ch.choices else None
             if delta:
                 parts.append(delta)
-                if on_token:
+                if on_token and not self.connect:
                     on_token(delta)
+        text = "".join(parts)
+        if self.connect:  # what `stop` would have done: the reply ends before the observation it wrote itself
+            text = text.split(STOP, 1)[0]
+            if on_token and text:
+                on_token(text)  # one chunk, as the chat mech answers
         full = litellm.stream_chunk_builder(chunks, messages=messages)
         cost, source = billed_cost(chunks), "billed"
-        if cost is None:  # no provider charge in the stream: estimate from tokens and the registered price
+        if cost is None and self.connect:  # no `usage.cost`: the mech's asset isn't a stablecoin
+            cost, source = 0.0, "unknown"
+        elif cost is None:  # no provider charge in the stream: estimate from tokens and the registered price
             source = "estimate"
             try:
                 cost = float(litellm.completion_cost(completion_response=full))
@@ -153,7 +265,7 @@ class LitellmModel:
                 cost = 0.0
         usage = getattr(full, "usage", None)
         out = {
-            "content": "".join(parts),
+            "content": text,
             "cost": cost,
             "cost_source": source,
             "usage": usage.model_dump() if hasattr(usage, "model_dump") else {},

@@ -118,6 +118,25 @@ and the observation says so.
   so a mech model keeps the history under 90,000 bytes of serialized prompt and cuts each output to 12,000; other
   backends use 75% of 400,000 bytes and 40,000. A request over the limit is refused before it is sent.
 - **`LitellmModel`:** bring-your-own-key, with token streaming. **`ScriptedModel`:** tests and oracle runs.
+- **`connect:chat@<x>`, the chat mech through Connect's endpoint:** `LitellmModel.for_connect` sends LiteLLM
+  `openai/chat@<x>` to Connect's OpenAI-compatible `POST /v1/chat/completions` (`api_base` = Connect's base URL +
+  `/v1`, `api_key` = the token `MechModel` would use: the minted model token with caps on, else the workspace's).
+  Connect runs the same `mech_request` flow behind it. The differences from other LiteLLM models:
+  - **Retries:** none by LiteLLM or the OpenAI client (`num_retries=0`, `max_retries=0`). Each logical call sends
+    one `Idempotency-Key`, and the agent retries it (3 times at most, 2/4/8 s apart, the same key) only on a
+    `connect_not_charged` refusal a retry may clear (`mech-not-sent`, `completions-busy`, `request-in-flight`) or
+    an `x-should-retry: true`. A `connect_charged` or `connect_possibly_charged` answer is never resent; it is
+    reported as a call that may have been paid, cost unknown.
+  - **Stop:** the chat mech ignores `stop`, so none is sent and the reply is cut at `<returncode>` here, as `stop`
+    would have cut it. The reply arrives as one chunk.
+  - **Cost:** Connect's `usage.cost` (USD, for a stablecoin-paid mech) is the billed cost, counted against the
+    session's cost limit as OpenRouter's is; without it the cost source is `unknown`, with no estimate.
+  - **Limits:** the chat mech's 100,000-byte request limit and the 90,000 / 12,000 history budget, as `MechModel`.
+  - **Refusals:** Connect's error codes map to the agent's explanations (a `token-*` rule through `caps.explain`, a
+    `context_length_exceeded` as a context that doesn't fit, busy, funds, invalid-message and in-flight hints).
+
+  `mech:chat` and `MechModel` stay the default, since Pearl's current Connect (0.1.27) has no such endpoint; the
+  agent doesn't switch on its own. Once Connect ships it, `connect:` becomes the default and `MechModel` goes.
 
 ## Connect access (`broker.py`, `pearl_cli.py`, `workspace.py`)
 

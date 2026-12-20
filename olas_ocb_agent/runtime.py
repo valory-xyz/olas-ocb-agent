@@ -71,12 +71,16 @@ _NO_CONNECT = (
 )
 NEEDS_CONNECT = {  # the model kinds Connect pays for, and what to say without it
     "mech": f"a mech model needs {_NO_CONNECT}",
+    "connect": f"a connect model needs {_NO_CONNECT}",
 }
 
 
 def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | None = None):
-    """spec: 'mech:<tool>[@<mech address>]' | 'litellm:<model>' | a model instance. model_budget is in base units of
-    the payment asset (build() converts from USD)."""
+    """spec: 'mech:<tool>[@<mech address>]' | 'connect:chat[@<chain or mech address>]' | 'litellm:<model>' | a model
+    instance. model_budget is in base units of the payment asset (build() converts from USD).
+
+    connect: is the chat mech through Connect's OpenAI-compatible endpoint (POST /v1/chat/completions), with the
+    token the mech path uses: Connect's model id goes to LiteLLM as `openai/<id>`, at Connect's base URL + /v1."""
     if not isinstance(spec, str):
         return spec
     check_spec(spec)
@@ -86,15 +90,23 @@ def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | No
     if kind == "mech":
         tool, _, mech = rest.partition("@")
         return MechModel(upstream, tool=tool, priority_mech=mech or None, budget=model_budget)
+    if kind == "connect":
+        return LitellmModel.for_connect(rest, upstream.base_url, upstream.token)
     return LitellmModel.from_spec(rest)  # litellm:<model>[?tools=1&provider=<provider>&reasoning_effort=<level>]
 
 
 def check_spec(spec) -> None:
-    """Refuse a model spec that can't run: an unknown kind, reasoning_effort on a mech model, a bad litellm option, or
-    litellm not installed. build() runs it before anything is minted (Connect can't revoke a token)."""
+    """Refuse a model spec that can't run: an unknown kind, reasoning_effort on a mech model, a bad litellm option, a
+    connect: model other than the chat mech's or with options, or litellm not installed. build() runs it before
+    anything is minted (Connect can't revoke a token)."""
     if not isinstance(spec, str):
         return
     kind, _, rest = spec.partition(":")
+    if kind == "connect":
+        if rest.partition("@")[0] != "chat" or "?" in rest or rest.endswith("@"):
+            raise ValueError(f"a connect model is connect:chat or connect:chat@<chain or mech address>, not {spec!r}")
+        import_litellm()  # it runs on LiteLLM's OpenAI client
+        return
     if kind in NEEDS_CONNECT:
         if "reasoning_effort" in parse_spec(rest)[1]:
             raise ValueError(f"reasoning_effort is for a litellm: model; a {kind} model can't set it")

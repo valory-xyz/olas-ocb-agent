@@ -90,6 +90,10 @@ class MockState:
     connect_settle_failures: int = 0
     market_lock: object = field(default_factory=threading.Lock)
     mechs: dict = field(default_factory=dict)  # filled in __post_init__, priced in the chain's mech asset
+    # POST /v1/chat/completions: the next requests' injected outcomes, in order (keys of COMPLETION_FAULTS)
+    completion_faults: list = field(default_factory=list)
+    completion_keys: dict = field(default_factory=dict)  # (token, Idempotency-Key) -> (request hash, answer)
+    completion_requests: list = field(default_factory=list)  # every request: {"key", "body"} (tests read it)
 
     def __post_init__(self):
         p = chain_profile(self.chain)
@@ -165,6 +169,35 @@ REQUIRED = {
 
 class ToolError(Exception):
     pass
+
+
+# ---- Connect's OpenAI-compatible chat completions endpoint (connect/server/completions.py), in miniature --------
+NOT_CHARGED, CHARGED, POSSIBLY_CHARGED = "connect_not_charged", "connect_charged", "connect_possibly_charged"
+CHAT_ROLES = ("system", "developer", "user", "assistant")
+CHAT_PROMPT_LIMIT = 100_000  # the chat mech's request limit, in bytes of the messages as JSON
+# injectable outcomes: (status, type, code, message), each answered before (or, possibly-charged, after) payment
+COMPLETION_FAULTS = {
+    "busy": (503, NOT_CHARGED, "completions-busy", "4 completions are already waiting on a mech; nothing was sent"),
+    "not-sent": (502, NOT_CHARGED, "mech-not-sent", "the mech was not reached; nothing was sent"),
+    "in-flight": (409, NOT_CHARGED, "request-in-flight", "another request under this Idempotency-Key is running"),
+    "funds": (402, NOT_CHARGED, "insufficient-funds", "the safe cannot fund the mech's prepaid balance"),
+    "possibly": (424, POSSIBLY_CHARGED, "mech-outcome-unknown", "the answer was lost; it may have been paid for"),
+    "pending": (424, CHARGED, "mech-answer-pending", "the mech was paid and did not deliver in time"),
+}
+
+
+class CompletionError(Exception):
+    """An OpenAI-style error answer, as Connect's endpoint words it."""
+
+    def __init__(self, status: int, kind: str, code: str, message: str):
+        super().__init__(message)
+        self.status, self.kind, self.code, self.message = status, kind, code, message
+
+    def body(self) -> dict:
+        return {"error": {"message": self.message, "type": self.kind, "param": None, "code": self.code}}
+
+    def headers(self) -> dict:
+        return {"x-should-retry": "false"} if self.kind in (NOT_CHARGED, CHARGED, POSSIBLY_CHARGED) else {}
 
 
 class Timeoutish(Exception):
@@ -329,14 +362,33 @@ class MockConnect:
             def do_GET(self):
                 if not self._auth():
                     return
-                if urlsplit(self.path).path.rstrip("/") == "/wallet":
+                path = urlsplit(self.path).path.rstrip("/")
+                if path == "/wallet":
                     try:
                         with mock.lock:
                             mock.authorize(self.tok, "wallet_info", {})
                             return self._send(200, mock.rest_wallet())
                     except GrantRefused as e:
                         return self._send(e.status, {"detail": str(e)})
+                if path == "/v1/models":  # any valid token may read it
+                    return self._send(200, mock.list_models())
                 self._send(404, {"detail": "not found"})
+
+            def _completion(self, body):
+                try:
+                    with mock.lock:
+                        answer = mock.chat_completion(self.tok, body, self.headers.get("Idempotency-Key"))
+                except CompletionError as e:
+                    return self._send(e.status, e.body(), e.headers())
+                if not body.get("stream"):
+                    return self._send(200, answer)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+                for chunk in completion_chunks(answer, include_usage):
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
 
             def do_POST(self):
                 path = urlsplit(self.path).path.rstrip("/")
@@ -351,6 +403,8 @@ class MockConnect:
                     return
                 if path == "/mcp":
                     return self._mcp(body)
+                if path == "/v1/chat/completions":
+                    return self._completion(body)
                 if path == "/tokens" and mock.scoped:  # served only with the scoped_tokens switch
                     try:
                         with mock.lock:
@@ -940,3 +994,114 @@ class MockConnect:
 
     def t_mech_result(self, a):
         raise ToolError("no pending request with that id")
+
+    # ---- POST /v1/chat/completions, GET /v1/models ------------------------
+    def chat_models(self) -> dict:
+        """model id -> the chat mech it pays: `chat@<chain>` for the mock's chain."""
+        return {f"chat@{self.s.chain}": next(m for m, v in self.s.mechs.items() if "chat" in v["tools"])}
+
+    def list_models(self) -> dict:
+        data = [{"id": m, "object": "model", "created": 0, "owned_by": "olas-mech"} for m in self.chat_models()]
+        return {"object": "list", "data": data}
+
+    def _resolve_model(self, name: str) -> tuple[str, str] | None:
+        wanted = str(name or "").strip().lower()
+        models = self.chat_models()
+        if wanted in ("", "chat"):
+            return next(iter(models.items()))
+        key = wanted.removeprefix("chat@")
+        return next(((i, m) for i, m in models.items() if key in (i.removeprefix("chat@"), m.lower())), None)
+
+    def _check_completion(self, body) -> tuple[str, str, str]:
+        """(model id, mech, prompt), or a refusal before anything is paid, as Connect checks them."""
+        if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
+            raise CompletionError(400, "invalid_request_error", "invalid-body", "messages: a non-empty list")
+        if body.get("n") not in (None, 1):
+            raise CompletionError(400, "invalid_request_error", "n-unsupported", "only one choice is served")
+        if body.get("tools") or body.get("functions"):
+            raise CompletionError(400, "invalid_request_error", "tools-unsupported", "tool calling is not supported")
+        model = self._resolve_model(body.get("model", ""))
+        if model is None:
+            served = ", ".join(self.chat_models())
+            raise CompletionError(404, "invalid_request_error", "model_not_found", f"not served (served: {served})")
+        for i, m in enumerate(body["messages"]):
+            content = m.get("content") if isinstance(m, dict) else None
+            if not isinstance(m, dict) or m.get("role") not in CHAT_ROLES or m.get("tool_calls"):
+                problem = f"role must be one of {', '.join(CHAT_ROLES)} (no tool calls)"
+            elif not (content is None or isinstance(content, str)):
+                problem = "content must be a string"
+            else:
+                continue
+            raise CompletionError(400, "invalid_request_error", "invalid-message", f"messages[{i}]: {problem}")
+        prompt = json.dumps(body["messages"])
+        if (n := len(prompt.encode())) > CHAT_PROMPT_LIMIT:
+            raise CompletionError(
+                400,
+                "invalid_request_error",
+                "context_length_exceeded",
+                f"the prompt is {n} bytes, over the chat mech's {CHAT_PROMPT_LIMIT}-byte limit: not sent, nothing paid",
+            )
+        return model[0], model[1], prompt
+
+    def chat_completion(self, token: str, body, key: str | None) -> dict:
+        """One completion paid through the mech_request flow; the same Idempotency-Key and request replays the
+        answer (paying nothing), a different request under it is refused."""
+        self.s.completion_requests.append({"key": key, "body": body})
+        model, mech, prompt = self._check_completion(body)
+        merged = hashlib.sha256(json.dumps([model, prompt]).encode()).hexdigest()
+        if key is not None and (token, key) in self.s.completion_keys:
+            seen, answer = self.s.completion_keys[(token, key)]
+            if seen != merged:
+                raise CompletionError(400, NOT_CHARGED, "idempotency-key-reused", "this key was used for another")
+            return answer
+        fault = self.s.completion_faults.pop(0) if self.s.completion_faults else None
+        if fault is not None and COMPLETION_FAULTS[fault][1] == NOT_CHARGED:
+            raise CompletionError(*COMPLETION_FAULTS[fault])
+        args = {"prompt": prompt, "tool": "chat", "priority_mech": mech, "max_payment": self.s.profile.mech_amount(1)}
+        try:
+            self.authorize(token, "mech_request", args)
+        except GrantRefused as e:
+            kind = "authentication_error" if e.status == 401 else "permission_error"
+            raise CompletionError(e.status, kind, e.rule, str(e)) from None
+        self.caller = token
+        try:
+            out = self.t_mech_request(args)
+        except ToolError as e:
+            raise CompletionError(502, NOT_CHARGED, "mech-refused", str(e)) from None
+        if fault is not None:  # paid, and then the answer was lost
+            raise CompletionError(*COMPLETION_FAULTS[fault])
+        text = out["delivery_results"][out["request_ids"][0]]["response"]["result"]
+        usage = {"prompt_tokens": len(prompt) // 4, "completion_tokens": len(text) // 4}
+        usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+        if not self.s.profile.mech_native:  # a stablecoin charge, in USD, as OpenRouter reports it
+            usage["cost"] = out["payment"] / 10**self.s.profile.mech_dec
+        answer = {
+            "id": f"chatcmpl-{key or secrets.token_hex(8)}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+            "usage": usage,
+            "connect": {
+                "chain": self.s.chain,
+                "mech": mech,
+                "request_ids": out["request_ids"],
+                "payment": out["payment"],
+            },
+        }
+        if key is not None:
+            self.s.completion_keys[(token, key)] = (merged, answer)
+        return answer
+
+
+def completion_chunks(answer: dict, include_usage: bool) -> list[dict]:
+    """A completion as Connect streams it: one content chunk, a stop chunk, and the usage chunk if asked for."""
+    base = {k: answer[k] for k in ("id", "created", "model")} | {"object": "chat.completion.chunk"}
+    text = answer["choices"][0]["message"]["content"]
+    chunks = [
+        {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]},
+        {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]
+    if include_usage:
+        chunks.append({**base, "choices": [], "usage": answer["usage"], "connect": answer["connect"]})
+    return chunks

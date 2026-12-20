@@ -525,8 +525,10 @@ def main(argv=None) -> int:
     ap.add_argument(
         "--model",
         default="mech:chat",
-        help="mech:<tool>[@mech] | litellm:<model> (default: %(default)s, the chat mech of the safe's chain; "
-        "litellm: needs the [litellm] extra). A litellm model takes options after '?', joined by '&': tools=1, "
+        help="mech:<tool>[@mech] | connect:chat[@<chain or mech>] | litellm:<model> (default: %(default)s, the chat "
+        "mech of the safe's chain; connect: the chat mech through Connect's OpenAI-compatible endpoint, for a "
+        "Connect that serves /v1/chat/completions, spend counted against --cost-limit; connect: and litellm: need "
+        "the [litellm] extra). A litellm model takes options after '?', joined by '&': tools=1, "
         "provider=<openrouter provider>, reasoning_effort=none|minimal|low|medium|high|xhigh|max "
         "(litellm only; unset: the provider's default)",
     )
@@ -606,7 +608,7 @@ def main(argv=None) -> int:
         "--cost-limit",
         type=_amount,
         default=AgentConfig().cost_limit,
-        help="USD per session for litellm models; the turn stops once it is reached",
+        help="USD per session for litellm and connect models; the turn stops once it is reached",
     )
     ap.add_argument(
         "--native-usd",

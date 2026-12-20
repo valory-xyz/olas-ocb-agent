@@ -26,7 +26,7 @@ without it. To install the agent yourself, from PyPI with [uv](https://docs.astr
 
 ```bash
 uv tool install olas-ocb-agent                          # the default model (mech:chat, through Pearl Connect)
-uv tool install 'olas-ocb-agent[litellm]'               # also --model litellm:<model>, with your own API key
+uv tool install 'olas-ocb-agent[litellm]'               # also --model litellm:<model> (your own API key), connect:chat@<chain>
 ```
 
 Or with the install script (macOS, Linux, WSL2), fetched from the repo, without a checkout:
@@ -92,6 +92,15 @@ ocb-agent --version
 - **The default model** is `mech:chat`, the chat mech of your Safe's chain, which is what Pearl Connect launches
   (`--model 'mech:chat@<mech address>'`). It needs a Pearl Connect workspace, and is paid through Connect from the
   `--model-budget` (USD, default $0.05 a session). In a plain `--dir` without Connect, use `--model litellm:<model>`.
+- **`connect:chat@<chain>`** (or `connect:chat@<mech address>`, or `connect:chat` for Connect's default) is the same
+  chat mech through Connect's OpenAI-compatible endpoint (`POST /v1/chat/completions`, coming in a Connect release
+  after 0.1.27; see [valory-xyz/connect#140](https://github.com/valory-xyz/connect/pull/140)). Use it once your
+  Connect serves that endpoint; until then keep the default `mech:chat`, which works with every Connect. It needs
+  the `[litellm]` extra, and calls Connect at its own base URL + `/v1` with the token the mech path uses (with caps
+  on, the session's model token). Its spend is what Connect reports in `usage.cost` (a stablecoin-paid mech), counted
+  against `--cost-limit`; a mech paid in another asset reports none, and its calls count as cost unknown. Each call
+  carries one `Idempotency-Key`, and only a refusal Connect says sent nothing (the mech not reached, every slot
+  busy, the same key still running) is retried, under that key; a call that may have been paid is never resent.
 - **LiteLLM model options** go after `?`, joined by `&`: `tools=1` (native tool calling), `provider=<slug>` (pin one
   OpenRouter provider) and `reasoning_effort=none|minimal|low|medium|high|xhigh|max`, sent as LiteLLM's
   `reasoning_effort` (e.g. `--model 'litellm:openai/<model>?reasoning_effort=high'`); which levels a model honours is
