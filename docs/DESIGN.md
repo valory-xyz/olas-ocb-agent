@@ -134,9 +134,16 @@ and the observation says so.
     `usage.cost` (USD, for a stablecoin- or xDAI-paid mech), the billed cost; calls stop once it is spent, and the
     spend is saved in the session for `--resume`. A charge Connect didn't price (no `usage.cost`, or a possibly
     paid failure) counts as the rest of the budget, as `MechModel` counts a charge it can't read as its whole cap,
-    with the cost source `unknown`. LiteLLM drops Connect's `connect.payment` from a streamed answer, so there is no
-    base-unit figure to fall back on. Connect signs its own per-request cap, so the last call may go past the budget
-    by one call's price. The cost also counts toward the session's cost limit.
+    with the cost source `unknown`. A possibly paid failure is any failure without proof that nothing was paid: a
+    `connect_charged` or `connect_possibly_charged` answer, an error type outside Connect's not-charged and OpenAI's
+    pre-work refusals, an answer without Connect's JSON body (a dropped connection, a plain-text 500, a timeout),
+    a stream that breaks off (Connect streams only once the mech is paid), and a `request-in-flight` the retries ran
+    out on (that earlier attempt may still settle). Only a connection Connect refused (`httpx.ConnectError`) is
+    known to have sent nothing. The session saves the spend's unit (`model_unit`: USD for `connect:`, base units
+    for `mech:`), and `--resume` with a model that counts the other unit is refused before anything is minted.
+    LiteLLM drops Connect's `connect.payment` from a streamed answer, so there is no base-unit figure to fall back
+    on. Connect signs its own per-request cap, so the last call may go past the budget by one call's price. The cost
+    also counts toward the session's cost limit.
   - **Limits:** the chat mech's 100,000-byte request limit and the 90,000 / 12,000 history budget, as `MechModel`.
   - **Refusals:** Connect's error codes map to the agent's explanations (a `token-*` rule through `caps.explain`, a
     `context_length_exceeded` as a context that doesn't fit, busy, funds, invalid-message and in-flight hints).

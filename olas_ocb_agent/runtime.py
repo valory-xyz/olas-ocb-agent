@@ -186,9 +186,10 @@ def build(
             what = "no saved session to resume" if resume == "last" else f"no session {resume!r}"
             raise SessionNotFound(f"{what} for {ws.root}", sdir)
         try:  # a session file that can't be replayed stops the start before anything is minted
-            Session(path).replay()
+            _, saved = Session(path).replay()
         except (ValueError, KeyError, TypeError) as e:
             raise ValueError(f"the session file {path} can't be replayed ({type(e).__name__}: {e})") from None
+        check_spend_unit(saved, kind)  # so does a model spend in another unit
     broker = upstream = shell = tokens = None
     budget = asset = None
     env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
@@ -337,7 +338,11 @@ class SpendLedger:
         # the approved (request_id, arguments hash) pairs, so a retry after --resume isn't asked about again
         out = {"approved": sorted(map(list, self.policy.approved.copy()))}  # copy: the broker thread may add one
         out.update({f"model_{k}": getattr(self.model, k) for k in self.MODEL if hasattr(self.model, k)})
-        if self.asset is not None and hasattr(self.model, "spent"):  # the marketplace model's spend in USD (listings)
+        if hasattr(self.model, "spent"):  # its unit, so --resume never reads USD as base units or back
+            out["model_unit"] = spend_unit(self.model)
+        if getattr(self.model, "connect", False):  # Connect bills it in USD
+            out["model_usd"] = self.model.spent
+        elif self.asset is not None and hasattr(self.model, "spent"):  # the mech model's spend in USD (listings)
             out["model_usd"] = self.model.spent / 10 ** self.asset[0] * self.asset[1]
         return out
 
@@ -346,6 +351,28 @@ class SpendLedger:
         for k in self.MODEL:
             if f"model_{k}" in state and hasattr(self.model, k):
                 setattr(self.model, k, state[f"model_{k}"])
+
+
+SPEND_UNITS = {"mech": "base units", "connect": "USD"}  # what a model kind's saved `model_spent` counts
+
+
+def spend_unit(model) -> str:
+    """The unit a model's `spent` counts: USD for a connect: model, base units of the payment asset for a mech:."""
+    return SPEND_UNITS["connect" if getattr(model, "connect", False) else "mech"]
+
+
+def check_spend_unit(state: dict, kind: str) -> None:
+    """Refuse to resume a session whose saved model spend is in another unit than this model counts (a session saved
+    before units were recorded counted base units: only mech models saved a spend)."""
+    unit = SPEND_UNITS.get(kind)
+    if unit is None or "model_spent" not in state:
+        return
+    saved = state.get("model_unit") or SPEND_UNITS["mech"]
+    if saved != unit:
+        raise ValueError(
+            f"the session's model spend is in {saved} (a {'connect' if saved == 'USD' else 'mech'}: model's), and a "
+            f"{kind}: model counts {unit}: resume it with the same kind of model, or start a new session"
+        )
 
 
 def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict):

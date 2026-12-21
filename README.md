@@ -99,7 +99,9 @@ ocb-agent --version
   the `[litellm]` extra, and calls Connect at its own base URL + `/v1` with the token the mech path uses (with caps
   on, the session's model token). It spends the same `--model-budget` as `mech:chat` (USD, default $0.05 a session):
   what Connect bills in `usage.cost` (USD, for a stablecoin- or xDAI-paid mech). A call whose charge is unknown (no
-  `usage.cost`, or a failure that may have been paid) counts as the rest of the budget, never as $0. Connect signs
+  `usage.cost`, or a failure that may have been paid, such as a dropped connection or a broken-off answer) counts as
+  the rest of the budget, never as $0. A session can't be resumed with a `mech:` model after a `connect:` one, or the
+  other way round, since they count spend in different units. Connect signs
   its own cap per request, so the last call may go past the budget by one call's price. Each call
   carries one `Idempotency-Key`, and only a refusal Connect says sent nothing (the mech not reached, every slot
   busy, the same key still running) is retried, under that key; a call that may have been paid is never resent.

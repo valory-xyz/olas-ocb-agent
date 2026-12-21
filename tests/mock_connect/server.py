@@ -178,6 +178,9 @@ NOT_CHARGED, CHARGED, POSSIBLY_CHARGED = "connect_not_charged", "connect_charged
 CHAT_ROLES = ("system", "developer", "user", "assistant")
 CHAT_PROMPT_LIMIT = 100_000  # the chat mech's request limit, in bytes of the messages as JSON
 # injectable outcomes: (status, type, code, message), each answered before (or, possibly-charged, after) payment
+# faults of the transport, not answers of Connect: a plain-text 500, a connection dropped after payment, a stream
+# broken off after payment
+TRANSPORT_FAULTS = ("text500", "drop", "partial")
 COMPLETION_FAULTS = {
     "busy": (503, NOT_CHARGED, "completions-busy", "4 completions are already waiting on a mech; nothing was sent"),
     "not-sent": (502, NOT_CHARGED, "mech-not-sent", "the mech was not reached; nothing was sent"),
@@ -384,20 +387,43 @@ class MockConnect:
                 self._send(404, {"detail": "not found"})
 
             def _completion(self, body):
+                faults = mock.s.completion_faults
+                transport = faults.pop(0) if faults and faults[0] in TRANSPORT_FAULTS else None
+                if transport == "text500":  # a proxy's (or a crashed server's) plain-text error: no Connect body
+                    return self._send_text(500, "Internal Server Error")
                 try:
                     with mock.lock:
                         answer = mock.chat_completion(self.tok, body, self.headers.get("Idempotency-Key"))
                 except CompletionError as e:
                     return self._send(e.status, e.body(), e.headers(mock.s.completion_legacy_retry))
+                if transport == "drop":  # paid, then the connection drops before any answer
+                    self.close_connection = True
+                    return None
                 if not body.get("stream"):
                     return self._send(200, answer)
+                include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+                data = b"".join(f"data: {json.dumps(c)}\n\n".encode() for c in completion_chunks(answer, include_usage))
+                data += b"data: [DONE]\n\n"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
+                if transport == "partial":  # paid, then the stream breaks off: a body shorter than it said
+                    cut = data.index(b"\n\n") + 2
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data[:cut])
+                    self.close_connection = True
+                    return None
                 self.end_headers()
-                include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
-                for chunk in completion_chunks(answer, include_usage):
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
-                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.write(data)
+                return None
+
+            def _send_text(self, code, text):
+                b = text.encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
 
             def do_POST(self):
                 path = urlsplit(self.path).path.rstrip("/")
@@ -1107,10 +1133,13 @@ def completion_chunks(answer: dict, include_usage: bool) -> list[dict]:
     """A completion as Connect streams it: one content chunk, a stop chunk, and the usage chunk if asked for."""
     base = {k: answer[k] for k in ("id", "created", "model")} | {"object": "chat.completion.chunk"}
     text = answer["choices"][0]["message"]["content"]
+    content = {"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}
+    stop = {"index": 0, "delta": {}, "finish_reason": "stop"}
+    usage = {"usage": None} if include_usage else {}  # as OpenAI streams: null until the usage chunk
     chunks = [
-        {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]},
-        {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**base, "choices": [content], **usage},
+        {**base, "choices": [stop], **usage, "connect": answer["connect"]},  # Connect's block rides the stop chunk
     ]
     if include_usage:
-        chunks.append({**base, "choices": [], "usage": answer["usage"], "connect": answer["connect"]})
+        chunks.append({**base, "choices": [], "usage": answer["usage"]})
     return chunks
