@@ -117,8 +117,9 @@ class SessionCaps:
 
 
 def model_grant(expires_at: int) -> dict:
-    """The model's own calls: reads and mech requests, its spend governed by --model-budget (Connect draws each
-    request's max_payment, not its charge, so a Connect mech cap at the budget would be spent after one call)."""
+    """The model's own calls: reads and mech requests, its spend governed by --model-budget. Older Connects keep each
+    request's whole max_payment drawn on a mech cap, so a Connect mech cap at the budget could be spent after one
+    call; newer ones refund the draw down to the reported charge."""
     return {"scopes": ["read", "mech"], "max_mech_payment_per_session": MAX_UINT, "expires_at": expires_at}
 
 

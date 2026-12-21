@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from mock_connect.server import USDC
+from mock_connect.server import LLM_MECH, USDC
 
 from olas_ocb_agent import __version__, cli, sandbox
 from olas_ocb_agent.agent import COST_LIMIT, Agent, AgentConfig, Session, count_turns
@@ -997,6 +997,216 @@ def test_the_long_lived_pair_is_tried_again_once_the_short_lived_one_expires(moc
     mock.max_children = 0  # nothing frees up: the retry fails too
     with pytest.raises(RuntimeError, match="token-limit"):
         session_tokens(c, SessionCaps(enabled=True).resolved(), model_token=True, sleep=lambda s: None)
+
+
+def test_a_native_faced_erc20_is_refused_as_a_token_cap(tmp_path, capsys):
+    """Connect books Celo's CELO as the native coin: a token cap on it would be a second native cap, which Connect
+    refuses at mint. The CLI refuses it up front and points at --max-native-*."""
+    for flag in ("--max-token-per-session", "--max-token-per-tx"):
+        with pytest.raises(SystemExit) as e:
+            cli.main(["--dir", str(tmp_path), flag, "0x471EcE3750Da237f93B8E339c536989b8978a438=5"])
+        assert e.value.code == 2
+        err = capsys.readouterr().err
+        assert "is celo's native coin, which Connect caps as native: use --max-native-per-session" in err
+
+
+@pytest.mark.parametrize("n", ["5", "0"])
+def test_a_finite_max_value_calls_stops_the_start(tmp_path, capsys, n):
+    """A limit the user set isn't dropped silently: a number fails the start and says what bounds the total now."""
+    assert cli.main(["--dir", str(tmp_path), "--max-value-calls", n, "-p", "hi"]) == 2
+    err = capsys.readouterr().err
+    assert f"--max-value-calls {n} is gone" in err and "--max-native-per-session" in err
+
+
+def test_max_value_calls_takes_none_or_a_number(tmp_path, capsys):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--dir", str(tmp_path), "--max-value-calls", "abc"])
+    assert e.value.code == 2 and "expected a whole number, or none, got 'abc'" in capsys.readouterr().err
+
+
+def test_no_caps_and_a_cap_flag_are_exclusive(connect_ws, mock, monkeypatch, capsys):
+    """--no-caps with a --max-* flag is an error, not a silent win for either; the old 'inf' forms are no cap
+    flags, so --no-caps with them still starts."""
+    assert cli.main(["--dir", str(connect_ws), "--max-native-per-session", "5", "--no-caps", "-p", "hi"]) == 2
+    assert "--no-caps can't be combined with a --max-* cap flag" in capsys.readouterr().err
+    real = cli.build
+    monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])}))
+    args = ["--dir", str(connect_ws), "--sandbox", "none", "--approval", "auto", "--max-native-usd", "inf"]
+    assert cli.main([*args, "--no-caps", "-p", "hi"]) == 0 and mock.minted == []
+
+
+@pytest.mark.parametrize(
+    "model, error",
+    [("mech:chat", "no chat mech on None"), (f"mech:chat@{LLM_MECH}", "the model's payment asset on None isn't known")],
+)
+def test_a_failed_wallet_read_is_named_in_the_errors_that_need_the_chain(connect_ws, mock, monkeypatch, model, error):
+    """The default chain comes from /wallet: when that read fails, the errors that need the chain say why."""
+    from olas_ocb_agent.connect_client import ConnectError
+
+    real = ConnectClient.rest
+
+    def rest(self, method, path, body=None):
+        if path == "/wallet":
+            raise ConnectError("HTTP 401: unauthorized")
+        return real(self, method, path, body)
+
+    monkeypatch.setattr(ConnectClient, "rest", rest)
+    with pytest.raises(ValueError) as e:
+        build(connect_ws, model=model, approval="auto", sandbox="none")
+    assert error in str(e.value)
+    assert "(Connect's GET /wallet failed: ConnectError: HTTP 401: unauthorized)" in str(e.value)
+    assert mock.minted == []
+
+
+@pytest.mark.parametrize(
+    "flags, grant",
+    [
+        (["--max-native-per-session", "7"], {"max_value_per_session": {"native": 7}}),
+        (["--max-native-per-tx", "5"], {"max_value_per_tx": {"native": 5}}),
+        ([f"--max-token-per-session={USDC}=5"], {"max_value_per_session": {"native": "auto", USDC: 5}}),
+        ([f"--max-token-per-tx={USDC}=5"], {"max_value_per_tx": {"native": 2**256 - 1, USDC: 5}}),
+        (["--max-mech-per-session", "5"], {"max_mech_payment_per_session": 5}),
+        (["--max-mech-payment", "5"], {"max_mech_payment": 5}),
+        # --max-mech-payment on its own: every other cap unbounded, and it still mints
+        (
+            ["--max-mech-payment", "5", "--max-mech-per-session", "inf", "--max-native-per-session", "inf"],
+            {"max_mech_payment": 5, "max_mech_payment_per_session": 2**256 - 1},
+        ),
+    ],
+)
+def test_each_cap_flag_alone_turns_caps_on_in_ask(connect_ws, mock, monkeypatch, capsys, flags, grant):
+    real = cli.build
+    monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])}))
+    assert cli.main(["--dir", str(connect_ws), "--sandbox", "none", *flags, "-p", "hi"]) == 0  # ask: the default
+    (agent,) = mock.minted
+    for k, v in grant.items():
+        auto = isinstance(v, dict) and v.get("native") == "auto"
+        assert agent[k] == ({**v, "native": auto_native_cap({}, {})} if auto else v)
+    assert "caps (Connect enforces them" in capsys.readouterr().err
+
+
+def test_the_long_lived_pairs_partial_mint_is_not_retried(mock):
+    """The long-lived agent token minted and the model token refused with 'token-limit': trying again would leave
+    a second day-long agent token, so the start stops at once, naming the one left live."""
+    c = ConnectClient(mock.url, mock.token)
+    mock.max_children, waits = 3, []  # the short-lived pair, then the long-lived agent token; the model's: refused
+    with pytest.raises(RuntimeError) as e:
+        session_tokens(c, SessionCaps(enabled=True).resolved(), model_token=True, sleep=waits.append)
+    assert "rule 'token-limit'" in str(e.value) and "minted before it stays live until" in str(e.value)
+    assert waits == [] and len(mock.minted) == 3
+
+
+def test_the_mock_reads_amounts_intents_and_grants_as_connect_does(connect_ws, mock):
+    """Amounts as Connect's parse_amount (hex taken; negatives and junk refused), token symbols in an intent
+    resolved, a native ERC-20 face keyed as native in a grant, and POST /tokens answering the normalised grant."""
+    from mock_connect.server import PRED_MECH, GrantRefused, parse_amount, parse_intent, token_key
+
+    assert parse_amount("0x10", "bad-value", "v") == 16 and parse_amount(7.0, "bad-value", "v") == 7
+    for junk in ("-1", "abc", 1.5, True, "0x", 2**256):
+        with pytest.raises(GrantRefused, match="bad-value"):
+            parse_amount(junk, "bad-value", "v")
+    assert parse_intent({"intent": '{"spend": {"usdc": "0x5"}}'})["spend"] == {USDC: 5}
+    assert token_key("0x471ECE3750DA237F93B8E339C536989B8978A438") == "native"
+    for bad in ({"intent": "not json"}, {"intent": "[1]"}, {"intent": {"spend": {"DOGE": 1}}}):
+        with pytest.raises(GrantRefused, match="bad-intent"):
+            parse_intent(bad)
+    with pytest.raises(GrantRefused, match="bad-intent"):
+        parse_intent({"intent": {"spend": {USDC: "-1"}}})
+    c = ConnectClient(mock.url, mock.token)
+    future = int(__import__("time").time()) + 60
+    res = c.rest("POST", "/tokens", {"scopes": ["read"], "expires_at": future, "max_value_per_tx": {"NATIVE": 1}})
+    assert res["grant"] == {
+        "scopes": ["read"],
+        "max_value_per_tx": {"native": 1},
+        "max_value_per_session": None,
+        "max_mech_payment": None,
+        "max_mech_payment_per_session": None,
+        "expires_at": future,
+    }
+    with pytest.raises(Exception, match="caps name native twice"):  # a face is native: naming both is refused
+        c.rest(
+            "POST",
+            "/tokens",
+            {
+                "scopes": ["read"],
+                "expires_at": future,
+                "max_value_per_tx": {"native": 1, "0x471ece3750da237f93b8e339c536989b8978a438": 1},
+            },
+        )
+    caps = SessionCaps(mech_per_session=10**18)  # an 18-decimal mech: room for one request
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=caps)
+    try:
+        b = ConnectClient(rt.broker.url, rt.broker.token)
+        req = {"prompt": "q", "tool": "prediction-online", "priority_mech": PRED_MECH}
+        res = b.call_tool_raw("mech_request", {**req, "max_payment": "-5"})
+        assert res["isError"] and "rule 'bad-value'" in res["content"][0]["text"]  # a negative can't loosen a cap
+        mock.s.prepaid = 10**18
+        price = hex(mock.s.mechs[PRED_MECH]["price"])  # a hex max_payment is read as Connect reads it
+        assert not b.call_tool_raw("mech_request", {**req, "max_payment": price, "request_id": "h"}).get("isError")
+    finally:
+        rt.close()
+
+
+def test_an_expired_token_on_mcp_is_a_json_rpc_refusal_the_broker_explains(connect_ws, mock):
+    """Connect's MCP mount answers an expired token with 200 and JSON-RPC -32001 naming 'token-expired'; the broker
+    explains it."""
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    try:
+        mock.grants[rt.broker.upstream.token]["expires_at"] = 1
+        b = ConnectClient(rt.broker.url, rt.broker.token)
+        res = b.call_tool_raw("safe_transaction", {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1})
+        text = res["content"][0]["text"]
+        assert res["isError"] and "rule 'token-expired'" in text and "the user can restart ocb-agent" in text
+        raw = __import__("urllib.request").request.Request(
+            mock.url,
+            data=json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}).encode(),
+            headers={"Authorization": f"Bearer {rt.broker.upstream.token}", "Content-Type": "application/json"},
+        )
+        with __import__("urllib.request").request.urlopen(raw) as r:
+            body = json.loads(r.read())
+        assert r.status == 200 and body["error"]["code"] == -32001 and body["id"] == 9
+    finally:
+        rt.close()
+
+
+def test_a_top_up_draws_on_the_mech_session_cap(connect_ws, mock):
+    """A prepaid top-up draws on --max-mech-per-session as it is sent, on top of the request's max_payment."""
+    from mock_connect.server import PRED_MECH
+
+    price = mock.s.mechs[PRED_MECH]["price"]
+    caps = SessionCaps(mech_per_session=price + 1, native_per_session=None)
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=caps)
+    try:
+        mock.s.prepaid = 0  # the request needs a top-up
+        b = ConnectClient(rt.broker.url, rt.broker.token)
+        req = {"prompt": "q", "tool": "prediction-online", "priority_mech": PRED_MECH, "max_payment": price}
+        res = b.call_tool_raw("mech_request", req)
+        text = res["content"][0]["text"]
+        assert res["isError"] and "rule 'token-mech-session-cap'" in text and "top-up deposits" in text
+    finally:
+        rt.close()
+
+
+def test_the_other_start_checks_run_before_the_mint(connect_ws, mock, monkeypatch, tmp_path):
+    """The sessions dir, the chat mech's chain and the bubblewrap symlink check each stop the start before anything
+    is minted."""
+    import olas_ocb_agent.runtime as runtime
+
+    kw = {"model": ScriptedModel([]), "approval": "auto", "sandbox": "none"}
+    with pytest.raises(ValueError, match="must be outside the agent's working directory"):
+        build(connect_ws, **kw, sessions_dir=connect_ws / "ocb-agent" / "s")
+    monkeypatch.setattr(runtime, "CHAT_MECHS", {})
+    with pytest.raises(ValueError, match="no chat mech on gnosis"):
+        build(connect_ws, **{**kw, "model": "mech:chat"})
+    assert mock.minted == []
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "CLAUDE.md").write_text("brief\n")
+    (plain / "AGENTS.md").symlink_to("CLAUDE.md")
+    monkeypatch.setattr(runtime, "resolve_sandbox", lambda mode: runtime.BWRAP)
+    with pytest.raises(RuntimeError, match="bubblewrap can't keep read-only"):
+        build(plain, **kw)
+    assert mock.minted == []
 
 
 def test_a_failed_token_lookup_is_tried_again(mock):

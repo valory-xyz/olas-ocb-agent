@@ -182,18 +182,19 @@ def build(
     if ws.connect:
         url, root = ws.upstream_mcp()
         setup = ConnectClient(url, root)
-        chains = {}
+        chains, why = {}, ""
         try:  # the chain that calls omitting `chain` act on, and the chains the default native cap covers
             chains = setup.rest("GET", "/wallet").get("chains") or {}
             policy.default_chain = next((c for c, e in chains.items() if e.get("actionable")), None)
-        except Exception:  # noqa: BLE001 - best effort; without a default chain, value calls need `chain`
+        except Exception as e:  # noqa: BLE001 - best effort; without a default chain, value calls need `chain`
             policy.default_chain = None
+            why = f" (Connect's GET /wallet failed: {type(e).__name__}: {e})"  # for the errors that need the chain
         policy.caps = policy.caps.resolved(chains, policy.native_prices)
         policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
         policy.token_lookup = token_lookup(chains)  # the approval prompt's ERC-20 amounts
         if model == "mech:chat":  # no address: the session chain's chat mech
             if policy.default_chain not in CHAT_MECHS:
-                raise ValueError(f"no chat mech on {policy.default_chain}; pass --model mech:chat@<address>")
+                raise ValueError(f"no chat mech on {policy.default_chain}; pass --model mech:chat@<address>{why}")
             model = f"mech:chat@{CHAT_MECHS[policy.default_chain]}"
         if model_budget is not None and kind == "mech":
             chain, mech = policy.default_chain, model.partition("@")[2]
@@ -201,7 +202,7 @@ def build(
             if asset is None or asset[1] is None:
                 raise ValueError(
                     f"the model's payment asset on {chain!r} isn't known, so the ${model_budget} model budget can't "
-                    "be converted: name the mech (mech:<tool>@<address>, paid in native or a USD stablecoin)"
+                    f"be converted: name the mech (mech:<tool>@<address>, paid in native or a USD stablecoin){why}"
                 )
             budget = int(model_budget / asset[1] * 10 ** asset[0])  # USD -> base units
         # read-only tools as Connect declares them; best effort: the fallback list until it does
