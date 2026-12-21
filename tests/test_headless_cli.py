@@ -215,42 +215,72 @@ def _spy(monkeypatch):
 
 def test_flags_reach_the_runtime(connect_ws, mock, monkeypatch, tmp_path):
     seen = _spy(monkeypatch)
-    flags = ["--step-limit", "500", "--cost-limit", "inf", "--max-value-calls", "none", "--max-native-usd", "inf"]
+    usdc, other = "0x" + "aa" * 20, "0x" + "bb" * 20
+    flags = ["--step-limit", "500", "--cost-limit", "inf", "--max-native-per-tx", "1e15"]
+    flags += ["--max-native-per-session", "0x2386f26fc10000", "--max-token-per-session", f"0x{usdc[2:].upper()}=5e6"]
+    flags += ["--max-token-per-tx", f"{other}=inf", "--max-mech-payment", "100", "--max-mech-per-session", "inf"]
     assert cli.main([*_args(connect_ws, tmp_path, *flags), "-p", "hi"]) == 0
     assert seen["config"].step_limit == 500 and seen["config"].cost_limit == math.inf
-    assert seen["caps"].max_value_calls is None and seen["caps"].max_native_usd == math.inf
+    c = seen["caps"]
+    assert (c.native_per_tx, c.native_per_session) == (10**15, 10**16)
+    assert c.tokens_per_session == {usdc: 5_000_000} and c.tokens_per_tx == {other: None}
+    assert (c.mech_per_request, c.mech_per_session, c.enabled) == (100, None, True)
     assert seen["sessions_dir"] == tmp_path / "sessions"
-    assert seen["caps"].allow_sign_message is False
-    for v, want in (("0", 0), ("60", 60), ("INF", None), ("none", None)):  # 0 blocks; none/inf: no limit
-        assert cli.main([*_args(connect_ws, tmp_path, "--max-value-calls", v), "-p", "hi"]) == 0
-        assert seen["caps"].max_value_calls == want
+    assert c.allow_sign_message is False
     sha = "AB" * 32
-    assert (
-        cli.main([*_args(connect_ws, tmp_path, "--allow-sign-message", "--trusted-skill-hash", sha), "-p", "hi"]) == 0
-    )
+    flags = ["--allow-sign-message", "--no-caps", "--trusted-skill-hash", sha]
+    assert cli.main([*_args(connect_ws, tmp_path, *flags), "-p", "hi"]) == 0
     assert seen["caps"].allow_sign_message is True and seen["trusted_skills"] == {"ab" * 32}
+    assert seen["caps"].enabled is False and seen["caps"].native_per_session == "auto"
 
 
-def test_max_value_calls_zero_blocks_value_calls(connect_ws, mock, monkeypatch, tmp_path, capsys):
-    pay = "```bash\npearl safe_transaction target=0x0000000000000000000000000000000000000001 value=1 chain=gnosis\n```"
-    mod, _, _ = _litellm(lambda msgs: "DONE: x" if "<returncode>" in msgs[-1]["content"] else pay)
-    monkeypatch.setitem(sys.modules, "litellm", mod)
-    assert cli.main([*_args(connect_ws, tmp_path, "--output", "json", "--max-value-calls", "0"), "-p", "pay"]) == 0
-    out, _ = _json(capsys)
-    assert "limit of 0 value calls" in out["broker_refusals"][0]["rule"]
+def test_the_old_usd_flags_inf_still_mean_no_cap_with_a_warning(connect_ws, mock, monkeypatch, tmp_path, capsys):
+    """A benchmark's command line of earlier releases (all caps 'inf', signing on) still starts, with no scoped
+    token minted; each old flag says what replaces it."""
+    seen = _spy(monkeypatch)
+    old = ["--max-native-usd", "inf", "--max-mech-usd", "inf", "--max-value-calls", "none", "--allow-sign-message"]
+    assert cli.main([*_args(connect_ws, tmp_path, *old), "--approval", "auto", "-p", "hi"]) == 0
+    err = capsys.readouterr().err
+    assert "--max-native-usd inf is deprecated: use --max-native-per-session inf" in err
+    assert "--max-mech-usd inf is deprecated: use --max-mech-per-session inf" in err
+    assert "--max-value-calls none is deprecated (no longer counted)" in err
+    c = seen["caps"]
+    assert (c.native_per_session, c.mech_per_session, c.active()) == (None, None, False)
+    assert c.enabled is None and not c.for_mode("ask").enabled  # an old 'inf' is no cap flag: ask stays caps-off
+    assert mock.minted == []  # caps off: nothing minted, as before
+    # an explicit new flag wins over an old 'inf'
+    flags = ["--max-native-usd", "inf", "--max-native-per-session", "7", "--max-mech-usd", "inf"]
+    assert cli.main([*_args(connect_ws, tmp_path, *flags, "--max-mech-per-session", "9"), "-p", "hi"]) == 0
+    assert seen["caps"].mech_per_session == 9
+    assert seen["caps"].native_per_session == 7
+
+
+@pytest.mark.parametrize("flag", ["--max-native-usd", "--max-mech-usd"])
+def test_an_old_usd_amount_is_an_error_that_names_the_new_flag(connect_ws, mock, tmp_path, capsys, flag):
+    assert cli.main([*_args(connect_ws, tmp_path, flag, "0.10"), "-p", "hi"]) == 2
+    err = capsys.readouterr().err
+    assert f"{flag} is gone" in err and "base units" in err and "--max-" in err
+    assert mock.minted == []
 
 
 def test_sign_message_follows_the_flag(connect_ws, mock, monkeypatch, tmp_path, capsys):
     sign = "```bash\npearl sign_message digest=0x" + "ab" * 32 + "\n```"
     mod, calls, _ = _litellm(lambda msgs: "DONE: x" if "<returncode>" in msgs[-1]["content"] else sign)
     monkeypatch.setitem(sys.modules, "litellm", mod)
-    base = _args(connect_ws, tmp_path, "--output", "json", "--max-value-calls", "none")
+    base = _args(connect_ws, tmp_path, "--output", "json", "--no-caps")
     assert cli.main([*base, "-p", "sign"]) == 0
     off, _ = _json(capsys)
     assert [r["tool"] for r in off["broker_refusals"]] == ["sign_message"]  # off by default
     assert cli.main([*base, "--allow-sign-message", "-p", "sign"]) == 0
     on, _ = _json(capsys)
     assert on["broker_refusals"] == [] and "raw digest signing is off" not in calls[-1]["messages"][-1]["content"]
+
+
+def test_sign_message_with_value_caps_refuses_to_start(connect_ws, mock, tmp_path, capsys):
+    """Connect refuses raw digests to a value-capped token: asking for both is a start-up error, not a surprise."""
+    assert cli.main([*_args(connect_ws, tmp_path, "--allow-sign-message"), "-p", "hi"]) == 2
+    assert "--allow-sign-message needs a session without value caps" in capsys.readouterr().err
+    assert mock.minted == []
 
 
 def test_defaults_are_unchanged(connect_ws, mock, monkeypatch):
@@ -277,8 +307,17 @@ def test_defaults_are_unchanged(connect_ws, mock, monkeypatch):
         ["-p", "x", "--model", "litellm:m", "--model-price", json.dumps({**PRICE, "input_cost_per_token": "1"})],
         ["-p", "x", "--model", "litellm:m", "--model-price", json.dumps({**PRICE, "output_cost_per_token": True})],
         ["-p", "x", "--model", "litellm:m", "--model-price", json.dumps({**PRICE, "output_cost_per_token": -1})],
-        ["-p", "x", "--max-value-calls", "-1"],
-        ["-p", "x", "--max-value-calls", "lots"],
+        *(
+            ["-p", "x", f, v]
+            for f in ("--max-native-per-tx", "--max-native-per-session", "--max-mech-payment", "--max-mech-per-session")
+            for v in ("-1", "1.5", "lots", "nan", "infinity", "1e400", "0xzz")
+        ),
+        ["-p", "x", "--max-native-per-tx", "auto"],  # auto is the native session cap's alone
+        *(
+            ["-p", "x", f, v]
+            for f in ("--max-token-per-tx", "--max-token-per-session")
+            for v in ("nope", "0x12=5", "0x" + "aa" * 20, "0x" + "aa" * 20 + "=-1", "native=5")
+        ),
         *(
             ["-p", "x", f, v]
             for f in ("--max-native-usd", "--max-mech-usd", "--cost-limit", "--model-budget")

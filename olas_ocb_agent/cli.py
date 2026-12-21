@@ -25,11 +25,13 @@ import sys
 import threading
 import time
 import urllib.error
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import __version__
 from .agent import UI, AgentConfig
-from .chains import fmt_amount, fmt_usd, parse_prices
+from .caps import AUTO, DEFAULT_MECH_PER_SESSION, SESSION_TOKEN_TTL_S, SessionCaps
+from .chains import NATIVE_ERC20_FACES, fmt_amount, fmt_usd, parse_prices
 from .model import ModelError, import_litellm
 from .policy import (
     APPROVAL_CANCELLED,
@@ -37,8 +39,6 @@ from .policy import (
     CALL_DEADLINE_S,
     INPUT_CLOSED,
     NO_APPROVER,
-    SessionCaps,
-    capped,
 )
 from .runtime import SessionNotFound, build, list_sessions, session_started
 from .workspace import CACHE_VARS, discover_connect_workspace
@@ -181,6 +181,29 @@ def _of(used: float, cap, fmt=fmt_usd) -> str:
     return f"{fmt(used)} of {fmt(cap)} ({fmt(cap - used)} left)" if capped(cap) else f"{fmt(used)} (no cap)"
 
 
+def capped(cap) -> bool:
+    """A cap that limits something: not None (no cap) and not inf (the CLI's 'inf: none')."""
+    return cap is not None and not math.isinf(cap)
+
+
+def caps_line(rt) -> str:
+    """The session caps in one line: what the session token carries, or that there are none."""
+    p = rt.policy
+    if not p.token_capped:
+        if p.mode == "ask":
+            return "caps: off (each value call is approved by you; a --max-* flag turns them on)"
+        if p.mode == "deny":
+            return "caps: off (value calls are refused)"
+        return "caps: off (no scoped token was minted)"
+    line = f"caps (Connect enforces them on this session's token): {p.caps.describe(p.default_chain)}"
+    if p.caps.value_capped():
+        line += (
+            "; the native cap is one figure shared by every chain (a Gnosis-only session can raise it with "
+            "--max-native-per-session); calls are held to their intent and no NFT position may leave the safe"
+        )
+    return line
+
+
 def model_spend(rt) -> str:
     """What the model cost this session: in the marketplace's payment asset and USD (a mech), else USD
     against the session cost limit."""
@@ -208,29 +231,27 @@ def token_counts(a) -> str:
 def cost_report(rt) -> str:
     """/cost: model spend and tokens, each limit and what's left, and blocked calls."""
     a, p = rt.agent, rt.policy
-    c = p.caps
     lines = [f"model: {count(a.n_calls, 'call')}, {model_spend(rt)}", f"tokens: {token_counts(a)}"]
-    calls = (
-        "no cap" if c.max_value_calls is None else f"of {c.max_value_calls} ({c.max_value_calls - p.value_calls} left)"
-    )
-    lines.append(f"value calls: {p.value_calls} {calls}")
-    lines.append(f"native value sent: {_of(p.spent_native, c.max_native_usd)}; ERC-20 amounts are not counted")
-    lines.append(f"mech payments: {_of(p.spent_mech, c.max_mech_usd)}")
-    blocked = [e for e in p.log if not e["allowed"]]
+    if rt.broker is not None:
+        lines.append(caps_line(rt))
+    blocked = [e for e in p.log if not e["allowed"]] + (rt.broker.connect_refusals if rt.broker else [])
     lines.append(f"blocked calls: {len(blocked)}" + (f" (last: {blocked[-1]['rule']})" if blocked else ""))
     return "\n".join(lines)
 
 
 def recap(rt) -> str:
     """Printed on --resume: where the session stands."""
-    a, p = rt.agent, rt.policy
+    a = rt.agent
     sid = a.session.id
     last = a.last_request.replace("\n", " ")
+    caps = ""
+    if rt.policy.token_capped:  # Connect counts a session's spend per token, and this process minted a new one
+        caps = "the session caps start over on this process's new session token\n"
     return (
         f"resumed session {sid} (started {session_started(sid)}): {count(a.n_turns, 'turn')}, "
         f"{count(a.n_calls, 'model call')}, "
         f"{model_spend(rt)}\n"
-        f"value calls {p.value_calls}, native {fmt_usd(p.spent_native)}, mech {fmt_usd(p.spent_mech)}\n"
+        f"{caps}"
         f"last request: {(last[:200] + '…') if len(last) > 200 else last or '(none)'}"
     )
 
@@ -267,9 +288,108 @@ def _count(v: str) -> int:
     return n
 
 
-def _count_or_none(v: str) -> int | None:
-    """--max-value-calls: a count (0 blocks every value call); 'none' or 'inf' mean no limit."""
-    return None if v.strip().lower() in ("none", "inf") else _count(v)
+def _units(v: str) -> int | None:
+    """A cap in base units: a whole number >= 0 (decimal, 1e17 style, or 0x hex); 'inf' or 'none' mean no cap."""
+    s = v.strip().lower()
+    if s in ("inf", "none"):
+        return None
+    try:
+        d = Decimal(int(s, 16)) if s.startswith("0x") else Decimal(s)
+    except (ValueError, InvalidOperation):
+        d = None
+    if d is None or not d.is_finite() or d < 0 or d != d.to_integral_value() or d >= 2**256:
+        raise argparse.ArgumentTypeError(f"expected a whole number of base units >= 0 (or inf), got {v!r}")
+    return int(d)
+
+
+def _native_session(v: str) -> int | str | None:
+    """--max-native-per-session: base units, 'inf', or 'auto' (the default)."""
+    return AUTO if v.strip().lower() == AUTO else _units(v)
+
+
+def _token_cap(v: str) -> tuple[str, int | None]:
+    """--max-token-per-*: <ERC-20 address>=<base units or inf>."""
+    token, sep, amount = v.partition("=")
+    token = token.strip()
+    if not sep or not re.fullmatch(r"0x[0-9a-fA-F]{40}", token):
+        raise argparse.ArgumentTypeError(f"expected <ERC-20 address>=<base units>, got {v!r}")
+    for chain, face in NATIVE_ERC20_FACES.items():
+        if token.lower() == face:  # Connect books it as the native coin: a cap on it is the "native" cap
+            raise argparse.ArgumentTypeError(
+                f"{token} is {chain}'s native coin, which Connect caps as native: use --max-native-per-session or "
+                "--max-native-per-tx instead"
+            )
+    return token.lower(), _units(amount)
+
+
+def _value_calls(v: str) -> int | None:
+    """--max-value-calls (deprecated): 'none' or 'inf' (no limit), or a whole number (refused at start)."""
+    if v.strip().lower() in ("none", "inf"):
+        return None
+    if not v.strip().isdigit():
+        raise argparse.ArgumentTypeError(f"expected a whole number, or none, got {v!r}")
+    return int(v)
+
+
+class _Unset:
+    """A cap flag's default: not given (argparse leaves a non-string default as it is)."""
+
+
+UNSET = _Unset()
+
+
+def session_caps(a: argparse.Namespace, warn) -> SessionCaps:
+    """The session caps from the command line: on by approval mode, or on once any cap flag is given (unset caps
+    then take their defaults), off with --no-caps. The USD flags of earlier releases: 'inf' (no cap, as a benchmark
+    passes it) still means no cap, with a warning; a USD amount is an error, since caps are now in base units.
+    --max-value-calls is no longer counted (the per-session caps bound the total): a warning."""
+    flags = (a.max_native_per_session, a.max_native_per_tx, a.max_mech_per_session, a.max_mech_payment)
+    # a cap flag given: caps on even in 'ask'. The old USD flags' 'inf' (no cap) turns nothing on
+    explicit = any(v is not UNSET for v in flags) or bool(a.max_token_per_session or a.max_token_per_tx)
+    if explicit and a.no_caps:
+        raise ValueError("--no-caps can't be combined with a --max-* cap flag: drop one of them")
+
+    def given(v, default):
+        return default if v is UNSET else v
+
+    native_session = given(a.max_native_per_session, AUTO)
+    mech_session = given(a.max_mech_per_session, DEFAULT_MECH_PER_SESSION)
+    for flag, value, new in (
+        ("--max-native-usd", a.max_native_usd, "--max-native-per-session <wei>"),
+        ("--max-mech-usd", a.max_mech_usd, "--max-mech-per-session <base units>"),
+    ):
+        if value is None:
+            continue
+        if not math.isinf(value):
+            raise ValueError(
+                f"{flag} is gone: the session caps are now in base units, enforced by Connect on the session token; "
+                f"use {new} (see --help)"
+            )
+        warn(f"{flag} inf is deprecated: use {new.split()[0]} inf (or --no-caps)")
+        if flag == "--max-native-usd" and a.max_native_per_session is UNSET:
+            native_session = None
+        if flag == "--max-mech-usd" and a.max_mech_per_session is UNSET:
+            mech_session = None
+    if a.max_value_calls is not UNSET and a.max_value_calls is not None:  # a limit set: refused, not dropped
+        raise ValueError(
+            f"--max-value-calls {a.max_value_calls} is gone: value calls are no longer counted; the per-session caps "
+            "Connect enforces bound the total (--max-native-per-session, --max-token-per-session; see --help)"
+        )
+    if a.max_value_calls is None:
+        warn(
+            "--max-value-calls none is deprecated (no longer counted): the per-session caps Connect enforces bound "
+            "the total"
+        )
+    return SessionCaps(
+        native_per_tx=given(a.max_native_per_tx, None),
+        native_per_session=native_session,
+        tokens_per_tx=dict(a.max_token_per_tx),
+        tokens_per_session=dict(a.max_token_per_session),
+        mech_per_request=given(a.max_mech_payment, None),
+        mech_per_session=mech_session,
+        allow_sign_message=a.allow_sign_message,
+        enabled=False if a.no_caps else (True if explicit else None),  # None: by the approval mode
+    )
 
 
 def _seconds(v: str) -> float:
@@ -439,11 +559,10 @@ def main(argv=None) -> int:
         "--approval",
         default="ask",
         choices=["ask", "auto", "deny"],
-        help="calls that move funds or sign: ask = prompt for each one (default); auto = allow them within the "
-        "session caps; deny = refuse them all. The caps count native coin sent, mech payments and the number of "
-        "value calls; ERC-20 token amounts aren't counted in the USD caps (each such call still counts toward "
-        "--max-value-calls), so in auto token transfers and approvals pass without a prompt: where tokens "
-        "may go is up to Connect's guardrail whitelist, so run Connect in restricted mode",
+        help="calls that move funds or sign: ask = prompt for each one (default; no session caps unless a --max-* "
+        "flag is given); auto = allow them within the session caps (on by default); deny = refuse them all (no "
+        "caps: nothing is sent). The session caps are Connect's, on a scoped session token the harness mints at "
+        "start (see the --max-* flags and --no-caps)",
     )
     ap.add_argument(
         "--sandbox",
@@ -452,22 +571,65 @@ def main(argv=None) -> int:
         help="the agent shell's OS sandbox: auto = Seatbelt on macOS, bubblewrap on Linux, and refuse to start where "
         "neither is available (default); seatbelt or bwrap = that one, or fail; none = no sandbox (explicitly)",
     )
-    ap.add_argument(
-        "--max-native-usd",
-        type=_amount,
-        default=0.10,
-        help="session cap on native-token value sent (xDAI, ETH, ...), in USD (inf: none); ERC-20 transfers and "
-        "approvals are not capped",
+    caps = ap.add_argument_group(
+        "session caps",
+        "On by default with --approval auto; with --approval ask only once a --max-* flag is given (each value call "
+        "is approved by you), the defaults below then covering what isn't set; never with --approval deny. Connect "
+        "enforces them on a scoped token the harness mints at start (POST /tokens); a Connect that can't mint one "
+        "stops the start. Amounts are base units (wei for native coin); 'inf': no cap. Once any value cap is set: an "
+        "ERC-20 not named by --max-token-* is capped at 0; raw digests can't be signed; Connect holds every call to "
+        "its declared intent (spend, recipients, approvals; a call without one may send only its own native value "
+        "to its own target), so undeclared outflows and EOA sends are refused by its intent gate; and no ERC-721 or "
+        "ERC-1155 position (a staked service NFT, a Uniswap v3 LP position) may leave the safe: use --no-caps for "
+        "those.",
     )
-    ap.add_argument(
-        "--max-mech-usd", type=_amount, default=1.00, help="session cap on mech payments, in USD (inf: none)"
+    caps.add_argument(
+        "--max-native-per-session",
+        type=_native_session,
+        default=UNSET,
+        metavar="WEI",
+        help="native coin (xDAI, ETH, ...) the session may send: one figure shared by every chain (default: auto, "
+        "$0.10 at the priciest native coin of any chain, by olas_ocb_agent/chains.py or --native-usd, so about "
+        "0.00003 xDAI; a Gnosis-only session can raise it, e.g. 1e17 for 0.1 xDAI)",
     )
-    ap.add_argument(
+    caps.add_argument("--max-native-per-tx", type=_units, default=UNSET, metavar="WEI", help="native coin per tx")
+    caps.add_argument(
+        "--max-token-per-session",
+        type=_token_cap,
+        action="append",
+        default=[],
+        metavar="TOKEN=UNITS",
+        help="an ERC-20 (by address) the session may spend or approve, in its base units (repeatable). Caps key by "
+        "address: an address that exists on several chains shares one cap across them",
+    )
+    caps.add_argument(
+        "--max-token-per-tx", type=_token_cap, action="append", default=[], metavar="TOKEN=UNITS", help="per tx"
+    )
+    caps.add_argument(
+        "--max-mech-per-session",
+        type=_units,
+        default=UNSET,
+        metavar="UNITS",
+        help="the agent's mech requests' max_payment and top-ups, summed: one figure across payment assets, in base "
+        f"units of each mech's own (default: {DEFAULT_MECH_PER_SESSION}, $1.00 of a 6-decimal stablecoin; a mech "
+        "paid in an 18-decimal asset such as xDAI or OLAS needs far more, e.g. 1e17); the model's own calls are "
+        "under --model-budget",
+    )
+    caps.add_argument(
+        "--max-mech-payment", type=_units, default=UNSET, metavar="UNITS", help="max_payment per mech request"
+    )
+    caps.add_argument(
+        "--no-caps", action="store_true", help="no session caps: mint no scoped token (the approval mode still applies)"
+    )
+    caps.add_argument("--max-native-usd", type=_amount, help="deprecated: only 'inf' is taken (no native cap)")
+    caps.add_argument("--max-mech-usd", type=_amount, help="deprecated: only 'inf' is taken (no mech cap)")
+    caps.add_argument(
         "--max-value-calls",
-        type=_count_or_none,
-        default=SessionCaps().max_value_calls,
+        type=_value_calls,
+        default=UNSET,
         metavar="N",
-        help="session cap on calls that move funds or sign (0 blocks them; 'none': no limit)",
+        help="deprecated: only 'none' is taken (with a warning); a number is refused, since value calls are no longer "
+        "counted",
     )
     ap.add_argument(
         "--step-limit", type=_count, default=AgentConfig().step_limit, help="model calls per user turn, at most"
@@ -482,7 +644,8 @@ def main(argv=None) -> int:
         "--native-usd",
         action="append",
         metavar="CHAIN=PRICE",
-        help="USD price of a chain's native token (any EVM chain; repeatable); overrides olas_ocb_agent/chains.py",
+        help="USD price of a chain's native token (any EVM chain; repeatable), for the approval prompt's amounts and "
+        "the default native cap; overrides olas_ocb_agent/chains.py",
     )
     ap.add_argument(
         "--model-budget",
@@ -503,7 +666,9 @@ def main(argv=None) -> int:
     ap.add_argument(
         "--allow-sign-message",
         action="store_true",
-        help="let the agent ask for raw digest signatures (sign_message; off by default: a digest can't be read)",
+        help="let the agent ask for raw digest signatures (sign_message; off by default: a digest can't be read); "
+        "not with value caps (on by default with --approval auto: add --no-caps), since Connect refuses raw digests "
+        "to a value-capped token",
     )
     ap.add_argument("-p", "--print", dest="prompt", help="run one turn headless and print the reply")
     headless = ap.add_argument_group("headless turns (-p), e.g. for benchmark runs")
@@ -660,6 +825,18 @@ def _text_error(e: BaseException) -> tuple[str, str, str]:
     return f"ocb-agent: error: {detail}", "provider", detail
 
 
+PRINT_TOKEN_MARGIN_S = 600  # a -p turn's session token outlives --turn-seconds by this
+PRINT_TOKEN_TTL_S = 2 * 3600  # a -p turn's session token without --turn-seconds
+
+
+def token_ttl(a: argparse.Namespace) -> int:
+    """The session token's life: a REPL's a day; a -p turn's its deadline plus a margin, so a benchmark's many
+    turns don't hold Connect's live-token slots (64 per parent) for a day each."""
+    if not a.prompt:
+        return SESSION_TOKEN_TTL_S
+    return math.ceil(a.turn_seconds) + PRINT_TOKEN_MARGIN_S if a.turn_seconds else PRINT_TOKEN_TTL_S
+
+
 def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
     text_mode = a.output == "text"
     color = text_mode and sys.stdout.isatty()  # no ANSI codes when stdout is a pipe or a file
@@ -672,12 +849,7 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
             approval=a.approval,
             approver=approver,
             sandbox=a.sandbox,
-            caps=SessionCaps(
-                max_native_usd=a.max_native_usd,
-                max_mech_usd=a.max_mech_usd,
-                max_value_calls=a.max_value_calls,
-                allow_sign_message=a.allow_sign_message,
-            ),
+            caps=session_caps(a, lambda text: print(f"ocb-agent: warning: {text}", file=sys.stderr)),
             config=AgentConfig(
                 step_limit=a.step_limit, cost_limit=a.cost_limit, unattended=bool(a.prompt) and not a.attended
             ),
@@ -689,6 +861,7 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
             agent_subdir=a.agent_subdir,
             shell_env=dict(a.shell_env),
             allow_brief_edits=a.allow_brief_edits,
+            token_ttl=token_ttl(a),
         )
     except Exception as e:  # a bad --resume, a sandbox that can't start: JSON mode still reports
         if isinstance(e, SessionNotFound):  # what there is to resume (stderr, in either mode)
@@ -754,9 +927,9 @@ def _announce(rt, a: argparse.Namespace) -> None:
     """What the user should know at the start, and the screen hooks: what auto mode's cap covers, that nobody can
     approve without a terminal, every blocked call, the recap on --resume. All on stderr."""
     if rt.broker is not None:
-        if a.approval == "auto":
-            cap = f"capped at {fmt_usd(a.max_native_usd)}" if capped(a.max_native_usd) else "not capped (no cap)"
-            _note(f"auto: native value {cap} this session; ERC-20 transfers and approvals are not capped")
+        _note(caps_line(rt))
+        if a.approval == "auto" and not rt.policy.token_capped:
+            _note("auto: value calls go through without asking, and nothing caps what they spend")
         elif a.approval == "ask" and not sys.stdin.isatty():
             _note(
                 "ask: stdin is not a terminal, so nobody can approve: every value call will be refused "

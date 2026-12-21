@@ -6,17 +6,21 @@ import contextlib
 import hashlib
 import json
 import os
+import sys
+import time
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
 from .agent import Agent, AgentConfig, Session, count_turns
 from .broker import Broker
+from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
-from .model import LitellmModel, MechModel, parse_spec
-from .policy import CALL_DEADLINE_S, Policy, SessionCaps, read_only_from
+from .model import LitellmModel, MechModel, import_litellm, parse_spec
+from .policy import CALL_DEADLINE_S, Policy, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
 from .shell import PersistentShell
@@ -75,17 +79,30 @@ def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | No
     the payment asset (build() converts from USD)."""
     if not isinstance(spec, str):
         return spec
+    check_spec(spec)
     kind, _, rest = spec.partition(":")
-    if kind in NEEDS_CONNECT and "reasoning_effort" in parse_spec(rest)[1]:
-        raise ValueError(f"reasoning_effort is for a litellm: model; a {kind} model can't set it")
     if kind in NEEDS_CONNECT and upstream is None:
         raise ValueError(NEEDS_CONNECT[kind])
     if kind == "mech":
         tool, _, mech = rest.partition("@")
         return MechModel(upstream, tool=tool, priority_mech=mech or None, budget=model_budget)
-    if kind == "litellm":  # litellm:<model>[?tools=1&provider=<openrouter provider>&reasoning_effort=<level>]
-        return LitellmModel.from_spec(rest)
-    raise ValueError(f"unknown model spec {spec!r}")
+    return LitellmModel.from_spec(rest)  # litellm:<model>[?tools=1&provider=<provider>&reasoning_effort=<level>]
+
+
+def check_spec(spec) -> None:
+    """Refuse a model spec that can't run: an unknown kind, reasoning_effort on a mech model, a bad litellm option, or
+    litellm not installed. build() runs it before anything is minted (Connect can't revoke a token)."""
+    if not isinstance(spec, str):
+        return
+    kind, _, rest = spec.partition(":")
+    if kind in NEEDS_CONNECT:
+        if "reasoning_effort" in parse_spec(rest)[1]:
+            raise ValueError(f"reasoning_effort is for a litellm: model; a {kind} model can't set it")
+        return
+    if kind != "litellm":
+        raise ValueError(f"unknown model spec {spec!r}")
+    LitellmModel.from_spec(rest)  # its options
+    import_litellm()  # the extra
 
 
 def build(
@@ -105,6 +122,7 @@ def build(
     agent_subdir: str = "ocb-agent",
     shell_env: dict | None = None,
     allow_brief_edits: bool = False,
+    token_ttl: int = SESSION_TOKEN_TTL_S,
 ) -> Runtime:
     """model_budget: USD that marketplace model calls may consume this session (default $0.05),
     converted to the payment asset's base units here. It replaces cost_limit for
@@ -114,32 +132,27 @@ def build(
     ws = Workspace.open(
         Path(root), agent_subdir=agent_subdir, trusted_skills=trusted_skills, allow_brief_edits=allow_brief_edits
     )  # skills beyond these are unverified
-    policy = Policy(mode=approval, caps=caps or SessionCaps(), approver=approver, native_prices=native_prices or {})
+    caps = (caps or SessionCaps()).for_mode(approval)  # on by default in 'auto' only; never in 'deny'
+    policy = Policy(mode=approval, caps=caps, approver=approver, native_prices=native_prices or {})
     kind = model.split(":")[0] if isinstance(model, str) else ""
     if kind in NEEDS_CONNECT and not ws.connect:  # before the budget conversion, which needs Connect's chain
         raise ValueError(NEEDS_CONNECT[kind])
+    check_spec(model)  # a model that can't run stops the start before anything is minted
     # refuse a sandbox that can't run before anything starts: no broker thread, no .mcp.json shim to a dead port. The
     # wrapper itself is built below, once the paths it covers (the shim among them) exist.
-    resolve_sandbox(sandbox)
-    broker = upstream = None
-    env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
-    if ws.connect:
-        upstream = ConnectClient(*ws.upstream_mcp())
-        # the broker gets its own upstream session; the model client is separate so a long
-        # mech model call never blocks the agent's own `pearl` calls
-        broker = Broker(ConnectClient(upstream.mcp_url, upstream.token), policy).start()
-        chains = {}
-        try:  # the chain that calls omitting `chain` act on, for USD caps
-            chains = upstream.rest("GET", "/wallet").get("chains") or {}
-            policy.default_chain = next((c for c, e in chains.items() if e.get("actionable")), None)
-        except Exception:  # noqa: BLE001 - best effort; without a default chain, value calls need `chain`
-            policy.default_chain = None
-        policy.mech_asset_lookup = mech_asset_lookup(upstream, chains, policy.native_prices)
-        policy.token_lookup = token_lookup(chains)  # the approval prompt's ERC-20 amounts
-        # read-only tools as Connect declares them; best effort: the fallback list until it does
-        with contextlib.suppress(Exception):
-            policy.read_only = read_only_from(upstream.list_tools()) or policy.read_only
-        ws.install_shim(broker.shim_mcp_json())
+    kind_of_sandbox = resolve_sandbox(sandbox)
+    c = policy.caps
+    if ws.connect and c.active() and c.value_capped() and c.allow_sign_message:
+        raise ValueError(
+            "--allow-sign-message needs a session without value caps (Connect refuses raw digests to a value-capped "
+            "token, since a digest can authorize any transaction): pass --no-caps with it, or drop it"
+        )
+    if kind_of_sandbox == BWRAP and not ws.connect and (links := [p.name for p in ws.deny_write if p.is_symlink()]):
+        # a mount can cover a file, not a link: the agent could remove the link and write a brief of its own
+        raise RuntimeError(
+            f"{', '.join(links)} in {ws.root} is a symlink, which bubblewrap can't keep read-only: replace it with "
+            "a copy, or pass --allow-brief-edits to let the agent edit the brief"
+        )
     # the session file holds the spend ledger and the history --resume replays: the harness's alone, kept outside
     # the agent's directory and denied to the sandbox (read and write; every workspace's sessions, not just this one's)
     sdir = Path(sessions_dir) if sessions_dir else default_sessions_dir(ws.root)
@@ -149,44 +162,7 @@ def build(
     agent_dir, real_sdir = ws.agent_dir.resolve(), sdir.resolve()
     if agent_dir.is_relative_to(real_sdir) or real_sdir.is_relative_to(agent_dir):
         raise ValueError(f"the sessions dir {sdir} must be outside the agent's working directory {ws.agent_dir}")
-    # the shell may write its own directory only, not the workspace root that holds the brief and the skills (nor
-    # rename it or add files to it, even when the root sits under a temp dir)
-    # ~/.operate is denied as a whole (other services' keys and configs); the workspace inside it is read again
-    wrapper, sandbox_desc = wrapper_for(
-        ws.agent_dir,
-        deny_read=[*ws.deny_read, sdir, all_sessions],
-        deny_write=ws.deny_write,
-        protect=[ws.root] if ws.connect else [],
-        mode=sandbox,
-        allow_read=[ws.root],
-    )
-    if sandbox_desc == BWRAP and not ws.connect and (links := [p.name for p in ws.deny_write if p.is_symlink()]):
-        # a mount can cover a file, not a link: the agent could remove the link and write a brief of its own
-        raise RuntimeError(
-            f"{', '.join(links)} in {ws.root} is a symlink, which bubblewrap can't keep read-only: replace it with "
-            "a copy, or pass --allow-brief-edits to let the agent edit the brief"
-        )
-    shell = PersistentShell(str(ws.agent_dir), env=env, wrapper=wrapper, timeout=timeout)
-    if broker is not None:
-        shell.hold, shell.max_hold = broker.busy, CALL_DEADLINE_S
-        shell.on_kill = broker.command_killed  # its calls not yet sent are refused
-    system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
-    budget = asset = None
-    if model == "mech:chat":  # no address: the session chain's chat mech
-        if policy.default_chain not in CHAT_MECHS:
-            raise ValueError(f"no chat mech on {policy.default_chain}; pass --model mech:chat@<address>")
-        model = f"mech:chat@{CHAT_MECHS[policy.default_chain]}"
-    if model_budget is not None and kind == "mech":
-        chain, mech = policy.default_chain, model.partition("@")[2]
-        asset = policy.mech_asset_lookup(chain, mech) if (mech and policy.mech_asset_lookup) else None
-        if asset is None or asset[1] is None:
-            raise ValueError(
-                f"the model's payment asset on {chain!r} isn't known, so the ${model_budget} model budget can't "
-                "be converted: name the mech (mech:<tool>@<address>, paid in native or a USD stablecoin)"
-            )
-        budget = int(model_budget / asset[1] * 10 ** asset[0])  # USD -> base units
-    m = make_model(model, upstream, budget)
-    ledger = SpendLedger(policy, m, asset)
+    path = None
     if resume:
         path = (
             sdir / f"{resume}.jsonl"
@@ -194,22 +170,103 @@ def build(
             else max(sdir.glob("*.jsonl"), default=None, key=lambda p: p.stat().st_mtime)
         )
         if path is None or not path.exists():
-            shell.close()
-            if broker is not None:
-                broker.stop()
             what = "no saved session to resume" if resume == "last" else f"no session {resume!r}"
             raise SessionNotFound(f"{what} for {ws.root}", sdir)
-        agent = Agent.resume(Session(path), m, shell, system, config, ledger=ledger)
-    else:
-        agent = Agent(
-            model=m,
-            shell=shell,
-            system_prompt=system,
-            session=Session.new(sdir),
-            config=config or AgentConfig(),
-            ledger=ledger,
+        try:  # a session file that can't be replayed stops the start before anything is minted
+            Session(path).replay()
+        except (ValueError, KeyError, TypeError) as e:
+            raise ValueError(f"the session file {path} can't be replayed ({type(e).__name__}: {e})") from None
+    broker = upstream = shell = tokens = None
+    budget = asset = None
+    env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
+    if ws.connect:
+        url, root = ws.upstream_mcp()
+        setup = ConnectClient(url, root)
+        chains, why = {}, ""
+        try:  # the chain that calls omitting `chain` act on, and the chains the default native cap covers
+            chains = setup.rest("GET", "/wallet").get("chains") or {}
+            policy.default_chain = next((c for c, e in chains.items() if e.get("actionable")), None)
+        except Exception as e:  # noqa: BLE001 - best effort; without a default chain, value calls need `chain`
+            policy.default_chain = None
+            why = f" (Connect's GET /wallet failed: {type(e).__name__}: {e})"  # for the errors that need the chain
+        policy.caps = policy.caps.resolved(chains, policy.native_prices)
+        policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
+        policy.token_lookup = token_lookup(chains)  # the approval prompt's ERC-20 amounts
+        if model == "mech:chat":  # no address: the session chain's chat mech
+            if policy.default_chain not in CHAT_MECHS:
+                raise ValueError(f"no chat mech on {policy.default_chain}; pass --model mech:chat@<address>{why}")
+            model = f"mech:chat@{CHAT_MECHS[policy.default_chain]}"
+        if model_budget is not None and kind == "mech":
+            chain, mech = policy.default_chain, model.partition("@")[2]
+            asset = policy.mech_asset_lookup(chain, mech) if mech else None
+            if asset is None or asset[1] is None:
+                raise ValueError(
+                    f"the model's payment asset on {chain!r} isn't known, so the ${model_budget} model budget can't "
+                    f"be converted: name the mech (mech:<tool>@<address>, paid in native or a USD stablecoin){why}"
+                )
+            budget = int(model_budget / asset[1] * 10 ** asset[0])  # USD -> base units
+        # read-only tools as Connect declares them; best effort: the fallback list until it does
+        with contextlib.suppress(Exception):
+            policy.read_only = read_only_from(setup.list_tools()) or policy.read_only
+        # caps on: the session's tokens, minted from the root token, which is dropped here. Every check that can stop
+        # the start runs before the mint (fail closed: a Connect that can't mint one stops the start before the
+        # broker or the shim exist; Connect can't revoke a token). Caps off: the root token.
+        tokens = session_tokens(setup, policy.caps, model_token=kind in NEEDS_CONNECT, ttl=token_ttl)
+        policy.token_capped = tokens is not None
+        agent_token, model_token = tokens or (root, root)
+        setup.token = agent_token  # the lookups above keep this client: from here on, the session token
+        del root
+    minted_at = time.time()
+    try:  # what can still fail after the mint (binding the broker, writing the shim) stops cleanly and says so
+        if ws.connect:
+            # the broker gets its own upstream session; the model client is separate so a long
+            # mech model call never blocks the agent's own `pearl` calls
+            upstream = ConnectClient(url, model_token or agent_token)
+            broker = Broker(ConnectClient(url, agent_token), policy).start()
+            ws.install_shim(broker.shim_mcp_json())
+        # the shell may write its own directory only, not the workspace root that holds the brief and the skills (nor
+        # rename it or add files to it, even when the root sits under a temp dir)
+        # ~/.operate is denied as a whole (other services' keys and configs); the workspace inside it is read again
+        wrapper, sandbox_desc = wrapper_for(
+            ws.agent_dir,
+            deny_read=[*ws.deny_read, sdir, all_sessions],
+            deny_write=ws.deny_write,
+            protect=[ws.root] if ws.connect else [],
+            mode=sandbox,
+            allow_read=[ws.root],
         )
-    policy.on_record = agent._save_state  # spend counted by the broker is saved at once
+        shell = PersistentShell(str(ws.agent_dir), env=env, wrapper=wrapper, timeout=timeout)
+        if broker is not None:
+            shell.hold, shell.max_hold = broker.busy, CALL_DEADLINE_S
+            shell.on_kill = broker.command_killed  # its calls not yet sent are refused
+        system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
+        m = make_model(model, upstream, budget)
+        ledger = SpendLedger(policy, m, asset)
+        if path is not None:
+            agent = Agent.resume(Session(path), m, shell, system, config, ledger=ledger)
+        else:
+            agent = Agent(
+                model=m,
+                shell=shell,
+                system_prompt=system,
+                session=Session.new(sdir),
+                config=config or AgentConfig(),
+                ledger=ledger,
+            )
+    except BaseException:
+        if shell is not None:
+            shell.close()
+        if broker is not None:
+            broker.stop()
+        if tokens is not None:
+            until = datetime.fromtimestamp(minted_at + token_ttl, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            print(
+                f"ocb-agent: the start failed after the session tokens were minted; they stay live until {until} "
+                "(Connect can't revoke a token)",
+                file=sys.stderr,
+            )
+        raise
+    policy.on_record = agent._save_state  # a call the broker approved is saved at once
     return Runtime(
         agent=agent,
         workspace=ws,
@@ -240,7 +297,7 @@ def list_sessions(root: Path, sessions_dir: Path | None = None) -> list[dict]:
             continue  # unreadable: not resumable either
         sid = p.stem
         started = session_started(sid)
-        usd = sum(float(state.get(k) or 0) for k in ("cost", "spent_native", "spent_mech", "model_usd"))
+        usd = sum(float(state.get(k) or 0) for k in ("cost", "model_usd"))
         out.append(
             {
                 "id": sid,
@@ -255,28 +312,24 @@ def list_sessions(root: Path, sessions_dir: Path | None = None) -> list[dict]:
 
 
 class SpendLedger:
-    """What the session spent outside the agent (broker caps, model budget), saved in the
-    session's JSONL so `--resume` continues the same caps."""
+    """What the session spent and approved outside the agent (the model budget, the approved calls), saved in the
+    session's JSONL so `--resume` continues them. The session caps are Connect's, on the session token: a new
+    process mints a new token, whose caps start over."""
 
-    POLICY = ("spent_native", "spent_mech", "value_calls")
     MODEL = ("spent",)
 
     def __init__(self, policy: Policy, model, asset: tuple | None = None):
         self.policy, self.model, self.asset = policy, model, asset
 
     def snapshot(self) -> dict:
-        out = {k: getattr(self.policy, k) for k in self.POLICY}
-        # the approved (request_id, arguments hash) pairs, so a retry after --resume isn't counted as new spend
-        out["approved"] = sorted(map(list, self.policy.approved.copy()))  # copy: the broker thread may add one
+        # the approved (request_id, arguments hash) pairs, so a retry after --resume isn't asked about again
+        out = {"approved": sorted(map(list, self.policy.approved.copy()))}  # copy: the broker thread may add one
         out.update({f"model_{k}": getattr(self.model, k) for k in self.MODEL if hasattr(self.model, k)})
         if self.asset is not None and hasattr(self.model, "spent"):  # the marketplace model's spend in USD (listings)
             out["model_usd"] = self.model.spent / 10 ** self.asset[0] * self.asset[1]
         return out
 
     def restore(self, state: dict) -> None:
-        for k in self.POLICY:
-            if k in state:
-                setattr(self.policy, k, state[k])
         self.policy.approved = {tuple(x) for x in state.get("approved") or []}
         for k in self.MODEL:
             if f"model_{k}" in state and hasattr(self.model, k):

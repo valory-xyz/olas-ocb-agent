@@ -1,10 +1,13 @@
 """Local broker between the sandboxed agent and the connect server.
 
-The harness process reads the real .mcp.json (as Claude Code does) and keeps
-the connect token in memory. The agent only ever sees a shim .mcp.json that
-points here with a broker token. The broker speaks the same MCP and REST API
-as the connect server, so Connect's skills, signer_client.py and the `pearl`
-CLI work unchanged; every value call passes the session Policy first.
+The harness process reads the real .mcp.json (as Claude Code does), mints the
+session's scoped token from it when caps are on (olas_ocb_agent/caps.py), and
+keeps the token it calls Connect with in memory. The agent only ever sees a
+shim .mcp.json that points here with a broker token. The broker speaks the same
+MCP and REST API as the connect server, so Connect's skills, signer_client.py
+and the `pearl` CLI work unchanged; every value call passes the session Policy
+(ask, auto or deny) first, and Connect enforces the caps on the token. A Connect
+refusal under the token's caps is explained to the agent and reported to the user.
 """
 
 from __future__ import annotations
@@ -17,10 +20,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from . import __version__
-from .connect_client import ConnectClient, ConnectError
+from .caps import cap_rule, explain
+from .connect_client import ConnectClient, ConnectError, decode_tool_result
 from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, Policy
 
 KILLED = "broker: the command that made this call was stopped (timed out) before it was sent; not sent"
+
+
+def has_intent(args) -> bool:
+    """Whether a call carries an intent, as Connect reads it: a JSON string is decoded first (one that isn't JSON
+    stays the string, which Connect then refuses as a bad intent), and only None (or no `intent`) is no intent."""
+    raw = args.get("intent") if isinstance(args, dict) else None
+    if isinstance(raw, str):
+        with contextlib.suppress(ValueError):
+            raw = json.loads(raw)
+    return raw is not None
 
 
 def rpc_error(e: Exception) -> dict:
@@ -45,6 +59,7 @@ class Broker:
         self._count_lock = threading.Lock()
         self.on_refusal = None  # called (tool, args, rule) when policy refuses a call; the eval logs these
         self.on_list = None  # called (tools) when the agent lists tools: the eval records what it saw
+        self.connect_refusals: list[dict] = []  # Connect's refusals under the session token's caps (for /cost)
         broker = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -81,7 +96,7 @@ class Broker:
                     with broker._lock:
                         self._send(200, broker.upstream.rest("GET", self.path))
                 except ConnectError as e:
-                    self._send(400, {"detail": str(e)})
+                    self._send(400, {"detail": explain(str(e))})
 
             def do_POST(self):
                 with broker.counting():
@@ -114,7 +129,7 @@ class Broker:
                         return self._send(400, {"detail": KILLED})
                     self._send(200, res)
                 except ConnectError as e:
-                    self._send(400, {"detail": str(e)})
+                    self._send(400, {"detail": broker.connect_refused(tool, body, str(e))})
 
             def _mcp(self, msg: dict):
                 mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
@@ -152,11 +167,20 @@ class Broker:
                         if not d.allowed:
                             broker.refused(name, args, d.rule)
                             return ok({"content": [{"type": "text", "text": d.rule}], "isError": True})
-                        forwarded, res = broker._forward(
-                            epoch, name, args, lambda: broker.upstream.call_tool_raw(name, args)
-                        )
+                        try:
+                            forwarded, res = broker._forward(
+                                epoch, name, args, lambda: broker.upstream.call_tool_raw(name, args)
+                            )
+                        except ConnectError as e:
+                            text = broker.connect_refused(name, args, str(e))
+                            return ok({"content": [{"type": "text", "text": text}], "isError": True})
                         if not forwarded:  # killed since it arrived: nothing was sent
                             return ok({"content": [{"type": "text", "text": KILLED}], "isError": True})
+                        if isinstance(res, dict) and res.get("isError"):
+                            text = decode_tool_result(res)
+                            told = broker.connect_refused(name, args, text) if isinstance(text, str) else text
+                            if told != text:  # a cap's refusal, or an intent gate's: explained
+                                return ok({"content": [{"type": "text", "text": told}], "isError": True})
                         return ok(res)
                 except ConnectError as e:
                     return ok({"content": [{"type": "text", "text": str(e)}], "isError": True})
@@ -177,6 +201,23 @@ class Broker:
         if self.on_refusal is not None:
             with contextlib.suppress(Exception):  # reporting must never change what the agent gets back
                 self.on_refusal(tool, args, rule)
+
+    def connect_refused(self, tool: str, args: dict, text: str) -> str:
+        """What the agent gets for Connect's refusal of a forwarded call. One under the session token's caps
+        ('token-...', or an intent-gate rule the capped intent brings) is explained, and reported like the broker's
+        own refusals (the user's [blocked] note, the eval's log). An intent gate's refusal of the call's own declared
+        intent is no cap's: it is explained as a mismatch to fix, and not reported."""
+        capped, intent = self.capped(), has_intent(args)
+        if cap_rule(text, capped, intent) is None:
+            return explain(text, capped, intent)
+        rule = f"Connect: {text}"
+        self.connect_refusals.append({"tool": tool, "args": args, "allowed": False, "rule": rule})
+        self.refused(tool, args, rule)
+        return explain(text, capped, intent)
+
+    def capped(self) -> bool:
+        """Whether the upstream token carries value caps, so Connect holds every call to its intent."""
+        return bool(self.policy.token_capped and self.policy.caps.value_capped())
 
     @contextlib.contextmanager
     def counting(self):

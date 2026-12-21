@@ -16,6 +16,7 @@ import time
 import uuid
 from collections.abc import Callable
 
+from .caps import explain
 from .connect_client import ConnectClient, ConnectError
 
 
@@ -246,7 +247,7 @@ class MechModel:
                     f"model budget exhausted: the next call costs more than the "
                     f"{self.budget - self.spent} base units left ({e})"
                 ) from e
-            raise ModelError(f"mech model call failed: {e}") from e
+            raise ModelError(f"mech model call failed: {explain(str(e))}") from e  # e.g. the token's expiry
         self.spent += paid  # counted before parsing: a paid call is spent even if unreadable
         text = extract_mech_answer(res)
         if on_token:

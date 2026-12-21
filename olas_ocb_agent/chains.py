@@ -9,9 +9,9 @@
   every mech request names its mech.
 - **Chat mechs** are the ones Pearl Connect ships, one per chain: `mech:chat` with no address uses the session
   chain's.
-- **Prices are rough** and only make USD session caps comparable across chains. They're a stopgap,
-  to be replaced by caps that Connect enforces itself on scoped per-session tokens. A supported-chains list
-  published by Connect would replace this table.
+- **Prices are rough**: they show the approval prompt's amounts in USD and set the default native cap ($0.10 at the
+  priciest native coin among the wallet's chains; the caps themselves are Connect's, in base units). A
+  supported-chains list published by Connect would replace this table.
 """
 
 from __future__ import annotations
@@ -51,6 +51,12 @@ CHAT_MECHS: dict[str, str] = {
     "arbitrum": "0x1b20f98fa6c125B49269597063bBB0f0550Fa5b6",
     "celo": "0x8F73F6325279c02db659012304D3f30256A2DE1f",
     "ethereum": "0xE6Cd08295a2a99d63C983619a074BE80217C1429",
+}
+
+# ERC-20 addresses Connect books as a chain's native coin (as Connect's NATIVE_ERC20_FACES): a cap on one is the
+# "native" cap, so Connect refuses a grant that names both
+NATIVE_ERC20_FACES: dict[str, str] = {
+    "celo": "0x471ece3750da237f93b8e339c536989b8978a438",
 }
 
 # Tokens counted at $1 when a mech is paid in them (matched on the on-chain `symbol()`).

@@ -88,9 +88,9 @@ def test_broker_routes(connect_ws, mock):
         assert code == 400 and "signing is off" in body["detail"]
         assert _req(rt.broker.url, tok, "POST", {"jsonrpc": "2.0", "id": 1, "method": "ping"})[1]["result"] == {}
         assert "error" in _req(rt.broker.url, tok, "POST", {"jsonrpc": "2.0", "id": 2, "method": "nope"})[1]
-        rt.policy.caps.allow_sign_message = True
+        rt.policy.caps.allow_sign_message = True  # the broker lets it through; Connect refuses a value-capped token
         code, body = _req(base + "/sign-message", tok, "POST", {"digest": "0x00"})
-        assert code == 200 and body["signature"].startswith("0x")
+        assert code == 400 and "rule 'token-cap-sign'" in body["detail"] and "can't sign raw digests" in body["detail"]
         mock.stop()  # upstream gone: errors become refusals, not dropped connections
         assert _req(base + "/wallet", tok)[0] == 400
         assert _req(base + "/sign-message", tok, "POST", {"digest": "0x01"})[0] == 400
@@ -127,10 +127,9 @@ def test_broker_answers_a_malformed_body_with_a_json_rpc_error(path, body, code)
     import http.client
 
     from olas_ocb_agent.broker import Broker
-    from olas_ocb_agent.policy import Policy, SessionCaps
+    from olas_ocb_agent.policy import Policy
 
-    caps = SessionCaps(max_native_usd=None, max_value_calls=None)
-    b = Broker(_Up(), Policy(mode="auto", caps=caps, default_chain="gnosis")).start()
+    b = Broker(_Up(), Policy(mode="auto", default_chain="gnosis")).start()
     port = int(b.url.removesuffix("/mcp/").rsplit(":", 1)[1])
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
@@ -153,17 +152,54 @@ def test_broker_answers_a_malformed_body_with_a_json_rpc_error(path, body, code)
         b.stop()
 
 
-def test_an_approved_retry_after_a_resume_is_not_new_spend(connect_ws, mock):
-    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+def test_a_cap_refusal_in_a_tool_result_is_explained_and_reported():
+    """Connect may also answer a refused call as a tool error: one under the token's caps is explained and reported
+    (with an unknown 'token-' rule too); any other tool error passes through as it is."""
+    from olas_ocb_agent.broker import Broker
+    from olas_ocb_agent.policy import Policy
+
+    answers = iter(
+        [
+            "rule 'token-cap-per-tx': this token spends at most 5 of native per transaction",
+            "rule 'token-new-rule': something new",
+            "execution reverted",
+        ]
+    )
+
+    class Refusing(_Up):
+        def call_tool_raw(self, name, args):
+            return {"content": [{"type": "text", "text": next(answers)}], "isError": True}
+
+    b = Broker(Refusing(), Policy(mode="auto")).start()
+    seen = []
+    b.on_refusal = lambda tool, args, rule: seen.append(rule)
+    try:
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "safe_transaction"}}
+        texts = [_req(b.url, b.token, "POST", call)[1]["result"]["content"][0]["text"] for _ in range(3)]
+        assert "--max-native-per-tx" in texts[0] and "a session cap Connect enforces" in texts[0]
+        assert "the session token doesn't allow it" in texts[1]
+        assert texts[2] == "execution reverted"
+        assert [r.split(":")[0] for r in seen] == ["Connect", "Connect"] and len(b.connect_refusals) == 2
+    finally:
+        b.stop()
+
+
+def test_an_approved_retry_after_a_resume_is_not_asked_again(connect_ws, mock):
+    asked = []
+
+    def yes(summary):
+        asked.append(summary)
+        return True
+
+    rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=yes, sandbox="none")
     tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 10**15, "request_id": "r1"}
-    assert rt.policy.check("safe_transaction", tx).allowed
-    sid, spent = rt.agent.session.id, rt.policy.spent_native
+    assert rt.policy.check("safe_transaction", tx).allowed and len(asked) == 1
+    sid = rt.agent.session.id
     rt.close()  # a crash right after the approval
-    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", resume=sid)
-    assert rt.policy.check("safe_transaction", tx).allowed  # the same call retried: no new spend
-    assert rt.policy.value_calls == 1 and rt.policy.spent_native == spent
+    rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=yes, sandbox="none", resume=sid)
+    assert rt.policy.check("safe_transaction", tx).allowed and len(asked) == 1  # the same call retried: not asked
     assert rt.policy.check("safe_transaction", {**tx, "value": 2 * 10**15}).allowed  # same id, new arguments
-    assert rt.policy.value_calls == 2
+    assert len(asked) == 2
     rt.close()
 
 
@@ -214,7 +250,7 @@ def test_build_budget_conversion_resume_and_wallet_failure(connect_ws, mock, mon
     with pytest.raises(ValueError, match="payment asset"):  # no mech named: its asset can't be known
         build(connect_ws, model="mech:other", approval="auto", sandbox="none")
     sess = build(connect_ws, model=ScriptedModel(["hi"]), approval="auto", sandbox="none")
-    sess.policy.spent_mech, sess.policy.value_calls = 0.4, 3  # spend from the broker during the session
+    sess.policy.approved.add(("r1", "h"))  # a call the broker approved during the session
     sess.agent.model.spent = 7  # a model with its own budget
     sess.agent.send("x")
     sid = sess.agent.session.id
@@ -223,13 +259,22 @@ def test_build_budget_conversion_resume_and_wallet_failure(connect_ws, mock, mon
     m.spent = 0
     rt = build(connect_ws, model=m, approval="auto", sandbox="none", resume="last")
     assert rt.agent.session.id == sid
-    assert (rt.policy.spent_mech, rt.policy.value_calls, m.spent) == (0.4, 3, 7)  # caps continue
+    assert (rt.policy.approved, m.spent) == ({("r1", "h")}, 7)  # approvals and the model budget continue
     rt.close()
     with pytest.raises(FileNotFoundError):
         build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", resume="nope")
-    monkeypatch.setattr(ConnectClient, "rest", lambda *a, **k: (_ for _ in ()).throw(OSError("down")))
+    real = ConnectClient.rest
+
+    def no_wallet(self, method, path, payload=None):
+        if path == "/wallet":
+            raise OSError("down")
+        return real(self, method, path, payload)
+
+    monkeypatch.setattr(ConnectClient, "rest", no_wallet)
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
     assert rt.policy.default_chain is None
+    # no chains known: the default native cap is $0.10 at the table's priciest native coin (ETH at $3000)
+    assert rt.policy.caps.native_per_session == int(0.10 / 3000 * 10**18) and rt.policy.token_capped
     rt.close()
 
 
@@ -266,14 +311,15 @@ def test_runtime_reads_read_only_flags_from_connect(connect_ws, mock, monkeypatc
     rt.close()
 
 
-def test_broker_spend_is_saved_at_once_and_survives_a_crash(connect_ws, mock):
+def test_a_broker_approval_is_saved_at_once_and_survives_a_crash(connect_ws, mock):
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
-    tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 10**15}
+    tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 10**15, "request_id": "r9"}
     assert rt.policy.check("safe_transaction", tx).allowed  # mid-command, before any state event
+    assert rt.policy.check("safe_transaction", {**tx, "request_id": None}).allowed  # no id: nothing to save
     sid = rt.agent.session.id
     rt.close()  # the process "crashes" here: no command end, no model reply
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", resume=sid)
-    assert rt.policy.value_calls == 1 and rt.policy.spent_native > 0
+    assert [rid for rid, _ in rt.policy.approved] == ["r9"]
     rt.close()
 
 
@@ -336,7 +382,7 @@ def test_a_call_queued_behind_a_slow_send_is_not_sent_after_the_kill(route):
     import time
 
     from olas_ocb_agent.broker import KILLED, Broker
-    from olas_ocb_agent.policy import Policy, SessionCaps
+    from olas_ocb_agent.policy import Policy
 
     sent, started = [], threading.Event()
 
@@ -356,7 +402,7 @@ def test_a_call_queued_behind_a_slow_send_is_not_sent_after_the_kill(route):
             self._slow(body)
             return {"tx_hash": "0x1"}
 
-    policy = Policy(mode="auto", caps=SessionCaps(max_native_usd=None, max_value_calls=None), default_chain="gnosis")
+    policy = Policy(mode="auto", default_chain="gnosis")
     b = Broker(SlowUpstream(), policy).start()
     try:
         assert b.command_killed() == ""  # nothing being sent: no note
