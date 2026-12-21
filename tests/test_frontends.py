@@ -167,15 +167,28 @@ def test_extract_mech_answer_shapes():
         "```bash\nls\n```"
     )
     empty = {"delivery_results": {"r": {"result": {"content": ""}}}}
-    assert extract_mech_answer({**empty, "completion": "c"}) == "c" and extract_mech_answer(empty) == ""
+    assert extract_mech_answer({**empty, "completion": "c"}) == "c"
     assert extract_mech_answer({"completion": "only"}) == "only"
+    # no text at all (a reply cut off before it began): an error, never "" or "None" taken as the reply
+    cut = {"request_id": "1", "status": "ok", "response": {"schema_version": "2.0", "result": None, "tool": "chat"}}
+    for res in (
+        empty,
+        {"delivery_results": {"r": cut}},
+        {"delivery_results": {"r": cut}, "completion": None},
+        {"delivery_results": {"r": cut}, "completion": "  \n"},
+        {"delivery_results": {"r": {"result": " "}}},
+        {"delivery_results": {"r": None}},
+        {"request_id": "r", "delivered": True, "result": None},
+        {"completion": " "},
+    ):
+        with pytest.raises(ModelError, match=r"mech delivered (an empty result|no result)"):
+            extract_mech_answer(res)
     # garbage: never a crash, the unread payload as text
     assert extract_mech_answer({"delivery_results": {"r": {"result": {"other": 1}}}}) == '{"other": 1}'
     assert extract_mech_answer({"delivery_results": {"r": {"response": {"result": [1, 2]}}}}) == "[1, 2]"
     assert extract_mech_answer({"delivery_results": {"r": {"response": {"result": 3}}}}) == "3"
     assert extract_mech_answer({"delivery_results": {"r": {"status": "error"}}}) == '{"status": "error"}'
     assert extract_mech_answer({"delivery_results": {"r": "plain"}}) == "plain"
-    assert extract_mech_answer({"delivery_results": {"r": None}}) == "None"
 
 
 # ---- the pearl CLI ---------------------------------------------------------------------

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
@@ -42,12 +44,26 @@ def base_url_of(mcp_url: str) -> str:
     return url[: -len("/mcp")] if url.endswith("/mcp") else url
 
 
+def expired(expires_at: float | None, now: float) -> str | None:
+    """Connect's refusal of a token past its `expires_at` (unix seconds), worded as Connect words it, for a call
+    refused here instead of being sent; None while the token lives (or has no expiry)."""
+    if expires_at is None or now < expires_at:
+        return None
+    until = datetime.fromtimestamp(expires_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return f"rule 'token-expired': the session token expired at {until} (not sent to Connect)"
+
+
 class ConnectClient:
-    def __init__(self, mcp_url: str, token: str, timeout: float = 960.0):
+    clock = staticmethod(time.time)  # tests replace it
+
+    def __init__(self, mcp_url: str, token: str, timeout: float = 960.0, expires_at: float | None = None):
         self.mcp_url = mcp_url if mcp_url.endswith("/") else mcp_url + "/"
         self.base_url = base_url_of(mcp_url)
         self.token = token
         self.timeout = timeout
+        # the token's expiry, when the harness minted it: past it, calls are refused here, since Connect would only
+        # answer them with a bare 401, each counted toward its limit on failed authentications
+        self.expires_at = expires_at
         self.session_id: str | None = None
         self._next_id = 0
         self._initialized = False
@@ -68,6 +84,8 @@ class ConnectClient:
         return h
 
     def _http(self, url: str, payload: dict | None, method: str = "POST") -> tuple[int, dict, str]:
+        if refusal := expired(self.expires_at, self.clock()):
+            raise ConnectError(refusal)
         data = json.dumps(payload).encode() if payload is not None else None
         req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
         try:

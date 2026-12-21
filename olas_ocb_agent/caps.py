@@ -84,12 +84,24 @@ class SessionCaps:
         bounded = self.value_capped() or self.mech_per_request is not None or self.mech_per_session is not None
         return bool(self.enabled) and bounded
 
+    def token_caps(self) -> tuple[dict, dict]:
+        """(per tx, per session) ERC-20 caps as the token carries them. Connect reads an asset a cap dict leaves
+        out as 0, so when both dicts are sent, a token named in only one is unbounded (None) in the other. Native
+        needs no such step: a sent dict always names it."""
+        per_tx, per_session = dict(self.tokens_per_tx), dict(self.tokens_per_session)
+        if (self.native_per_tx is not None or per_tx) and (self.native_per_session is not None or per_session):
+            for named, other in ((per_tx, per_session), (per_session, per_tx)):
+                for token in named:
+                    other.setdefault(token, None)
+        return per_tx, per_session
+
     def grant(self, expires_at: int) -> dict:
         """The `POST /tokens` body for the agent's calls (resolved caps only)."""
         g: dict = {"scopes": ["read", "mech", "tx"], "expires_at": expires_at}
-        if (per_tx := _value_caps(self.native_per_tx, self.tokens_per_tx)) is not None:
+        tokens_per_tx, tokens_per_session = self.token_caps()
+        if (per_tx := _value_caps(self.native_per_tx, tokens_per_tx)) is not None:
             g["max_value_per_tx"] = per_tx
-        if (per_session := _value_caps(self.native_per_session, self.tokens_per_session)) is not None:
+        if (per_session := _value_caps(self.native_per_session, tokens_per_session)) is not None:
             g["max_value_per_session"] = per_session
         if self.mech_per_request is not None:
             g["max_mech_payment"] = self.mech_per_request
@@ -100,9 +112,10 @@ class SessionCaps:
         """The caps in one line, for the approval prompt and the start-up note."""
         sym = native_symbol(chain)
         out = []
+        tokens_per_tx, tokens_per_session = self.token_caps()
         for what, native, tokens in (
-            ("per tx", self.native_per_tx, self.tokens_per_tx),
-            ("per session", self.native_per_session, self.tokens_per_session),
+            ("per tx", self.native_per_tx, tokens_per_tx),
+            ("per session", self.native_per_session, tokens_per_session),
         ):
             if native is not None:
                 amount = native if native == AUTO else fmt_amount(native, 18, sym)  # AUTO: not resolved yet
@@ -161,6 +174,17 @@ def mint(client: ConnectClient, grant: dict) -> str:
     return token
 
 
+class SessionTokens(tuple):
+    """(agent token, model token or None), with `expires_at`: the unix second from which Connect refuses both."""
+
+    expires_at: int
+
+    def __new__(cls, agent: str, model: str | None, expires_at: int):
+        tokens = super().__new__(cls, (agent, model))
+        tokens.expires_at = expires_at
+        return tokens
+
+
 def session_tokens(
     client: ConnectClient,
     caps: SessionCaps,
@@ -168,8 +192,9 @@ def session_tokens(
     ttl: int = SESSION_TOKEN_TTL_S,
     now: float | None = None,
     sleep=time.sleep,
-):
-    """(agent token, model token or None), minted from the client's (root) token; None if caps are off.
+) -> SessionTokens | None:
+    """(agent token, model token or None) with their expiry, minted from the client's (root) token; None if caps
+    are off.
 
     Connect can't revoke a token, so a pair minted for `ttl` must not leave a long-lived orphan when its second mint
     fails: a pair is first minted for PROBE_TTL_S, and the long-lived pair only once both succeed. A mint that still
@@ -181,7 +206,7 @@ def session_tokens(
         return None
     t0 = now if now is not None else time.time()
 
-    def pair(life: int, start: float) -> list[str]:
+    def pair(life: int, start: float) -> tuple[list[str], int]:
         expires = int(start + life)
         grants = [caps.grant(expires)] + ([model_grant(expires)] if model_token else [])
         minted: list[str] = []
@@ -193,21 +218,21 @@ def session_tokens(
                     raise
                 until = datetime.fromtimestamp(expires, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                 raise RuntimeError(f"{e} (the session token minted before it stays live until {until})") from None
-        return minted
+        return minted, expires
 
     if not (model_token and ttl > PROBE_TTL_S):
-        minted = pair(ttl, t0)
+        minted, expires = pair(ttl, t0)
     else:
         pair(PROBE_TTL_S, t0)
         try:
-            minted = pair(ttl, t0)
+            minted, expires = pair(ttl, t0)
         except RuntimeError as e:
             if "rule 'token-limit'" not in str(e) or "minted before it" in str(e):
                 raise
             print(f"ocb-agent: waiting {PROBE_TTL_S + 1} s for Connect's token slots to free up…", file=sys.stderr)
             sleep(PROBE_TTL_S + 1)  # the short-lived pair's slots free up when it expires, then once more
-            minted = pair(ttl, t0 + PROBE_TTL_S + 1 if now is not None else time.time())
-    return minted[0], (minted[1] if model_token else None)
+            minted, expires = pair(ttl, t0 + PROBE_TTL_S + 1 if now is not None else time.time())
+    return SessionTokens(minted[0], minted[1] if model_token else None, expires)
 
 
 _RULE = re.compile(r"rule '(token-[a-z-]+)'")

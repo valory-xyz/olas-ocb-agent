@@ -760,7 +760,8 @@ def test_caps_on_mint_a_scoped_token_and_drop_the_root_one(connect_ws, mock):
     try:
         probe_agent, probe_model, agent, model = mock.minted  # a short-lived pair first: no long-lived orphan
         assert probe_agent["expires_at"] == probe_model["expires_at"] <= time.time() + PROBE_TTL_S
-        assert agent["scopes"] == ["read", "mech", "tx"] and agent["max_value_per_tx"] == {"native": 5}
+        assert agent["scopes"] == ["read", "mech", "tx"]
+        assert agent["max_value_per_tx"] == {"native": 5, USDC: 2**256 - 1}  # named per session only: no cap per tx
         assert agent["max_value_per_session"] == {"native": native, USDC: 7}
         assert (agent["max_mech_payment"], agent["max_mech_payment_per_session"]) == (3, 1_000_000)
         assert 3600 < agent["expires_at"] - time.time() <= 24 * 3600
@@ -1033,6 +1034,30 @@ def test_no_caps_and_a_cap_flag_are_exclusive(connect_ws, mock, monkeypatch, cap
     monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])}))
     args = ["--dir", str(connect_ws), "--sandbox", "none", "--approval", "auto", "--max-native-usd", "inf"]
     assert cli.main([*args, "--no-caps", "-p", "hi"]) == 0 and mock.minted == []
+    args = ["--dir", str(connect_ws), "--sandbox", "none", "--approval", "auto", "--max-mech-per-session", "inf"]
+    assert cli.main([*args, "--no-caps", "-p", "hi"]) == 0 and mock.minted == []  # 'inf' alone: no cap flag
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--max-mech-usd", "inf"],  # the deprecated flag
+        ["--max-mech-per-session", "inf"],  # and the replacement its warning names: the same
+        ["--max-native-usd", "inf"],
+        ["--max-native-per-session", "inf"],
+        ["--max-native-per-tx", "none", "--max-mech-payment", "inf"],
+        [f"--max-token-per-tx={USDC}=inf", f"--max-token-per-session={USDC}=none"],
+    ],
+)
+def test_a_cap_flag_set_to_inf_turns_nothing_on_in_ask(connect_ws, mock, monkeypatch, capsys, flags):
+    """Only a bounded cap flag turns caps on in ask mode: one set to inf or none, like the old USD flags' inf,
+    mints nothing, so --allow-sign-message still starts."""
+    real = cli.build
+    monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])}))
+    base = ["--dir", str(connect_ws), "--sandbox", "none", *flags]
+    assert cli.main([*base, "--allow-sign-message", "-p", "hi"]) == 0  # ask: the default
+    assert mock.minted == [] and "caps: off (each value call is approved by you" in capsys.readouterr().err
+    assert cli.main([*base, "--approval", "auto", "--no-caps", "-p", "hi"]) == 0 and mock.minted == []
 
 
 @pytest.mark.parametrize(

@@ -351,8 +351,10 @@ def session_caps(a: argparse.Namespace, warn) -> SessionCaps:
     passes it) still means no cap, with a warning; a USD amount is an error, since caps are now in base units.
     --max-value-calls is no longer counted (the per-session caps bound the total): a warning."""
     flags = (a.max_native_per_session, a.max_native_per_tx, a.max_mech_per_session, a.max_mech_payment)
-    # a cap flag given: caps on even in 'ask'. The old USD flags' 'inf' (no cap) turns nothing on
-    explicit = any(v is not UNSET for v in flags) or bool(a.max_token_per_session or a.max_token_per_tx)
+    tokens = (n for _, n in (*a.max_token_per_session, *a.max_token_per_tx))
+    # a cap flag with a bound turns caps on, even in 'ask'. 'inf' or 'none' (no cap) alone turns nothing on, as the
+    # old USD flags' 'inf' doesn't, so the deprecated flag and its replacement behave the same
+    explicit = any(v is not UNSET and v is not None for v in flags) or any(n is not None for n in tokens)
     if explicit and a.no_caps:
         raise ValueError("--no-caps can't be combined with a --max-* cap flag: drop one of them")
 
@@ -582,7 +584,8 @@ def main(argv=None) -> int:
     )
     caps = ap.add_argument_group(
         "session caps",
-        "On by default with --approval auto; with --approval ask only once a --max-* flag is given (each value call "
+        "On by default with --approval auto; with --approval ask only once a --max-* flag with a bound (not inf) is "
+        "given (each value call "
         "is approved by you), the defaults below then covering what isn't set; never with --approval deny. Connect "
         "enforces them on a scoped token the harness mints at start (POST /tokens); a Connect that can't mint one "
         "stops the start. Amounts are base units (wei for native coin); 'inf': no cap. Once any value cap is set: an "

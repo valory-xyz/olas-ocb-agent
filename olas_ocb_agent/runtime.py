@@ -20,7 +20,7 @@ from .broker import Broker
 from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
-from .model import LitellmModel, MechModel, import_litellm, parse_spec
+from .model import LitellmModel, MechModel, ModelError, import_litellm, parse_spec, probe_connect
 from .policy import CALL_DEADLINE_S, Policy, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
@@ -94,7 +94,9 @@ def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | No
         tool, _, mech = rest.partition("@")
         return MechModel(upstream, tool=tool, priority_mech=mech or None, budget=model_budget)
     if kind == "connect":
-        return LitellmModel.for_connect(rest, upstream.base_url, upstream.token, model_budget, price_payment)
+        return LitellmModel.for_connect(
+            rest, upstream.base_url, upstream.token, model_budget, price_payment, upstream.expires_at
+        )
     return LitellmModel.from_spec(rest)  # litellm:<model>[?tools=1&provider=<provider>&reasoning_effort=<level>]
 
 
@@ -193,7 +195,7 @@ def build(
             _, saved = Session(path).replay()
         except (ValueError, KeyError, TypeError) as e:
             raise ValueError(f"the session file {path} can't be replayed ({type(e).__name__}: {e})") from None
-    broker = upstream = shell = tokens = None
+    broker = upstream = shell = tokens = expires_at = boot = None
     budget = asset = None
     env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
     if ws.connect:
@@ -227,21 +229,27 @@ def build(
         # read-only tools as Connect declares them; best effort: the fallback list until it does
         with contextlib.suppress(Exception):
             policy.read_only = read_only_from(setup.list_tools()) or policy.read_only
+        if kind == "connect":  # Connect's boot id, and a Connect without the chat endpoint stops the start here
+            try:
+                boot = probe_connect(setup.base_url, root)
+            except ModelError as e:
+                raise ValueError(str(e)) from None
         # caps on: the session's tokens, minted from the root token, which is dropped here. Every check that can stop
         # the start runs before the mint (fail closed: a Connect that can't mint one stops the start before the
         # broker or the shim exist; Connect can't revoke a token). Caps off: the root token.
         tokens = session_tokens(setup, policy.caps, model_token=kind in NEEDS_CONNECT, ttl=token_ttl)
         policy.token_capped = tokens is not None
         agent_token, model_token = tokens or (root, root)
-        setup.token = agent_token  # the lookups above keep this client: from here on, the session token
+        expires_at = tokens.expires_at if tokens else None  # past it, calls are refused here, not sent
+        setup.token, setup.expires_at = agent_token, expires_at  # the lookups above keep this client: the session's
         del root
     minted_at = time.time()
     try:  # what can still fail after the mint (binding the broker, writing the shim) stops cleanly and says so
         if ws.connect:
             # the broker gets its own upstream session; the model client is separate so a long
             # mech model call never blocks the agent's own `pearl` calls
-            upstream = ConnectClient(url, model_token or agent_token)
-            broker = Broker(ConnectClient(url, agent_token), policy).start()
+            upstream = ConnectClient(url, model_token or agent_token, expires_at=expires_at)
+            broker = Broker(ConnectClient(url, agent_token, expires_at=expires_at), policy).start()
             ws.install_shim(broker.shim_mcp_json())
         # the shell may write its own directory only, not the workspace root that holds the brief and the skills (nor
         # rename it or add files to it, even when the root sits under a temp dir)
@@ -261,6 +269,7 @@ def build(
         system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
         if kind == "connect":  # bills in USD; an unbilled payment is priced as a mech: model's is
             m = make_model(model, upstream, model_budget, connect_pricer(policy))
+            m.boot, m.probed = boot, True
         else:
             m = make_model(model, upstream, budget)
         ledger = SpendLedger(policy, m, asset)

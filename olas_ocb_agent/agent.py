@@ -124,6 +124,9 @@ SUMMARY_HEAD = "[Summary of the earlier conversation]"
 
 SUMMARY_MAX = 8_000  # bytes: the summary is asked to stay under this, and cut to it if it doesn't
 SUMMARY_RETRY = 3  # model calls without a summary after one failed
+# the summary request is kept to this share of the history's target, so a model with a bounded reply (the chat mech's
+# 4,096 tokens, reasoning included) has room left to answer, not only to read
+SUMMARY_INPUT_SHARE = 0.5
 KEEP_OUTPUTS = 50  # saved command outputs kept in .ocb-agent/outputs (the newest)
 
 
@@ -405,7 +408,7 @@ class Agent:
             shell.run(f"cd {json.dumps(state['cwd'])}")
         return agent
 
-    def _query(self, messages: list[dict], on_token=None) -> tuple[dict, dict]:
+    def _query(self, messages: list[dict], on_token=None, ui: UI | None = None) -> tuple[dict, dict]:
         """A model call: (reply, timing). timing has `dur_s` (request sent to reply complete) and, once a token
         arrived, `ttft_s`. If the call fails after paying (a mech follow-up), its spend is
         saved before the error goes up, so `--resume` keeps it. Record-only fields (`dropped`) never reach the
@@ -432,6 +435,8 @@ class Agent:
         timing = {"dur_s": _secs(time.monotonic() - start)}
         if first:
             timing["ttft_s"] = _secs(first[0] - start)
+        if ui is not None and reply.get("notice"):  # what the model wants the user to know about this call
+            ui.on_info(f"[ocb-agent] {reply['notice']}")
         return reply, timing
 
     def _run(self, cmd: str) -> tuple[dict, dict]:
@@ -493,7 +498,7 @@ class Agent:
             if self.cost >= self.config.cost_limit:  # checked before each model call: no call starts past the limit
                 return self._stop(COST_LIMIT.format(limit=self.config.cost_limit, cost=self.cost), ui)
             self._check_send()
-            reply, timing = self._query(self.messages, on_token=ui.on_token)
+            reply, timing = self._query(self.messages, on_token=ui.on_token, ui=ui)
             self._count(reply)
             self._save_state()  # the call's spend, before anything else can fail
             text = reply["content"] or ""
@@ -587,21 +592,35 @@ class Agent:
         first, latest, k, covered = self._split(tail)
         if not covered:
             return
-        # the request is temporary: its messages are cut to their head and tail until it fits the target
-        middle, prompt = _flatten_tools(msgs[1:k]), {"role": "user", "content": SUMMARY_PROMPT}
-        target = self._limits()[1]
+        # the request is temporary, and kept to a share of the target so the model has room left to answer: the
+        # oldest command outputs it covers become stubs first, then its messages are cut to their head and tail
+        prompt, target = {"role": "user", "content": SUMMARY_PROMPT}, int(SUMMARY_INPUT_SHARE * self._limits()[1])
+        covered_msgs = list(msgs[1:k])
+        excess = size([msgs[0], *_flatten_tools(covered_msgs), prompt]) - target
+        for i, m in enumerate(covered_msgs):
+            if excess <= 0:
+                break
+            if is_observation(m) and not MASKED_RE.match(m["content"]):
+                covered_msgs[i] = mask(m)
+                excess -= size(m["content"]) - size(covered_msgs[i]["content"])
+        middle = _flatten_tools(covered_msgs)
         if size([msgs[0], *middle, prompt]) > target:
             bare = size([msgs[0], *({**m, "content": ""} for m in middle), prompt])
             keep = _share([size(m["content"]) - 2 for m in middle], target - bare)
             middle = [{**m, "content": cut_output(m["content"], keep, CUT_FOR_SUMMARY)} for m in middle]
         try:
-            reply, timing = self._query([msgs[0], *middle, prompt])
+            reply, timing = self._query([msgs[0], *middle, prompt], ui=ui)
         except Exception as e:  # noqa: BLE001 - a failed summary isn't fatal: the masked history goes on
             self._summary_after = self.n_calls + SUMMARY_RETRY  # not tried again at every step
             ui.on_info(f"[ocb-agent] the summary failed, going on without it: {e}")
             return
         self._count(reply)
         text = cut_output(ACTION_RE.sub("", reply["content"]).strip(), SUMMARY_MAX, "the summary, cut to its limit")
+        if not text or text == "None":  # a paid call with no summary in it: the history stays, as for an error
+            self._summary_after = self.n_calls + SUMMARY_RETRY
+            self._save_state()
+            ui.on_info("[ocb-agent] the summary failed, going on without it: the model returned no summary")
+            return
         self.messages = [
             msgs[0],
             *(msgs[i] for i in dict.fromkeys((first, latest)) if i is not None and i < k),
