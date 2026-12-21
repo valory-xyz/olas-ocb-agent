@@ -15,6 +15,7 @@ from mock_connect.server import LLM_MECH, MockConnect, MockState
 from olas_ocb_agent import cli
 from olas_ocb_agent import model as model_mod
 from olas_ocb_agent.agent import Agent, Session
+from olas_ocb_agent.chains import CHAT_MECHS
 from olas_ocb_agent.connect_client import ConnectClient
 from olas_ocb_agent.model import (
     CONNECT_BACKOFF_S,
@@ -26,7 +27,7 @@ from olas_ocb_agent.model import (
     ModelError,
     never_sent,
 )
-from olas_ocb_agent.runtime import build, check_spec, check_spend_unit, make_model, spend_unit
+from olas_ocb_agent.runtime import build, check_spec, check_spend_unit, connect_pricer, make_model, spend_unit
 
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")  # LiteLLM's bundled price map: no fetch at import
 
@@ -79,7 +80,7 @@ def test_connect_reply_is_cut_at_returncode_and_billed_from_usage_cost(base_mock
     assert out["usage"]["total_tokens"] > 0
     (req,) = base_mock.s.completion_requests
     assert req["key"] and "stop" not in req["body"] and req["body"]["model"] == "chat@base"
-    assert req["body"]["stream"] is True
+    assert not req["body"].get("stream")  # Connect streams only once it holds the answer: nothing to gain
 
 
 def test_xdai_on_gnosis_is_billed_in_usd(mock):
@@ -89,6 +90,23 @@ def test_xdai_on_gnosis_is_billed_in_usd(mock):
     price = mock.s.mechs[LLM_MECH]["price"] / 10**18
     assert out["content"] == "All done." and out["cost_source"] == "billed"
     assert out["cost"] == price and model.spent == price
+
+
+def test_connect_payment_is_priced_through_the_mechs_asset():
+    seen = []
+
+    def lookup(chain, mech):
+        seen.append((chain, mech))
+        return {"0xknown": (18, 2.0), "0xunpriced": (18, None)}.get(mech, (18 if chain == "gnosis" else 6, 1.0))
+
+    policy = types.SimpleNamespace(default_chain="base", mech_asset_lookup=lookup)
+    assert connect_pricer(policy, "gnosis")(10**15) == 0.001  # chat@<chain>: that chain's chat mech
+    assert seen[-1] == ("gnosis", CHAT_MECHS["gnosis"])
+    assert connect_pricer(policy, "")(1_000) == 0.001 and seen[-1] == ("base", CHAT_MECHS["base"])
+    assert connect_pricer(policy, "0xknown")(10**15) == 0.002 and seen[-1] == ("base", "0xknown")
+    assert connect_pricer(policy, "0xunpriced")(1) is None
+    assert connect_pricer(policy, "nochatmech")(1) is None  # no chat mech there: nothing to look up
+    assert connect_pricer(types.SimpleNamespace(default_chain="base"), "")(1) is None  # no lookup
 
 
 def test_the_model_budget_stops_calls(base_mock):
@@ -109,9 +127,34 @@ def test_an_unknown_cost_counts_as_the_rest_of_the_budget(base_mock):
     assert out["cost_source"] == "unknown" and out["cost"] == 0.05 and model.spent == 0.05  # never a silent $0
     with pytest.raises(ModelError, match="model budget exhausted"):
         model.query(MSGS)
-    unbudgeted = connect_model(base_mock)  # --model-budget none: nothing to count it against
-    out = unbudgeted.query(MSGS)
-    assert out["cost"] == 0.0 and out["cost_source"] == "unknown"
+    for none in (None, float("inf")):  # --model-budget none or inf: nothing to count it against
+        unbudgeted = connect_model(base_mock, budget=none)
+        out = unbudgeted.query(MSGS)
+        assert out["cost"] == 0.0 and out["cost_source"] == "unknown" and unbudgeted.spent == 0.0
+        assert unbudgeted.budget is None
+
+
+def test_a_priced_call_then_an_unknown_one_spends_exactly_the_budget(base_mock):
+    price = base_mock.s.mechs[LLM_MECH]["price"] / 10**6  # $0.001
+    model = connect_model(base_mock, budget=0.05)
+    assert model.query(MSGS)["cost"] == price
+    base_mock.s.completion_faults.append("possibly")
+    with pytest.raises(ModelError, match=r"counted as the rest of the model budget, \$0\.0490\)"):
+        model.query(MSGS)
+    assert model.spent == pytest.approx(0.05)
+
+
+def test_usage_cost_null_or_absent_prices_the_payment(base_mock):
+    base_mock.s.completion_cost = False
+    price = base_mock.s.mechs[LLM_MECH]["price"]
+    model = make_model("connect:chat@base", ConnectClient(base_mock.url, base_mock.token), 0.05, lambda n: n / 10**6)
+    out = model.query(MSGS)
+    assert out["cost_source"] == "priced" and out["cost"] == price / 10**6 and model.spent == price / 10**6
+    resp = types.SimpleNamespace(usage=types.SimpleNamespace(cost=None), connect={"payment": 2_000})
+    assert model._connect_cost(resp) == (0.002, "priced")  # a null `usage.cost` is no figure
+    unpriced = make_model("connect:chat@base", ConnectClient(base_mock.url, base_mock.token), 0.05, lambda n: None)
+    assert unpriced._connect_cost(resp) == (0.05, "unknown")
+    assert unpriced._connect_cost(types.SimpleNamespace(usage=None, connect="odd")) == (0.0, "unknown")
 
 
 def test_not_charged_refusals_are_retried_under_one_key(base_mock):
@@ -150,7 +193,7 @@ def test_possibly_charged_is_never_resent(base_mock, fault):
         model.query(MSGS)
     assert len(base_mock.s.completion_requests) == 1 and model.spent == 0.05
     base_mock.s.completion_faults.append(fault)
-    with pytest.raises(ModelError, match="not counted: the session has no model budget"):
+    with pytest.raises(ModelError, match="not counted: the session has no finite model budget"):
         connect_model(base_mock).query(MSGS)
 
 
@@ -204,8 +247,9 @@ def test_an_error_without_a_connect_body_or_a_refused_connection_may_have_been_p
 
     model = connect_model(base_mock)
     fake = types.SimpleNamespace(completion=fail, suppress_debug_info=False)
-    with pytest.raises(ModelError, match=r"Odd: something else .*not counted: the session has no model budget"):
+    with pytest.raises(ModelError, match=r"after 3 retries .*Odd: something else .*no finite model budget"):
         model._connect_completion(fake, MSGS, {})
+    assert model.slept == [CONNECT_BACKOFF_S, 2 * CONNECT_BACKOFF_S, 4 * CONNECT_BACKOFF_S]
 
 
 def test_mock_endpoint_dedups_keys_and_lists_models(base_mock):
@@ -251,7 +295,9 @@ def test_build_uses_the_model_token_with_caps_and_the_root_token_without(connect
         assert m.budget == 0.05 and rt.model_budget is None  # --model-budget, in USD as Connect bills it
         assert rt.agent.send("hi") == "All done."
         assert rt.agent.cost_sources == {"billed": 1} and m.spent > 0
-        assert "(model budget)" in cli.model_spend(rt)
+        assert cli.model_spend(rt) == (  # the figures: $0.001 of xDAI paid, of the $0.05 budget
+            "$0.0010 of $0.05 ($0.05 left) (model budget), $0.0010 of $2.00 ($2.00 left) (session cost limit)"
+        )
         snap = rt.agent.ledger.snapshot()
         assert snap["model_spent"] == m.spent  # saved, so --resume keeps spending it
         assert snap["model_unit"] == "USD" and snap["model_usd"] == m.spent  # and listed in USD
@@ -299,14 +345,32 @@ def test_a_litellm_session_in_between_keeps_the_model_spend(connect_ws, mock):
     assert later.model.spent == 7
 
 
-def test_a_failure_without_a_connect_body_counts_as_unknown(base_mock):
-    for fault in ("text500", "drop"):
-        base_mock.s.completion_faults.append(fault)
-        model = connect_model(base_mock, budget=0.05)
-        with pytest.raises(ModelError, match="may have been paid for: not resent; its cost is unknown, counted"):
-            model.query(MSGS)
-        assert model.spent == 0.05
-    assert len(base_mock.s.completion_requests) == 1  # the drop was paid; neither was resent
+def test_a_drop_after_payment_is_resent_under_its_key_and_replayed(base_mock):
+    base_mock.s.completion_faults.append("drop")  # paid, then the connection drops
+    model = connect_model(base_mock, budget=0.05)
+    out = model.query(MSGS)
+    price = base_mock.s.mechs[LLM_MECH]["price"] / 10**6
+    assert out["content"].startswith("THOUGHT") and out["cost"] == price and out["cost_source"] == "billed"
+    assert model.spent == price  # the real cost, once
+    keys = [r["key"] for r in base_mock.s.completion_requests]
+    assert len(keys) == 2 and len(set(keys)) == 1  # resent under the same key
+    assert [e["kind"] for e in base_mock.s.ledger].count("model_call") == 1  # the mech paid once
+
+
+def test_a_cut_answer_or_a_plain_text_500_is_resent_until_it_succeeds(base_mock):
+    base_mock.s.completion_faults += ["partial", "text500"]
+    model = connect_model(base_mock, budget=0.05)
+    assert model.query(MSGS)["cost_source"] == "billed"
+    assert model.slept == [CONNECT_BACKOFF_S, 2 * CONNECT_BACKOFF_S]
+    assert [e["kind"] for e in base_mock.s.ledger].count("model_call") == 1
+
+
+def test_transport_retries_running_out_count_as_unknown(base_mock):
+    base_mock.s.completion_faults += ["text500"] * (CONNECT_RETRIES + 1)
+    model = connect_model(base_mock, budget=0.05)
+    with pytest.raises(ModelError, match=r"after 3 retries under its Idempotency-Key.*counted as the rest"):
+        model.query(MSGS)
+    assert model.spent == 0.05
 
 
 def test_a_refused_connection_is_not_counted():
@@ -319,12 +383,27 @@ def test_a_refused_connection_is_not_counted():
     assert model.spent == 0.0
 
 
-def test_a_stream_broken_off_counts_as_unknown(base_mock):
-    base_mock.s.completion_faults.append("partial")
-    model = connect_model(base_mock, budget=0.05)
-    with pytest.raises(ModelError, match=r"failed mid-answer.*may have been paid for: not resent"):
-        model.query(MSGS)
-    assert model.spent == 0.05
+def test_a_refused_connection_after_a_transport_failure_may_have_been_paid():
+    request = __import__("httpx").Request("POST", "http://127.0.0.1:9")
+    calls = []
+
+    def completion(**kw):
+        import httpx
+        import openai
+
+        calls.append(kw["extra_headers"]["Idempotency-Key"])
+        if len(calls) == 1:
+            raise RuntimeError("dropped")  # an earlier attempt that may have reached Connect
+        try:
+            raise httpx.ConnectError("refused", request=request)
+        except httpx.ConnectError as refused:
+            raise openai.APIConnectionError(request=request) from refused
+
+    model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
+    model.sleep = lambda s: None
+    with pytest.raises(ModelError, match="it may have been paid for"):
+        model._connect_completion(types.SimpleNamespace(completion=completion), MSGS, {})
+    assert model.spent == 0.05 and len(set(calls)) == 1 and len(calls) == CONNECT_RETRIES + 1
 
 
 def test_in_flight_retries_running_out_count_as_unknown(base_mock):
@@ -352,15 +431,14 @@ def test_a_stream_error_of_another_litellm_model_is_raised_as_is(monkeypatch):
         LitellmModel("openai/x").query(MSGS)
 
 
-def _usage_chunk(cost):
-    return types.SimpleNamespace(choices=[], usage=types.SimpleNamespace(cost=cost))
+def _fake_litellm(completion):
+    return types.SimpleNamespace(completion=completion, exceptions=types.SimpleNamespace(BadRequestError=ValueError))
 
 
-def _fake_litellm(completion, builder=None):
+def _answer(text, cost):
+    message = types.SimpleNamespace(content=text)
     return types.SimpleNamespace(
-        completion=completion,
-        stream_chunk_builder=builder or (lambda chunks, messages: None),
-        exceptions=types.SimpleNamespace(BadRequestError=ValueError),
+        choices=[types.SimpleNamespace(message=message)], usage=types.SimpleNamespace(cost=cost)
     )
 
 
@@ -368,16 +446,34 @@ def test_ctrl_c_during_a_connect_call_counts_as_unknown(monkeypatch):
     def interrupted(**kw):
         raise KeyboardInterrupt
 
-    def interrupted_mid_answer(**kw):
-        yield _usage_chunk(None)
+    monkeypatch.setitem(sys.modules, "litellm", _fake_litellm(interrupted))
+    model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
+    with pytest.raises(KeyboardInterrupt) as e:
+        model.query(MSGS)
+    assert model.spent == 0.05 and e.value.model_cost == 0.05  # Connect pays the mech after the client hangs up
+
+
+def _refused(kind, code):
+    e = Exception(code)
+    e.response = types.SimpleNamespace(json=lambda: {"error": {"type": kind, "code": code}}, headers={})
+    return e
+
+
+def test_ctrl_c_between_attempts_counts_only_after_one_that_may_have_reached_connect():
+    def interrupt(seconds):
         raise KeyboardInterrupt
 
-    for completion in (interrupted, interrupted_mid_answer):
-        monkeypatch.setitem(sys.modules, "litellm", _fake_litellm(completion))
+    busy = _refused(model_mod.NOT_CHARGED, "completions-busy")  # sent nothing: nothing pending
+    for fault, counted in ((RuntimeError("dropped"), 0.05), (busy, 0.0)):
+
+        def completion(fault=fault, **kw):
+            raise fault
+
         model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
+        model.sleep = interrupt
         with pytest.raises(KeyboardInterrupt):
-            model.query(MSGS)
-        assert model.spent == 0.05  # Connect pays the mech after the client hangs up
+            model._connect_completion(types.SimpleNamespace(completion=completion), MSGS, {})
+        assert model.spent == counted
 
 
 def test_ctrl_c_during_a_mech_call_counts_the_cap():
@@ -407,15 +503,38 @@ def test_ctrl_c_during_a_model_call_saves_the_session(tmp_path):
     assert "n_calls" in state  # saved on the way out
 
 
-def test_a_billed_charge_is_counted_before_the_reply_is_built(monkeypatch):
-    def builder(chunks, messages):
-        raise RuntimeError("builder broke")
+def test_a_billed_charge_is_counted_before_the_reply_is_handled(monkeypatch):
+    def broken(text):
+        raise RuntimeError("display broke")
 
-    monkeypatch.setitem(sys.modules, "litellm", _fake_litellm(lambda **kw: iter([_usage_chunk(0.002)]), builder))
+    monkeypatch.setitem(sys.modules, "litellm", _fake_litellm(lambda **kw: _answer("hi", 0.002)))
     model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
-    with pytest.raises(RuntimeError, match="builder broke"):
-        model.query(MSGS)
+    with pytest.raises(RuntimeError, match="display broke"):
+        model.query(MSGS, on_token=broken)
     assert model.spent == 0.002
+    empty = types.SimpleNamespace(choices=[], usage=types.SimpleNamespace(cost=0.001))
+    monkeypatch.setitem(sys.modules, "litellm", _fake_litellm(lambda **kw: empty))
+    assert model.query(MSGS)["content"] == "" and model.spent == 0.003  # an answer without a choice: paid, empty
+
+
+def test_mech_not_sent_retries_running_out_say_nothing_was_paid(base_mock):
+    base_mock.s.completion_faults += ["not-sent"] * (CONNECT_RETRIES + 1)
+    model = connect_model(base_mock, budget=0.05)
+    with pytest.raises(ModelError) as e:
+        model.query(MSGS)
+    assert str(e.value).endswith("(the chat mech wasn't reached; nothing was paid: try again)")
+    assert model.spent == 0.0 and not hasattr(e.value, "model_cost")
+
+
+def test_an_unknown_call_is_in_the_session_totals(connect_ws, mock, tmp_path, capsys):
+    mock.s.llm_backend = lambda messages: "All done."
+    mock.s.completion_faults.append("possibly")  # paid, then the answer was lost: counted as unknown
+    args = ["--dir", str(connect_ws), "--model", "connect:chat@gnosis", "--approval", "auto", "--sandbox", "none"]
+    args += ["--sessions-dir", str(tmp_path / "sessions"), "--output", "json", "-p", "hi"]
+    assert cli.main(args) == 1
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out["error"] == "model" and out["model_calls"] == 1
+    assert out["cost_usd"] == 0.05 and out["cost_sources"] == {"unknown": 1}  # the totals agree with the budget
 
 
 def test_never_sent_needs_a_connection_error_raised_from_a_refused_connection():

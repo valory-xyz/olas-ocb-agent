@@ -399,22 +399,28 @@ class MockConnect:
                 if transport == "drop":  # paid, then the connection drops before any answer
                     self.close_connection = True
                     return None
-                if not body.get("stream"):
-                    return self._send(200, answer)
-                include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
-                data = b"".join(f"data: {json.dumps(c)}\n\n".encode() for c in completion_chunks(answer, include_usage))
-                data += b"data: [DONE]\n\n"
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                if transport == "partial":  # paid, then the stream breaks off: a body shorter than it said
-                    cut = data.index(b"\n\n") + 2
-                    self.send_header("Content-Length", str(len(data)))
+                streamed = bool(body.get("stream"))
+                if streamed:
+                    include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+                    chunks = completion_chunks(answer, include_usage)
+                    data = b"".join(f"data: {json.dumps(c)}\n\n".encode() for c in chunks) + b"data: [DONE]\n\n"
+                else:
+                    data = json.dumps(answer).encode()
+                if transport != "partial":
+                    if not streamed:
+                        return self._send(200, answer)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
-                    self.wfile.write(data[:cut])
-                    self.close_connection = True
+                    self.wfile.write(data)
                     return None
+                # paid, then the body breaks off: shorter than its Content-Length said
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream" if streamed else "application/json")
+                self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                self.wfile.write(data[: data.index(b"\n\n") + 2 if streamed else len(data) // 2])
+                self.close_connection = True
                 return None
 
             def _send_text(self, code, text):
@@ -1089,7 +1095,8 @@ class MockConnect:
             if seen != merged:
                 raise CompletionError(400, NOT_CHARGED, "idempotency-key-reused", "this key was used for another")
             return answer
-        fault = self.s.completion_faults.pop(0) if self.s.completion_faults else None
+        faults = self.s.completion_faults
+        fault = faults.pop(0) if faults and faults[0] not in TRANSPORT_FAULTS else None
         if fault is not None and COMPLETION_FAULTS[fault][1] == NOT_CHARGED:
             raise CompletionError(*COMPLETION_FAULTS[fault])
         args = {"prompt": prompt, "tool": "chat", "priority_mech": mech, "max_payment": self.s.profile.mech_amount(1)}

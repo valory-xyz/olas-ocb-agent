@@ -75,10 +75,11 @@ NEEDS_CONNECT = {  # the model kinds Connect pays for, and what to say without i
 }
 
 
-def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | None = None):
+def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | None = None, price_payment=None):
     """spec: 'mech:<tool>[@<mech address>]' | 'connect:chat[@<chain or mech address>]' | 'litellm:<model>' | a model
     instance. model_budget is in base units of the payment asset for a mech: model (build() converts from USD), in
-    USD for a connect: model (Connect bills it in USD).
+    USD for a connect: model (Connect bills it in USD). price_payment: a connect: model's `connect.payment` (base
+    units) in USD, for an answer without `usage.cost`.
 
     connect: is the chat mech through Connect's OpenAI-compatible endpoint (POST /v1/chat/completions), with the
     token the mech path uses: Connect's model id goes to LiteLLM as `openai/<id>`, at Connect's base URL + /v1."""
@@ -92,7 +93,7 @@ def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | No
         tool, _, mech = rest.partition("@")
         return MechModel(upstream, tool=tool, priority_mech=mech or None, budget=model_budget)
     if kind == "connect":
-        return LitellmModel.for_connect(rest, upstream.base_url, upstream.token, budget=model_budget)
+        return LitellmModel.for_connect(rest, upstream.base_url, upstream.token, model_budget, price_payment)
     return LitellmModel.from_spec(rest)  # litellm:<model>[?tools=1&provider=<provider>&reasoning_effort=<level>]
 
 
@@ -254,7 +255,10 @@ def build(
             shell.hold, shell.max_hold = broker.busy, CALL_DEADLINE_S
             shell.on_kill = broker.command_killed  # its calls not yet sent are refused
         system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
-        m = make_model(model, upstream, model_budget if kind == "connect" else budget)  # connect: bills in USD
+        if kind == "connect":  # bills in USD; an unbilled payment is priced as a mech: model's is
+            m = make_model(model, upstream, model_budget, connect_pricer(policy, model.partition("@")[2]))
+        else:
+            m = make_model(model, upstream, budget)
         ledger = SpendLedger(policy, m, asset)
         if path is not None:
             agent = Agent.resume(Session(path), m, shell, system, config, ledger=ledger)
@@ -360,6 +364,20 @@ class SpendLedger:
         for k in self.MODEL:
             if f"model_{k}" in state and hasattr(self.model, k):
                 setattr(self.model, k, state[f"model_{k}"])
+
+
+def connect_pricer(policy: Policy, target: str):
+    """A connect: model's `connect.payment` (base units) -> USD, through the mech's payment asset as a mech: model's
+    budget reads it; None where the asset or its price isn't known. `target`: the spec's chain or mech address."""
+    chain = target if target and not target.startswith("0x") else policy.default_chain
+    mech = target if target.startswith("0x") else CHAT_MECHS.get(chain)
+
+    def price(units: int) -> float | None:
+        lookup = getattr(policy, "mech_asset_lookup", None)
+        asset = lookup(chain, mech) if lookup and mech else None
+        return None if asset is None or asset[1] is None else units / 10 ** asset[0] * asset[1]
+
+    return price
 
 
 USD, BASE_UNITS = "USD", "base units"  # what a connect: and a mech: model's saved `model_spent` count
