@@ -310,6 +310,7 @@ class LitellmModel:
         budget: float | None = None,
         price_payment: Callable[[int, str, str], float | None] | None = None,
         expires_at: float | None = None,
+        boot: str | None = None,
     ) -> LitellmModel:
         """The chat mech through Connect's OpenAI-compatible endpoint: `model` is Connect's model id (`chat@<chain>`
         or `chat@<mech address>`), `base_url` Connect's (its REST routes' root), `token` the bearer token the mech
@@ -327,13 +328,14 @@ class LitellmModel:
         same way from its `payment` and its `connect` block's chain and mech.
 
         expires_at: the token's expiry (unix seconds), when the harness minted it: past it, calls are refused here
-        with Connect's `token-expired` rule, not sent. Connect's boot id is read once, with `GET /v1/models`, before
-        the first call (build() reads it before anything is minted, and refuses a Connect without the endpoint)."""
+        with Connect's `token-expired` rule, not sent.
+
+        boot: Connect's boot id before the first call, as `probe_connect` read it (build() reads it before anything
+        is minted, and refuses a Connect without the endpoint); then the last one seen, from every answer."""
         m = cls(f"openai/{model}", api_base=f"{base_url.rstrip('/')}/v1", api_key=token, num_retries=0, max_retries=0)
         finite = budget is not None and not math.isinf(budget)
         m.connect, m.budget, m.spent, m.price_payment = True, budget if finite else None, 0.0, price_payment
-        m.base_url, m.expires_at = base_url, expires_at
-        m.boot, m.probed = None, False  # Connect's last seen x-connect-boot-id, and whether /v1/models was read
+        m.expires_at, m.boot = expires_at, boot
         m.max_prompt_bytes, m.target_bytes, m.output_bytes, m.summary_input_share = (
             MechModel.max_prompt_bytes,
             MechModel.target_bytes,
@@ -436,10 +438,19 @@ class LitellmModel:
             return None
         return resp.status_code if url.startswith(self.kwargs["api_base"]) else None
 
+    def _price(self, units: int, chain: str, mech: str) -> float | None:
+        """A payment in USD, or None where it can't be priced (then counted as unknown)."""
+        if self.price_payment is None:
+            return None
+        try:
+            return self.price_payment(units, chain, mech)
+        except Exception:  # noqa: BLE001 - an unpriceable charge counts as unknown, never as unpaid
+            return None
+
     def _price_charge(self, refusal: ConnectRefusal) -> float | None:
         """A charged answer's payment in USD, counted into `spent`, on the chain and mech it names; None otherwise."""
         charge = refusal.charge()
-        priced = self.price_payment(*charge) if charge and self.price_payment else None
+        priced = self._price(*charge) if charge else None
         if priced is not None:
             self.spent += priced
         return priced
@@ -480,8 +491,8 @@ class LitellmModel:
         payment, chain, mech = block.get("payment"), block.get("chain"), block.get("mech")
         priced = None
         named = isinstance(chain, str) and isinstance(mech, str) and chain and mech
-        if self.price_payment and named and isinstance(payment, int) and not isinstance(payment, bool):
-            priced = self.price_payment(payment, chain, mech)
+        if named and isinstance(payment, int) and not isinstance(payment, bool):
+            priced = self._price(payment, chain, mech)
         if priced is not None:
             self.spent += priced
             return priced, "priced"
@@ -492,8 +503,6 @@ class LitellmModel:
             raise ModelError(f"Connect's model call failed: {explain(refusal)}")
         if self.budget is not None and self.spent >= self.budget:
             raise ModelError(f"model budget exhausted (${self.spent:.4f} of ${self.budget:.4f} spent)")
-        if not self.probed:  # Connect's boot id before the first call; refuses a Connect without the endpoint
-            self.boot, self.probed = probe_connect(self.base_url, self.kwargs["api_key"]), True
         resp = self._connect_completion(litellm, messages, dict(self.kwargs))  # no `stop`: the chat mech ignores it
         cost, source = self._connect_cost(resp)  # counted first: nothing below may lose a paid call's charge
         try:

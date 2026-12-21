@@ -14,7 +14,7 @@ from mock_connect.server import LLM_MECH, MockConnect, MockState
 
 from olas_ocb_agent import cli
 from olas_ocb_agent import model as model_mod
-from olas_ocb_agent.agent import Agent, Session
+from olas_ocb_agent.agent import UI, Agent, Session
 from olas_ocb_agent.connect_client import ConnectClient
 from olas_ocb_agent.model import (
     CONNECT_BACKOFF_S,
@@ -44,7 +44,9 @@ def base_mock():
 
 
 def connect_model(m, token=None, spec="connect:chat@base", budget=None):
-    model = make_model(spec, ConnectClient(m.url, token or m.token), budget)
+    """A connect: model as build() makes it: Connect's boot id read first."""
+    client = ConnectClient(m.url, token or m.token)
+    model = make_model(spec, client, budget, boot=model_mod.probe_connect(client.base_url, client.token))
     model.slept = []  # no waiting between retries; what it would have waited is recorded
     model.sleep = model.slept.append
     return model
@@ -395,13 +397,11 @@ def test_a_refused_connection_is_not_counted():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]  # closed once the block ends: nothing listens there
+    with pytest.raises(ModelError, match=r"Connect isn't reachable .*nothing was sent, nothing paid"):
+        model_mod.probe_connect(f"http://127.0.0.1:{port}", "t")  # refused at the boot-id read
     model = LitellmModel.for_connect("chat@base", f"http://127.0.0.1:{port}", "t", budget=0.05)
     with pytest.raises(ModelError, match=r"Connect isn't reachable .*nothing was sent, nothing paid"):
-        model.query(MSGS)  # refused at the boot-id read, before any completion
-    assert model.spent == 0.0 and not model.probed
-    model.probed = True  # Connect went away after the read: the completion itself is refused
-    with pytest.raises(ModelError, match=r"Connect isn't reachable .*nothing was sent, nothing paid"):
-        model.query(MSGS)
+        model.query(MSGS)  # Connect went away after the read: the completion itself is refused
     assert model.spent == 0.0
 
 
@@ -505,7 +505,6 @@ def test_ctrl_c_during_a_connect_call_counts_as_unknown(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "litellm", _fake_litellm(interrupted))
     model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
-    model.probed = True  # no Connect to read the boot id from
     with pytest.raises(KeyboardInterrupt) as e:
         model.query(MSGS)
     assert model.spent == 0.05 and e.value.model_cost == 0.05  # Connect pays the mech after the client hangs up
@@ -567,7 +566,6 @@ def test_a_billed_charge_is_counted_before_the_reply_is_handled(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "litellm", _fake_litellm(lambda **kw: _answer("hi", 0.002)))
     model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
-    model.probed = True  # no Connect to read the boot id from
     with pytest.raises(RuntimeError, match="display broke") as e:
         model.query(MSGS, on_token=broken)
     assert model.spent == 0.002 and (e.value.model_cost, e.value.model_cost_source) == (0.002, "billed")
@@ -689,11 +687,22 @@ def test_the_restart_notice_is_printed(base_mock):
     assert len(infos) == 1  # a plain call prints nothing
 
 
+def test_the_restart_notice_is_printed_in_a_turn(base_mock):
+    """A normal turn shows the notice too: send() hands its UI to the model call."""
+    base_mock.s.completion_faults += ["drop", "restart"]
+    base_mock.s.llm_backend = lambda messages: "All done, nothing to run."  # a final reply: the turn ends
+    infos = []
+    agent = Agent(model=connect_model(base_mock), shell=None, system_prompt="sys")
+    assert agent.send("hi", UI(on_info=infos.append)) == "All done, nothing to run."
+    assert f"[ocb-agent] {model_mod.RESTARTED_NOTICE}" in infos
+    assert agent.cost_sources.get("unknown") == 1
+
+
 def test_a_boot_id_learned_on_one_call_guards_the_next(base_mock):
     model = connect_model(base_mock, budget=0.05)
     assert model.query(MSGS)["cost_source"] == "billed"
     first = model.boot
-    assert first == base_mock.s.boot_id and model.probed
+    assert first == base_mock.s.boot_id
     base_mock.s.completion_faults += ["drop", "restart"]  # the next call: paid, dropped, Connect restarted
     assert model.query(MSGS)["cost_source"] == "unknown" and model.boot != first
 
@@ -719,25 +728,23 @@ def test_a_restart_before_a_dropped_first_attempt_is_counted_as_unknown(base_moc
     assert out["cost_source"] == "unknown" and model.spent == 0.05
 
 
-def test_the_model_reads_connects_boot_id_once_before_its_first_call(base_mock):
+def test_the_model_starts_from_the_boot_id_it_is_given(base_mock):
     model = connect_model(base_mock)
-    assert not model.probed and model.boot is None
+    assert model.boot == base_mock.s.boot_id  # read before the model was made, as build() does
     model.query(MSGS)
-    model.query(MSGS)
-    assert model.probed and model.boot == base_mock.s.boot_id
+    assert model.boot == base_mock.s.boot_id
+    assert LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t").boot is None  # none given
     base_mock.s.completion_boot_id = False  # an older Connect: no boot id to read, and nothing to compare
     old = connect_model(base_mock)
-    old.query(MSGS)
-    assert old.probed and old.boot is None
+    assert old.boot is None and old.query(MSGS)["cost_source"] == "billed" and old.boot is None
 
 
-def test_a_connect_without_the_chat_endpoint_is_refused_unpaid(base_mock):
-    """Its /v1/models answers 404: the first call stops there, with the hint, and nothing is sent or paid."""
+def test_a_connect_without_the_chat_endpoint_is_refused_at_the_boot_id_read(base_mock):
+    """Its /v1/models answers 404: refused there, with the hint, before any completion is sent or paid."""
     base_mock.s.completion_endpoint = False
-    model = connect_model(base_mock, budget=0.05)
     with pytest.raises(ModelError, match=r"HTTP 404: this Connect has no chat endpoint; upgrade Connect or use mech"):
-        model.query(MSGS)
-    assert model.spent == 0.0 and base_mock.s.completion_requests == [] and not model.probed
+        connect_model(base_mock, budget=0.05)
+    assert base_mock.s.completion_requests == []
 
 
 def test_build_refuses_a_connect_without_the_chat_endpoint_before_any_mint(connect_ws, mock):
@@ -750,7 +757,7 @@ def test_build_refuses_a_connect_without_the_chat_endpoint_before_any_mint(conne
 def test_build_reads_the_boot_id_before_the_mint(connect_ws, mock):
     rt = build(connect_ws, model="connect:chat@gnosis", approval="auto", sandbox="none")
     try:
-        assert rt.agent.model.probed and rt.agent.model.boot == mock.s.boot_id
+        assert rt.agent.model.boot == mock.s.boot_id
     finally:
         rt.close()
 
@@ -758,8 +765,7 @@ def test_build_reads_the_boot_id_before_the_mint(connect_ws, mock):
 def test_a_4xx_without_a_connect_body_is_unpaid_and_not_resent(base_mock):
     """A 404 with FastAPI's {"detail": ...} (a Connect without the endpoint, past the probe) is no answer of the
     endpoint: nothing was paid, it isn't resent, and the hint says what to do."""
-    model = connect_model(base_mock, budget=0.05)
-    model.probed = True  # as if /v1/models had been read from another Connect
+    model = connect_model(base_mock, budget=0.05)  # /v1/models read while the endpoint was there
     base_mock.s.completion_endpoint = False
     with pytest.raises(ModelError, match=r"HTTP 404: this Connect has no chat endpoint.*nothing was paid"):
         model.query(MSGS)
@@ -931,10 +937,39 @@ def test_charge_reading_edges():
     named = {"payment": 5, "connect": {"chain": "base", "mech": "0xm"}}
     assert refusal(model_mod.CHARGED, named).charge() == (5, "base", "0xm")
     assert refusal(model_mod.POSSIBLY_CHARGED, named).charge() is None  # no payment proven
-    for body in ({**named, "payment": True}, {**named, "payment": "5"}, {"payment": 5}, {**named, "connect": "x"}):
+    for body in (
+        {**named, "payment": True},
+        {**named, "payment": "5"},
+        {"payment": 5},
+        {**named, "connect": "x"},
+        {**named, "connect": {"mech": "0xm"}},  # no chain
+        {**named, "connect": {"chain": "base"}},  # no mech
+    ):
         assert refusal(model_mod.CHARGED, body).charge() is None
     model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=1.0)  # no pricer
     assert model._price_charge(refusal(model_mod.CHARGED, named)) is None and model.spent == 0.0
+
+
+def _raises(units, chain, mech):
+    raise TypeError("int() can't convert non-string with explicit base")  # an RPC that answered {"result": null}
+
+
+def test_a_charged_answer_a_pricer_cant_price_counts_as_unknown(base_mock):
+    """A pricer that raises leaves no paid 424 uncounted: the charge counts as unknown, and the agent counts it."""
+    base_mock.s.completion_faults.append("pending")
+    model = make_model("connect:chat@base", ConnectClient(base_mock.url, base_mock.token), 0.05, _raises)
+    agent = Agent(model=model, shell=None, system_prompt="sys")
+    with pytest.raises(ModelError, match=r"its cost is unknown, counted as the rest of the model budget") as e:
+        agent._query(MSGS)
+    assert model.spent == 0.05 and e.value.model_cost == 0.05
+    assert agent.n_calls == 1 and agent.cost_sources == {"unknown": 1}
+
+
+def test_an_answer_a_pricer_cant_price_counts_as_unknown(base_mock):
+    base_mock.s.completion_cost = False  # no usage.cost: the payment is priced, and the pricer raises
+    model = make_model("connect:chat@base", ConnectClient(base_mock.url, base_mock.token), 0.05, _raises)
+    out = model.query(MSGS)
+    assert out["cost_source"] == "unknown" and out["cost"] == 0.05 and model.spent == 0.05
 
 
 def test_a_blank_answer_is_an_error_with_its_cost_counted(base_mock):

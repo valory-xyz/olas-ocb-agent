@@ -3,7 +3,8 @@
 Whether a session is capped depends on who approves its value calls:
 
 - `--approval ask` (the default): the user approves each value call, so no token is minted unless the user passes a
-  cap flag (`--max-*`); the broker then calls Connect with the workspace token, as in earlier releases;
+  --max-* flag with a bound (`inf` or `none` alone turns nothing on); the broker then calls Connect with the workspace
+  token, as in earlier releases;
 - `--approval auto`: nobody approves, so caps are on by default (`--no-caps` turns them off);
 - `--approval deny`: nothing is sent, so nothing is minted.
 
@@ -19,7 +20,8 @@ broker calls Connect with that token only. Connect then refuses an over-cap call
   value, to its own target), no ERC-721/1155 position may leave the safe (`token-cap-positions`), and EOA sends are
   gated too;
 - mech payment caps per request and per session: one figure in base units of whatever asset each mech is paid in.
-  Connect draws each request's declared `max_payment` (and any prepaid top-up), not what the mech then charges;
+  Connect draws each request's declared `max_payment` (and any prepaid top-up) when it is sent; older Connects keep
+  that whole draw, newer ones refund it down to the charge the mech reports;
 - an expiry.
 
 Connect can't revoke a token, and it keeps at most 64 live tokens per parent (`token-limit`), so tokens are short
@@ -49,7 +51,8 @@ PROBE_TTL_S = 120  # the first, short-lived pair minted before a long-lived pair
 class SessionCaps:
     """What the session's token may spend, in base units; None = no cap. native_per_session may be AUTO.
 
-    enabled: True (a cap flag was given), False (--no-caps) or None (by approval mode: on in 'auto' only)."""
+    enabled: True (a --max-* flag with a bound was given), False (--no-caps) or None (by approval mode: on in 'auto'
+    only)."""
 
     native_per_tx: int | None = None
     native_per_session: int | str | None = AUTO

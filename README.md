@@ -106,9 +106,10 @@ ocb-agent --version
   `connect:` one, or the other way round, since they count spend in different units. Connect signs its own cap per
   request, so the last call may go past the budget by one call's price. Each call carries one `Idempotency-Key`,
   and every retry reuses it, so Connect answers a resent call from the one it has and pays once: a refusal Connect
-  says sent nothing (the mech not reached, every slot busy, the same key still running) and a failure with no
-  answer from Connect (a dropped connection, a timeout, a cut-off answer, a plain-text 5xx) are retried, 3 times at
-  most; a charged or possibly-charged answer is never resent (a charged one is priced from the payment it names).
+  says sent nothing (the mech not reached, every slot busy) and a failure with no answer from Connect (a dropped
+  connection, a timeout, a cut-off answer, a plain-text 5xx) are retried, 3 times at most; so is the same key still
+  running (`request-in-flight`), which may yet be paid: the resend under the same key gets that request's answer;
+  a charged or possibly-charged answer is never resent (a charged one is priced from the payment it names).
   Connect remembers a key in memory only, so once an attempt may have reached it, a sign that Connect restarted (a
   refused connection, or a changed `x-connect-boot-id`, read before the first call and kept across calls) stops
   the call, counted as unknown, since a resend there could pay again; a reply kept from a restarted Connect says

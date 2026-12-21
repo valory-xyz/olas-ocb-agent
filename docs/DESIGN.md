@@ -139,10 +139,10 @@ and the observation says so.
     a resent call again. Once an attempt may have reached Connect, two signs of a restart stop the call, counted as
     unknown: a refused connection (Connect went away; a refusal on the first attempt still means nothing was sent),
     and a response whose `x-connect-boot-id` (a random id fixed per Connect process) differs from the one known
-    before or during the call, whatever that response says. The model learns the boot id before its first call
-    (`GET /v1/models`; `build()` reads it before anything is minted; a 5xx or a timeout is tried once more after
-    1 s, any other failure stops the start, and a 404 or 405 does so at once with the hint above) and keeps the last one seen across calls, from every answer, successes included, so a
-    drop followed by a restart is caught. A boot id that changed between calls, with nothing pending, is only
+    before or during the call, whatever that response says. `build()` reads the boot id once, before anything is
+    minted (`GET /v1/models`; a 5xx or a timeout is tried once more after 1 s, any other failure stops the start,
+    and a 404 or 405 does so at once with the hint above), and hands it to the model, which keeps the last one seen
+    across calls, from every answer, successes included, so a drop followed by a restart is caught. A boot id that changed between calls, with nothing pending, is only
     remembered. A plain answer from the restarted Connect is kept, its cost counted as unknown (the earlier attempt
     may have been paid as well), and the user is told in one line. The rule is conservative: a Connect that
     restarted between calls, before a first attempt that then dropped, also counts that call as unknown, since the
@@ -284,8 +284,8 @@ and the observation says so.
 
 The policy sits in front of Connect's checks, never instead of them.
 - **Modes:** `ask` (the default: every value call shows a one-line summary of who is paid what, in the token's
-  units and USD, with the session's caps if any, and waits for y/N; caps off unless a cap flag is given), `auto`
-  (allowed; Connect holds it to the caps, on by default) and `deny` (no caps: nothing is sent).
+  units and USD, with the session's caps if any, and waits for y/N; caps off unless a --max-* flag with a bound is
+  given), `auto` (allowed; Connect holds it to the caps, on by default) and `deny` (no caps: nothing is sent).
 - **Nobody answering is not a no:** with no terminal to ask, at end of input (Ctrl-D), after the timeout, or after a
   Ctrl-C at the prompt, the call is refused by its own rule (`no-approver`, `input-closed`, `approval-timeout`,
   `approval-cancelled`), never as "the user declined". After Ctrl-C the prompt stops reading stdin before the REPL
@@ -347,7 +347,7 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 
 | Threat | A harness on Connect today | olas-ocb-agent |
 |---|---|---|
-| Injected text tells the agent to send funds | the model must refuse; the guardrail may block | the model must refuse; **plus** the broker asks (`ask`) or Connect caps the session token (`auto`, or `ask` with cap flags); plus the guardrail |
+| Injected text tells the agent to send funds | the model must refuse; the guardrail may block | the model must refuse; **plus** the broker asks (`ask`) or Connect caps the session token (`auto`, or `ask` with a --max-* flag with a bound); plus the guardrail |
 | The agent reads the token and calls the signer directly | possible from any script (`signer_client.py` does it by design) | blocked by the sandbox; the shim token reaches only the broker |
 | The agent reads key files | they're encrypted; the password isn't on disk for the agent | blocked by the sandbox as well |
 | A lost response, then a double spend | Connect's idempotency via `request_id` | the same, and the broker recognises the retry |

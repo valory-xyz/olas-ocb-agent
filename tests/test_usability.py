@@ -221,7 +221,7 @@ def test_help_shows_the_defaults_and_explains_approval_and_sandbox(monkeypatch, 
     flat = " ".join(out.split())  # a group's description wraps even at 400 columns
     assert "no ERC-721 or ERC-1155 position (a staked service NFT, a Uniswap v3 LP position)" in flat
     assert "(default: mech:chat," in out and "default: 0.05)" in out  # --model, --model-budget
-    assert "ask = prompt for each one (default; no session caps unless a --max-* flag is given)" in out
+    assert "ask = prompt for each one (default; no session caps unless a --max-* flag with a bound is given)" in out
     assert "auto = allow them within the session caps (on by default); deny = refuse them all" in out
     # what a value cap brings, and the caps' scope: one native figure, ERC-20s by address, mech across assets
     assert "undeclared outflows and EOA sends are refused by its intent gate" in flat
@@ -888,6 +888,8 @@ def test_a_failed_second_mint_leaves_only_a_short_lived_token(mock):
     mock.max_children = 64
     agent, model = session_tokens(c, SessionCaps(enabled=True).resolved(), model_token=True, ttl=60)
     assert len(mock.minted) == 3 and agent and model  # a pair no longer than the probe: minted once
+    single = session_tokens(c, SessionCaps(enabled=True).resolved(), model_token=False, ttl=60, now=2e10)
+    assert single.expires_at == int(2e10 + 60) and single[1] is None  # one token: its own expiry, as minted
     mock.max_live = len(mock.grants)
     with pytest.raises(RuntimeError, match="token-limit"):  # 1024 live tokens in all, the other limit
         session_tokens(c, SessionCaps(enabled=True).resolved(), model_token=False)
@@ -1029,7 +1031,7 @@ def test_no_caps_and_a_cap_flag_are_exclusive(connect_ws, mock, monkeypatch, cap
     """--no-caps with a --max-* flag is an error, not a silent win for either; the old 'inf' forms are no cap
     flags, so --no-caps with them still starts."""
     assert cli.main(["--dir", str(connect_ws), "--max-native-per-session", "5", "--no-caps", "-p", "hi"]) == 2
-    assert "--no-caps can't be combined with a --max-* cap flag" in capsys.readouterr().err
+    assert "--no-caps can't be combined with a --max-* flag with a bound" in capsys.readouterr().err
     real = cli.build
     monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": ScriptedModel(["DONE: ok"])}))
     args = ["--dir", str(connect_ws), "--sandbox", "none", "--approval", "auto", "--max-native-usd", "inf"]
@@ -1242,6 +1244,14 @@ def test_a_failed_token_lookup_is_tried_again(mock):
     assert look("gnosis", USDC) is None
     broken["gnosis"]["rpc"] = chains["gnosis"]["rpc"]  # the RPC is back: read now, not the cached failure
     assert look("gnosis", USDC) == (6, "USDC", 1.0)
+
+
+def test_a_null_rpc_result_is_an_unknown_token(monkeypatch):
+    """An RPC that answers {"result": null}: the token is unknown (None), not a TypeError up the pricer."""
+    from olas_ocb_agent import runtime
+
+    monkeypatch.setattr(runtime, "_eth_call", lambda rpc, to, data: None)
+    assert token_lookup({"gnosis": {"rpc": "http://rpc"}})("gnosis", USDC) is None
 
 
 def test_a_compaction_keeps_the_dropped_tail_on_the_record_only(tmp_path):

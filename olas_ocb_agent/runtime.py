@@ -76,11 +76,18 @@ NEEDS_CONNECT = {  # the model kinds Connect pays for, and what to say without i
 }
 
 
-def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | None = None, price_payment=None):
+def make_model(
+    spec: str,
+    upstream: ConnectClient | None,
+    model_budget: int | None = None,
+    price_payment=None,
+    boot: str | None = None,
+):
     """spec: 'mech:<tool>[@<mech address>]' | 'connect:chat[@<chain or mech address>]' | 'litellm:<model>' | a model
     instance. model_budget is in base units of the payment asset for a mech: model (build() converts from USD), in
     USD for a connect: model (Connect bills it in USD). price_payment: a connect: model's `connect.payment` (base
-    units) in USD, for an answer without `usage.cost`.
+    units) in USD, for an answer without `usage.cost`. boot: Connect's boot id for a connect: model, as
+    `probe_connect` read it before the mint.
 
     connect: is the chat mech through Connect's OpenAI-compatible endpoint (POST /v1/chat/completions), with the
     token the mech path uses: Connect's model id goes to LiteLLM as `openai/<id>`, at Connect's base URL + /v1."""
@@ -95,7 +102,7 @@ def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | No
         return MechModel(upstream, tool=tool, priority_mech=mech or None, budget=model_budget)
     if kind == "connect":
         return LitellmModel.for_connect(
-            rest, upstream.base_url, upstream.token, model_budget, price_payment, upstream.expires_at
+            rest, upstream.base_url, upstream.token, model_budget, price_payment, upstream.expires_at, boot
         )
     return LitellmModel.from_spec(rest)  # litellm:<model>[?tools=1&provider=<provider>&reasoning_effort=<level>]
 
@@ -268,8 +275,7 @@ def build(
             shell.on_kill = broker.command_killed  # its calls not yet sent are refused
         system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
         if kind == "connect":  # bills in USD; an unbilled payment is priced as a mech: model's is
-            m = make_model(model, upstream, model_budget, connect_pricer(policy))
-            m.boot, m.probed = boot, True
+            m = make_model(model, upstream, model_budget, connect_pricer(policy), boot)
         else:
             m = make_model(model, upstream, budget)
         ledger = SpendLedger(policy, m, asset)
@@ -464,7 +470,7 @@ def token_lookup(chains: dict):
         try:
             decimals = int(_eth_call(rpc, token, "0x313ce567"), 16)  # decimals()
             symbol = _decode_symbol(_eth_call(rpc, token, "0x95d89b41"))  # symbol()
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):  # TypeError: an RPC that answered {"result": null}
             return None
         return decimals, symbol, (1.0 if symbol.upper() in STABLE_SYMBOLS else None)
 
