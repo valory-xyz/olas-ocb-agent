@@ -57,6 +57,8 @@ def test_spec_maps_to_litellm_openai_at_connect(base_mock):
     assert model.kwargs["api_key"] == base_mock.token
     assert model.kwargs["num_retries"] == 0 and model.kwargs["max_retries"] == 0
     assert (model.max_prompt_bytes, model.target_bytes, model.output_bytes) == (100_000, 90_000, 12_000)
+    assert model.summary_input_share == 0.5  # the chat mech's bounded reply: its summary requests leave room
+    assert not hasattr(LitellmModel("openai/x"), "summary_input_share")  # a litellm: model keeps the whole target
     assert make_model("connect:chat", ConnectClient(base_mock.url, base_mock.token)).name == "openai/chat"
 
 
@@ -762,6 +764,99 @@ def test_a_4xx_without_a_connect_body_is_unpaid_and_not_resent(base_mock):
     with pytest.raises(ModelError, match=r"HTTP 404: this Connect has no chat endpoint.*nothing was paid"):
         model.query(MSGS)
     assert model.spent == 0.0 and model.slept == []
+
+
+def _bodiless(status):
+    """A LiteLLM error carrying a plain-text answer of `status` from Connect's own URL: no Connect error body."""
+    import httpx
+
+    request = httpx.Request("POST", "http://127.0.0.1:9/v1/chat/completions")
+    e = Exception(f"HTTP {status}")
+    e.response = httpx.Response(status, text="cut off", request=request)
+    return e
+
+
+@pytest.mark.parametrize("status", [408, 409, 424])
+def test_a_bodiless_408_409_or_424_may_follow_a_payment(status):
+    """A timeout, an in-flight request and a paid one keep their meaning without a Connect body: resent under the
+    same key (no Connect answer), and counted as unknown once the retries run out, never as unpaid."""
+    calls = []
+
+    def completion(**kw):
+        calls.append(kw["extra_headers"]["Idempotency-Key"])
+        if len(calls) == 1:
+            raise _bodiless(status)
+        return _answer("hi", 0.002)
+
+    model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
+    model.sleep = lambda s: None
+    resp = model._connect_completion(types.SimpleNamespace(completion=completion), MSGS, {})
+    assert resp.choices[0].message.content == "hi" and len(set(calls)) == 1 and len(calls) == 2  # resent, same key
+
+    def always(**kw):
+        raise _bodiless(status)
+
+    with pytest.raises(ModelError, match=r"after 3 retries .*it may have been paid for.*\$0\.0500"):
+        model._connect_completion(types.SimpleNamespace(completion=always), MSGS, {})
+    assert model.spent == 0.05
+
+
+def test_a_bodiless_400_is_unpaid():
+    def completion(**kw):
+        raise _bodiless(400)
+
+    model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
+    with pytest.raises(ModelError, match=r"HTTP 400: no answer of Connect's chat endpoint; nothing was paid"):
+        model._connect_completion(types.SimpleNamespace(completion=completion), MSGS, {})
+    assert model.spent == 0.0
+
+
+def test_a_transient_models_failure_is_tried_once_more(monkeypatch):
+    """GET /v1/models: a 5xx or a timeout is tried once more after a short wait; a second failure, or a 404 at
+    once, fails closed."""
+    import io
+    import urllib.error
+
+    def http_error(code):
+        return urllib.error.HTTPError("http://c/v1/models", code, "x", {}, io.BytesIO(b""))
+
+    class Ok:
+        def __init__(self):
+            self.headers = {"x-connect-boot-id": "b1"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def run(*answers):
+        queue, waits = list(answers), []
+
+        def urlopen(req, timeout):
+            a = queue.pop(0)
+            if isinstance(a, BaseException):
+                raise a
+            return a
+
+        monkeypatch.setattr(model_mod.urllib.request, "urlopen", urlopen)
+        try:
+            return model_mod.probe_connect("http://c", "t", sleep=waits.append), waits
+        finally:
+            assert queue == []
+
+    timeout = urllib.error.URLError(TimeoutError("timed out"))
+    assert run(http_error(503), Ok()) == ("b1", [model_mod.PROBE_RETRY_S])
+    assert run(timeout, Ok()) == ("b1", [model_mod.PROBE_RETRY_S])
+    assert run(TimeoutError("slow"), Ok())[0] == "b1"
+    with pytest.raises(ModelError, match="answered HTTP 502: nothing was sent"):
+        run(http_error(500), http_error(502))
+    with pytest.raises(ModelError, match="Connect isn't reachable"):
+        run(timeout, timeout)
+    with pytest.raises(ModelError, match="HTTP 404: this Connect has no chat endpoint"):
+        run(http_error(404))  # at once: no retry
+    with pytest.raises(ModelError, match="Connect isn't reachable"):
+        run(urllib.error.URLError(ConnectionRefusedError("refused")))  # refused: no retry
 
 
 def test_a_4xx_without_a_body_after_a_drop_counts_as_unknown(base_mock):

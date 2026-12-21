@@ -393,21 +393,39 @@ def test_an_empty_or_none_summary_is_a_failed_summary(summary):
 
 
 def test_the_summary_request_leaves_the_model_room_to_answer_oldest_outputs_first():
-    """The summary request is kept to SUMMARY_INPUT_SHARE of the target: the oldest command outputs it covers become
-    stubs first, and the newer ones stay whole when that is enough."""
-    from olas_ocb_agent.agent import SUMMARY_INPUT_SHARE
+    """A model with a bounded reply (the chat mech) keeps the summary request to its `summary_input_share` of the
+    target: the oldest command outputs it covers become stubs first, and the newer ones stay whole when that is
+    enough. A model without one (litellm:) keeps the whole target."""
+    share = MechModel.summary_input_share
+    assert share == 0.5
+
+    def history(a):
+        a._add({"role": "user", "content": "go"})
+        for i in range(7):
+            a._add({"role": "assistant", "content": f"```bash\ncmd {i}\n```"})
+            a._add(obs_msg(f"out {i} " + "x" * 11_000))
 
     m = Mech()
     a = Agent(model=MechModel(m, tool="chat"), shell=None, system_prompt="sys")
-    a._add({"role": "user", "content": "go"})
-    for i in range(7):
-        a._add({"role": "assistant", "content": f"```bash\ncmd {i}\n```"})
-        a._add(obs_msg(f"out {i} " + "x" * 11_000))
-    assert len(json.dumps(a.messages)) > SUMMARY_INPUT_SHARE * 90_000  # under the target, over the share
+    history(a)
+    assert len(json.dumps(a.messages)) > share * 90_000  # under the target, over the share
     a.compact()
     (req,) = m.prompts
-    assert len(json.dumps(req)) <= SUMMARY_INPUT_SHARE * 90_000 and a.n_compactions == 1
+    assert len(json.dumps(req)) <= share * 90_000 and a.n_compactions == 1
     outputs = [x["content"] for x in req if x["content"].startswith("<returncode>")]
     stubbed = [MASKED_RE.match(x) is not None for x in outputs]
     assert stubbed[0] and not stubbed[-1] and stubbed == sorted(stubbed, reverse=True)  # oldest first, newest whole
     assert not any(CUT_FOR_SUMMARY in x["content"] for x in req)  # stubs were enough: nothing cut
+
+    sent = []
+
+    class Unbounded(ScriptedModel):  # a litellm: model: no request cap, no share
+        def query(self, messages, on_token=None):
+            sent.append(messages)
+            return super().query(messages, on_token)
+
+    a = Agent(model=Unbounded(["SUMMARY: kept"]), shell=None, system_prompt="sys")
+    history(a)
+    a.compact()
+    (req,) = sent
+    assert not any(MASKED_RE.match(x["content"]) or CUT_FOR_SUMMARY in x["content"] for x in req)  # whole

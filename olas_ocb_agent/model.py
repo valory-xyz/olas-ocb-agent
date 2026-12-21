@@ -38,19 +38,35 @@ def boot_id(headers) -> str | None:
     return headers.get("x-connect-boot-id") if hasattr(headers, "get") else None
 
 
-def probe_connect(base_url: str, token: str, timeout: float = 30.0) -> str | None:
-    """Connect's boot id, from one `GET /v1/models` (None from a Connect that sends none). Nothing is paid. A
-    ModelError if Connect has no chat endpoint (404 or 405, with the hint) or can't be read."""
+PROBE_RETRY_S = 1.0  # the wait before the one retry of a `GET /v1/models` that met a 5xx or a timeout
+
+
+def _timed_out(e: OSError) -> bool:
+    return isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError)
+
+
+def probe_connect(base_url: str, token: str, timeout: float = 30.0, sleep=time.sleep) -> str | None:
+    """Connect's boot id, from `GET /v1/models` (None from a Connect that sends none). Nothing is paid. A 5xx or a
+    timeout is tried once more after PROBE_RETRY_S; then, or on any other failure, a ModelError (fail closed), with
+    the hint when Connect has no chat endpoint (404 or 405)."""
     url = f"{base_url.rstrip('/')}/v1/models"
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - Connect's own URL
-            return boot_id(resp.headers)
-    except urllib.error.HTTPError as e:
-        why = NO_CHAT_ENDPOINT if e.code in (404, 405) else "nothing was sent, nothing paid"
-        raise ModelError(f"Connect's GET /v1/models answered HTTP {e.code}: {why}") from None
-    except OSError as e:  # refused, reset, timed out
-        raise ModelError(f"Connect isn't reachable ({e}): nothing was sent, nothing paid") from None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - Connect's own URL
+                return boot_id(resp.headers)
+        except urllib.error.HTTPError as e:
+            if e.code >= 500 and not attempt:
+                sleep(PROBE_RETRY_S)
+                continue
+            why = NO_CHAT_ENDPOINT if e.code in (404, 405) else "nothing was sent, nothing paid"
+            raise ModelError(f"Connect's GET /v1/models answered HTTP {e.code}: {why}") from None
+        except OSError as e:  # refused, reset, timed out
+            if _timed_out(e) and not attempt:
+                sleep(PROBE_RETRY_S)
+                continue
+            raise ModelError(f"Connect isn't reachable ({e}): nothing was sent, nothing paid") from None
+    raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
 
 
 def with_cost(e: BaseException, cost: float) -> BaseException:
@@ -318,10 +334,11 @@ class LitellmModel:
         m.connect, m.budget, m.spent, m.price_payment = True, budget if finite else None, 0.0, price_payment
         m.base_url, m.expires_at = base_url, expires_at
         m.boot, m.probed = None, False  # Connect's last seen x-connect-boot-id, and whether /v1/models was read
-        m.max_prompt_bytes, m.target_bytes, m.output_bytes = (
+        m.max_prompt_bytes, m.target_bytes, m.output_bytes, m.summary_input_share = (
             MechModel.max_prompt_bytes,
             MechModel.target_bytes,
             MechModel.output_bytes,
+            MechModel.summary_input_share,
         )
         return m
 
@@ -573,6 +590,9 @@ class MechModel:
     max_prompt_bytes = 100_000  # a longer prompt is refused here, before it is paid for
     target_bytes = 90_000
     output_bytes = 12_000
+    # the summary request's share of target_bytes: the chat mech's reply is bounded (4,096 tokens, reasoning
+    # included), so a summary request near the limit can spend it all before answering
+    summary_input_share = 0.5
 
     def __init__(
         self,
@@ -627,11 +647,15 @@ class MechModel:
             if paid is not None:  # the request went out (paid) and only the follow-up failed: count it
                 self.spent += paid
             if "exceeds max_payment" in str(e) and self.budget is not None:
-                raise ModelError(
+                err = ModelError(
                     f"model budget exhausted: the next call costs more than the "
                     f"{self.budget - self.spent} base units left ({e})"
-                ) from e
-            raise ModelError(f"mech model call failed: {explain(str(e))}") from e  # e.g. the token's expiry
+                )
+            else:
+                err = ModelError(f"mech model call failed: {explain(str(e))}")  # e.g. the token's expiry
+            if paid is not None:  # paid (in `spent`, base units): the agent counts the call too
+                err.model_cost, err.model_cost_source = 0.0, None
+            raise err from e
         except BaseException:  # Ctrl-C once mech_request went out: Connect pays all the same; unread, the whole cap
             self.spent += (cap or 0) if paid is None else paid
             raise
@@ -680,8 +704,9 @@ def _message(item):
 def extract_mech_answer(res: dict) -> str:
     """The completion in a mech answer: mech_request's `delivery_results` (first delivery), mech_result's `result`,
     then Connect's own reading of it (top-level `completion`), which also renders native tool calls. A delivery with
-    no text (its result None, empty or blank, e.g. a reply cut off before it began) and no completion is a
-    ModelError, never an empty reply: the call was paid all the same, and MechModel has counted it."""
+    no text (its result None, empty or blank, e.g. a reply cut off before it began), no tool calls and no completion
+    is a ModelError, never an empty reply: the call was paid all the same, and MechModel has counted it. A blank
+    text beside tool calls, with no completion (an older Connect), is the delivery as JSON, as any unread one."""
     results = res.get("delivery_results") or ({"r": res["result"]} if "result" in res else {})
     completion = res.get("completion") if isinstance(res.get("completion"), str) else None
     if completion is not None and not completion.strip():
@@ -698,7 +723,8 @@ def extract_mech_answer(res: dict) -> str:
         return text
     if completion is not None:
         return completion
-    if message is None or isinstance(text, str):  # None, or a blank text
+    calls = isinstance(message, dict) and message.get("tool_calls")
+    if message is None or (isinstance(text, str) and not calls):  # None, or a blank text with no tool calls
         raise ModelError(f"mech delivered an empty result (paid, no text): {json.dumps(res)[:300]}")
     return json.dumps(message) if isinstance(message, (dict, list)) else str(message)
 

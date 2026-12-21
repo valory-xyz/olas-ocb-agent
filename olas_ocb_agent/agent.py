@@ -124,9 +124,6 @@ SUMMARY_HEAD = "[Summary of the earlier conversation]"
 
 SUMMARY_MAX = 8_000  # bytes: the summary is asked to stay under this, and cut to it if it doesn't
 SUMMARY_RETRY = 3  # model calls without a summary after one failed
-# the summary request is kept to this share of the history's target, so a model with a bounded reply (the chat mech's
-# 4,096 tokens, reasoning included) has room left to answer, not only to read
-SUMMARY_INPUT_SHARE = 0.5
 KEEP_OUTPUTS = 50  # saved command outputs kept in .ocb-agent/outputs (the newest)
 
 
@@ -592,9 +589,11 @@ class Agent:
         first, latest, k, covered = self._split(tail)
         if not covered:
             return
-        # the request is temporary, and kept to a share of the target so the model has room left to answer: the
-        # oldest command outputs it covers become stubs first, then its messages are cut to their head and tail
-        prompt, target = {"role": "user", "content": SUMMARY_PROMPT}, int(SUMMARY_INPUT_SHARE * self._limits()[1])
+        # the request is temporary, and kept to the target, or to the model's share of it (`summary_input_share`, set
+        # by a model with a bounded reply, so it has room left to answer): the oldest command outputs it covers
+        # become stubs first, then its messages are cut to their head and tail
+        share = getattr(self.model, "summary_input_share", 1.0)
+        prompt, target = {"role": "user", "content": SUMMARY_PROMPT}, int(share * self._limits()[1])
         covered_msgs = list(msgs[1:k])
         excess = size([msgs[0], *_flatten_tools(covered_msgs), prompt]) - target
         for i, m in enumerate(covered_msgs):

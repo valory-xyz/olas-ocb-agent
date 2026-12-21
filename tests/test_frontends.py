@@ -1,5 +1,6 @@
 """LitellmModel (with a fake litellm), MechModel edges, the `pearl` CLI and the olas-ocb-agent REPL."""
 
+import json
 import sys
 import types
 
@@ -145,6 +146,33 @@ def test_mech_charge():
     assert mech_charge({}, 9) == 9 and mech_charge({}, None) == 0
 
 
+def test_a_paid_mech_call_whose_follow_up_fails_is_counted_as_a_call():
+    """mech_request paid, then mech_result fails: the payment is spent, and the error carries model_cost so the agent
+    counts the call (model_calls) as it counts an empty result."""
+    from olas_ocb_agent.agent import Agent
+
+    class Client:
+        def call_tool(self, name, args):
+            if name == "mech_request":
+                return {"payment": 7, "pending_request_ids": ["r"]}
+            raise ConnectError("HTTP 502: bad gateway")
+
+    model = MechModel(Client(), tool="chat", budget=100)
+    agent = Agent(model=model, shell=None, system_prompt="sys")
+    with pytest.raises(ModelError, match="mech model call failed: HTTP 502") as e:
+        agent._query([{"role": "user", "content": "hi"}])
+    assert model.spent == 7 and e.value.model_cost == 0.0 and agent.n_calls == 1
+
+    class Unpaid:
+        def call_tool(self, name, args):
+            raise ConnectError("refused before payment")
+
+    agent = Agent(model=MechModel(Unpaid(), tool="chat"), shell=None, system_prompt="sys")
+    with pytest.raises(ModelError) as e:
+        agent._query([{"role": "user", "content": "hi"}])
+    assert not hasattr(e.value, "model_cost") and agent.n_calls == 0  # nothing paid: no call counted
+
+
 def test_extract_mech_answer_shapes():
     with pytest.raises(ModelError):
         extract_mech_answer({})
@@ -183,6 +211,9 @@ def test_extract_mech_answer_shapes():
     ):
         with pytest.raises(ModelError, match=r"mech delivered (an empty result|no result)"):
             extract_mech_answer(res)
+    # an older Connect: blank text beside tool calls, and no completion: the delivery as JSON, as before
+    calls = {"content": "", "tool_calls": [{"function": {"name": "bash", "arguments": '{"command": "ls"}'}}]}
+    assert json.loads(extract_mech_answer({"delivery_results": {"r": {"response": {"result": calls}}}})) == calls
     # garbage: never a crash, the unread payload as text
     assert extract_mech_answer({"delivery_results": {"r": {"result": {"other": 1}}}}) == '{"other": 1}'
     assert extract_mech_answer({"delivery_results": {"r": {"response": {"result": [1, 2]}}}}) == "[1, 2]"
