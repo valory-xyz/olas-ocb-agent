@@ -125,12 +125,18 @@ and the observation says so.
   - **Retries:** none by LiteLLM or the OpenAI client (`num_retries=0`, `max_retries=0`). Each logical call sends
     one `Idempotency-Key`, and the agent retries it (3 times at most, 2/4/8 s apart, the same key) only on a
     `connect_not_charged` refusal a retry may clear (`mech-not-sent`, `completions-busy`, `request-in-flight`) or
-    an `x-should-retry: true`. A `connect_charged` or `connect_possibly_charged` answer is never resent; it is
-    reported as a call that may have been paid, cost unknown.
+    an `x-should-retry: true`. The list holds whatever the header says, since an older Connect sends
+    `x-should-retry: false` on every not-charged refusal. A `connect_charged` or `connect_possibly_charged` answer is
+    never resent; it is reported as a call that may have been paid, cost unknown, counted as below.
   - **Stop:** the chat mech ignores `stop`, so none is sent and the reply is cut at `<returncode>` here, as `stop`
     would have cut it. The reply arrives as one chunk.
-  - **Cost:** Connect's `usage.cost` (USD, for a stablecoin-paid mech) is the billed cost, counted against the
-    session's cost limit as OpenRouter's is; without it the cost source is `unknown`, with no estimate.
+  - **Cost and budget:** the same `--model-budget` as `MechModel` (USD, default $0.05), spent by Connect's
+    `usage.cost` (USD, for a stablecoin- or xDAI-paid mech), the billed cost; calls stop once it is spent, and the
+    spend is saved in the session for `--resume`. A charge Connect didn't price (no `usage.cost`, or a possibly
+    paid failure) counts as the rest of the budget, as `MechModel` counts a charge it can't read as its whole cap,
+    with the cost source `unknown`. LiteLLM drops Connect's `connect.payment` from a streamed answer, so there is no
+    base-unit figure to fall back on. Connect signs its own per-request cap, so the last call may go past the budget
+    by one call's price. The cost also counts toward the session's cost limit.
   - **Limits:** the chat mech's 100,000-byte request limit and the 90,000 / 12,000 history budget, as `MechModel`.
   - **Refusals:** Connect's error codes map to the agent's explanations (a `token-*` rule through `caps.explain`, a
     `context_length_exceeded` as a context that doesn't fit, busy, funds, invalid-message and in-flight hints).

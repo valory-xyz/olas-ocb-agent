@@ -77,7 +77,8 @@ NEEDS_CONNECT = {  # the model kinds Connect pays for, and what to say without i
 
 def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | None = None):
     """spec: 'mech:<tool>[@<mech address>]' | 'connect:chat[@<chain or mech address>]' | 'litellm:<model>' | a model
-    instance. model_budget is in base units of the payment asset (build() converts from USD).
+    instance. model_budget is in base units of the payment asset for a mech: model (build() converts from USD), in
+    USD for a connect: model (Connect bills it in USD).
 
     connect: is the chat mech through Connect's OpenAI-compatible endpoint (POST /v1/chat/completions), with the
     token the mech path uses: Connect's model id goes to LiteLLM as `openai/<id>`, at Connect's base URL + /v1."""
@@ -91,7 +92,7 @@ def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | No
         tool, _, mech = rest.partition("@")
         return MechModel(upstream, tool=tool, priority_mech=mech or None, budget=model_budget)
     if kind == "connect":
-        return LitellmModel.for_connect(rest, upstream.base_url, upstream.token)
+        return LitellmModel.for_connect(rest, upstream.base_url, upstream.token, budget=model_budget)
     return LitellmModel.from_spec(rest)  # litellm:<model>[?tools=1&provider=<provider>&reasoning_effort=<level>]
 
 
@@ -251,7 +252,7 @@ def build(
             shell.hold, shell.max_hold = broker.busy, CALL_DEADLINE_S
             shell.on_kill = broker.command_killed  # its calls not yet sent are refused
         system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
-        m = make_model(model, upstream, budget)
+        m = make_model(model, upstream, model_budget if kind == "connect" else budget)  # connect: bills in USD
         ledger = SpendLedger(policy, m, asset)
         if path is not None:
             agent = Agent.resume(Session(path), m, shell, system, config, ledger=ledger)

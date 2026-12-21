@@ -97,8 +97,10 @@ ocb-agent --version
   after 0.1.27; see [valory-xyz/connect#140](https://github.com/valory-xyz/connect/pull/140)). Use it once your
   Connect serves that endpoint; until then keep the default `mech:chat`, which works with every Connect. It needs
   the `[litellm]` extra, and calls Connect at its own base URL + `/v1` with the token the mech path uses (with caps
-  on, the session's model token). Its spend is what Connect reports in `usage.cost` (a stablecoin-paid mech), counted
-  against `--cost-limit`; a mech paid in another asset reports none, and its calls count as cost unknown. Each call
+  on, the session's model token). It spends the same `--model-budget` as `mech:chat` (USD, default $0.05 a session):
+  what Connect bills in `usage.cost` (USD, for a stablecoin- or xDAI-paid mech). A call whose charge is unknown (no
+  `usage.cost`, or a failure that may have been paid) counts as the rest of the budget, never as $0. Connect signs
+  its own cap per request, so the last call may go past the budget by one call's price. Each call
   carries one `Idempotency-Key`, and only a refusal Connect says sent nothing (the mech not reached, every slot
   busy, the same key still running) is retried, under that key; a call that may have been paid is never resent.
 - **LiteLLM model options** go after `?`, joined by `&`: `tools=1` (native tool calling), `provider=<slug>` (pin one

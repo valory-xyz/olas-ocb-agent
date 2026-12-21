@@ -94,6 +94,8 @@ class MockState:
     completion_faults: list = field(default_factory=list)
     completion_keys: dict = field(default_factory=dict)  # (token, Idempotency-Key) -> (request hash, answer)
     completion_requests: list = field(default_factory=list)  # every request: {"key", "body"} (tests read it)
+    completion_cost: bool = True  # usage.cost in USD (stablecoins and xDAI); False: a charge Connect can't price
+    completion_legacy_retry: bool = False  # an older Connect: x-should-retry false on every not-charged refusal
 
     def __post_init__(self):
         p = chain_profile(self.chain)
@@ -196,8 +198,15 @@ class CompletionError(Exception):
     def body(self) -> dict:
         return {"error": {"message": self.message, "type": self.kind, "param": None, "code": self.code}}
 
-    def headers(self) -> dict:
-        return {"x-should-retry": "false"} if self.kind in (NOT_CHARGED, CHARGED, POSSIBLY_CHARGED) else {}
+    def headers(self, legacy: bool = False) -> dict:
+        """`x-should-retry`: true on the refusals a retry may clear; false on every other Connect type. A legacy
+        Connect sends false on every one of them."""
+        if self.kind not in (NOT_CHARGED, CHARGED, POSSIBLY_CHARGED):
+            return {}
+        return {"x-should-retry": "true" if self.code in RETRY_CODES and not legacy else "false"}
+
+
+RETRY_CODES = ("completions-busy", "mech-not-sent", "request-in-flight")
 
 
 class Timeoutish(Exception):
@@ -379,7 +388,7 @@ class MockConnect:
                     with mock.lock:
                         answer = mock.chat_completion(self.tok, body, self.headers.get("Idempotency-Key"))
                 except CompletionError as e:
-                    return self._send(e.status, e.body(), e.headers())
+                    return self._send(e.status, e.body(), e.headers(mock.s.completion_legacy_retry))
                 if not body.get("stream"):
                     return self._send(200, answer)
                 self.send_response(200)
@@ -1073,7 +1082,7 @@ class MockConnect:
         text = out["delivery_results"][out["request_ids"][0]]["response"]["result"]
         usage = {"prompt_tokens": len(prompt) // 4, "completion_tokens": len(text) // 4}
         usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
-        if not self.s.profile.mech_native:  # a stablecoin charge, in USD, as OpenRouter reports it
+        if self.s.completion_cost:  # the charge in USD, as OpenRouter reports it: USDC, or Gnosis's xDAI at $1
             usage["cost"] = out["payment"] / 10**self.s.profile.mech_dec
         answer = {
             "id": f"chatcmpl-{key or secrets.token_hex(8)}",

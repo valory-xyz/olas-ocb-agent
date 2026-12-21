@@ -107,6 +107,7 @@ class ConnectRefusal:
 
     def __init__(self, kind: str, code: str, message: str, should_retry: str | None):
         self.kind, self.code, self.message, self.should_retry = kind, code, message, should_retry
+        self.counted = "not counted"  # how a possibly paid call was counted against the model budget
 
     @classmethod
     def of(cls, e: BaseException) -> ConnectRefusal | None:
@@ -123,8 +124,8 @@ class ConnectRefusal:
         return cls(*fields, headers.get("x-should-retry"))
 
     def retryable(self) -> bool:
-        """Never after a paid or possibly paid answer; a not-charged refusal a retry may clear, or the server's
-        `x-should-retry: true`."""
+        """Never after a paid or possibly paid answer; a not-charged refusal a retry may clear (whatever the header
+        says: an older Connect sends `x-should-retry: false` on every one), or the server's `x-should-retry: true`."""
         if self.kind in (CHARGED, POSSIBLY_CHARGED):
             return False
         return (self.kind == NOT_CHARGED and self.code in CONNECT_RETRYABLE) or self.should_retry == "true"
@@ -136,7 +137,7 @@ class ConnectRefusal:
         if self.kind in (CHARGED, POSSIBLY_CHARGED):
             return ModelError(
                 f"Connect's model call failed: {self.message} (it may have been paid for: not resent; its cost is "
-                "unknown, so it isn't counted)"
+                f"unknown, {self.counted})"
             )
         text = self.message
         if self.code.startswith("token-") and "rule '" not in text:  # read by caps.explain, as Connect's refusals
@@ -189,13 +190,19 @@ class LitellmModel:
         return cls(name, tools=bool(opts.get("tools")), provider=opts.get("provider"), **extra)
 
     @classmethod
-    def for_connect(cls, model: str, base_url: str, token: str) -> LitellmModel:
+    def for_connect(cls, model: str, base_url: str, token: str, budget: float | None = None) -> LitellmModel:
         """The chat mech through Connect's OpenAI-compatible endpoint: `model` is Connect's model id (`chat@<chain>`
         or `chat@<mech address>`), `base_url` Connect's (its REST routes' root), `token` the bearer token the mech
         path uses. No retries by LiteLLM or the OpenAI client: query retries only what Connect says sent nothing,
-        under one Idempotency-Key. The chat mech's 100,000-byte request limit holds here too."""
+        under one Idempotency-Key. The chat mech's 100,000-byte request limit holds here too.
+
+        budget: the session's model budget in USD (--model-budget, as for mech:chat), spent by what Connect bills
+        (`usage.cost`). A call whose charge is unknown (no `usage.cost`, or a possibly paid failure) counts as the
+        rest of the budget, as MechModel counts a charge it can't read as the whole cap: LiteLLM drops Connect's
+        `connect.payment` from a streamed answer, so there is nothing else to count. Connect signs its own cap per
+        request, so the last call may go past the budget by one call's price."""
         m = cls(f"openai/{model}", api_base=f"{base_url.rstrip('/')}/v1", api_key=token, num_retries=0, max_retries=0)
-        m.connect = True
+        m.connect, m.budget, m.spent = True, budget, 0.0
         m.max_prompt_bytes, m.target_bytes, m.output_bytes = (
             MechModel.max_prompt_bytes,
             MechModel.target_bytes,
@@ -220,9 +227,19 @@ class LitellmModel:
                 if refusal is None:
                     raise
                 if attempt == CONNECT_RETRIES or not refusal.retryable():
+                    if refusal.kind in (CHARGED, POSSIBLY_CHARGED):
+                        refusal.counted = self._count_unknown()
                     raise refusal.error() from e
                 self.sleep(CONNECT_BACKOFF_S * 2**attempt)
         raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
+
+    def _count_unknown(self) -> str:
+        """Count a Connect call whose charge is unknown: the rest of the model budget. Says how it was counted."""
+        if self.budget is None:
+            return "not counted: the session has no model budget"
+        left = max(self.budget - self.spent, 0.0)
+        self.spent += left
+        return f"counted as the rest of the model budget, ${left:.4f}"
 
     def query(self, messages: list[dict], on_token: Callable[[str], None] | None = None) -> dict:
         litellm = import_litellm()
@@ -232,6 +249,8 @@ class LitellmModel:
         if self.tools:
             kwargs.update(tools=[BASH_TOOL], tool_choice="auto")
         if self.connect:
+            if self.budget is not None and self.spent >= self.budget:
+                raise ModelError(f"model budget exhausted (${self.spent:.4f} of ${self.budget:.4f} spent)")
             kwargs.pop("stop")  # the chat mech ignores it: the reply is cut below instead
             resp = self._connect_completion(litellm, messages, kwargs)
         else:
@@ -255,8 +274,12 @@ class LitellmModel:
                 on_token(text)  # one chunk, as the chat mech answers
         full = litellm.stream_chunk_builder(chunks, messages=messages)
         cost, source = billed_cost(chunks), "billed"
-        if cost is None and self.connect:  # no `usage.cost`: the mech's asset isn't a stablecoin
-            cost, source = 0.0, "unknown"
+        if self.connect and cost is not None:
+            self.spent += cost
+        elif self.connect:  # no `usage.cost`: a charge Connect didn't price in USD
+            before = self.spent
+            self._count_unknown()
+            cost, source = self.spent - before, "unknown"
         elif cost is None:  # no provider charge in the stream: estimate from tokens and the registered price
             source = "estimate"
             try:

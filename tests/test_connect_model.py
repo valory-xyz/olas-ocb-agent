@@ -10,6 +10,7 @@ import urllib.request
 import pytest
 from mock_connect.server import LLM_MECH, MockConnect, MockState
 
+from olas_ocb_agent import cli
 from olas_ocb_agent import model as model_mod
 from olas_ocb_agent.connect_client import ConnectClient
 from olas_ocb_agent.model import (
@@ -38,8 +39,8 @@ def base_mock():
     m.stop()
 
 
-def connect_model(m, token=None, spec="connect:chat@base"):
-    model = make_model(spec, ConnectClient(m.url, token or m.token))
+def connect_model(m, token=None, spec="connect:chat@base", budget=None):
+    model = make_model(spec, ConnectClient(m.url, token or m.token), budget)
     model.slept = []  # no waiting between retries; what it would have waited is recorded
     model.sleep = model.slept.append
     return model
@@ -77,10 +78,36 @@ def test_connect_reply_is_cut_at_returncode_and_billed_from_usage_cost(base_mock
     assert req["body"]["stream"] is True
 
 
-def test_connect_without_usage_cost_is_cost_unknown(mock):
-    mock.s.llm_backend = lambda messages: "All done."  # Gnosis: the chat mech is paid in xDAI, no `usage.cost`
-    out = connect_model(mock, spec="connect:chat@gnosis").query(MSGS)
-    assert out["content"] == "All done." and out["cost"] == 0.0 and out["cost_source"] == "unknown"
+def test_xdai_on_gnosis_is_billed_in_usd(mock):
+    mock.s.llm_backend = lambda messages: "All done."  # Gnosis: the chat mech is paid in xDAI, priced at $1
+    model = connect_model(mock, spec="connect:chat@gnosis", budget=0.05)
+    out = model.query(MSGS)
+    price = mock.s.mechs[LLM_MECH]["price"] / 10**18
+    assert out["content"] == "All done." and out["cost_source"] == "billed"
+    assert out["cost"] == price and model.spent == price
+
+
+def test_the_model_budget_stops_calls(base_mock):
+    price = base_mock.s.mechs[LLM_MECH]["price"] / 10**6
+    model = connect_model(base_mock, budget=1.5 * price)
+    model.query(MSGS)
+    model.query(MSGS)  # under the budget before it: sent, and it goes past by one call's price
+    assert model.spent == pytest.approx(2 * price)
+    with pytest.raises(ModelError, match="model budget exhausted"):
+        model.query(MSGS)
+    assert len(base_mock.s.completion_requests) == 2  # the third was never sent
+
+
+def test_an_unknown_cost_counts_as_the_rest_of_the_budget(base_mock):
+    base_mock.s.completion_cost = False  # a charge Connect can't price in USD: no `usage.cost`
+    model = connect_model(base_mock, budget=0.05)
+    out = model.query(MSGS)
+    assert out["cost_source"] == "unknown" and out["cost"] == 0.05 and model.spent == 0.05  # never a silent $0
+    with pytest.raises(ModelError, match="model budget exhausted"):
+        model.query(MSGS)
+    unbudgeted = connect_model(base_mock)  # --model-budget none: nothing to count it against
+    out = unbudgeted.query(MSGS)
+    assert out["cost"] == 0.0 and out["cost_source"] == "unknown"
 
 
 def test_not_charged_refusals_are_retried_under_one_key(base_mock):
@@ -94,6 +121,13 @@ def test_not_charged_refusals_are_retried_under_one_key(base_mock):
     assert base_mock.s.completion_requests[-1]["key"] != keys[0]
 
 
+def test_an_older_connects_retry_false_is_still_retried_per_the_list(base_mock):
+    base_mock.s.completion_legacy_retry = True  # x-should-retry: false on busy, not-sent and in-flight too
+    base_mock.s.completion_faults += ["busy", "not-sent", "in-flight"]
+    assert connect_model(base_mock).query(MSGS)["content"].startswith("THOUGHT")
+    assert len(base_mock.s.completion_requests) == 4
+
+
 def test_retries_are_bounded(base_mock):
     base_mock.s.completion_faults += ["busy"] * (CONNECT_RETRIES + 1)
     with pytest.raises(ModelError, match="already waiting on a mech") as e:
@@ -105,9 +139,15 @@ def test_retries_are_bounded(base_mock):
 @pytest.mark.parametrize("fault", ["possibly", "pending"])
 def test_possibly_charged_is_never_resent(base_mock, fault):
     base_mock.s.completion_faults.append(fault)
-    with pytest.raises(ModelError, match="may have been paid for: not resent; its cost is unknown"):
+    model = connect_model(base_mock, budget=0.05)
+    with pytest.raises(
+        ModelError, match=r"may have been paid for: not resent; its cost is unknown, counted as the rest"
+    ):
+        model.query(MSGS)
+    assert len(base_mock.s.completion_requests) == 1 and model.spent == 0.05
+    base_mock.s.completion_faults.append(fault)
+    with pytest.raises(ModelError, match="not counted: the session has no model budget"):
         connect_model(base_mock).query(MSGS)
-    assert len(base_mock.s.completion_requests) == 1
 
 
 def test_refusals_a_retry_cannot_clear_are_explained(base_mock):
@@ -141,6 +181,7 @@ def test_refusal_reading_edges():
     assert ConnectRefusal("server_error", "", "x", "true").retryable()
     assert not ConnectRefusal(model_mod.POSSIBLY_CHARGED, "", "x", "true").retryable()
     assert not ConnectRefusal(model_mod.NOT_CHARGED, "insufficient-funds", "x", "false").retryable()
+    assert ConnectRefusal(model_mod.NOT_CHARGED, "completions-busy", "x", "false").retryable()  # an older Connect
     # a token rule Connect names in the code only is still explained
     text = str(ConnectRefusal(model_mod.NOT_CHARGED, "token-mech-session-cap", "budget spent", "false").error())
     assert "rule 'token-mech-session-cap': budget spent" in text and "--max-mech-per-session" in text
@@ -200,9 +241,11 @@ def test_build_uses_the_model_token_with_caps_and_the_root_token_without(connect
         m = rt.agent.model
         assert isinstance(m, LitellmModel) and not isinstance(m, MechModel)
         assert m.kwargs["api_key"] != mock.token and mock.grants[m.kwargs["api_key"]]["scopes"] == ("read", "mech")
-        assert rt.model_budget is None  # spend is counted in USD, against the cost limit
+        assert m.budget == 0.05 and rt.model_budget is None  # --model-budget, in USD as Connect bills it
         assert rt.agent.send("hi") == "All done."
-        assert rt.agent.cost_sources == {"unknown": 1}
+        assert rt.agent.cost_sources == {"billed": 1} and m.spent > 0
+        assert "(model budget)" in cli.model_spend(rt)
+        assert rt.agent.ledger.snapshot()["model_spent"] == m.spent  # saved, so --resume keeps spending it
     finally:
         rt.close()
     rt = build(connect_ws, model="connect:chat@gnosis", approval="ask", sandbox="none")

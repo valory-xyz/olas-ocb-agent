@@ -215,6 +215,8 @@ def model_spend(rt) -> str:
             left = max(0, rt.model_budget - m.spent)
             out += f", of a {fmt_amount(rt.model_budget, d, sym)} model budget ({fmt_amount(left, d, sym)} left)"
         return out
+    if getattr(m, "connect", False) and m.budget is not None:  # the chat mech through Connect's endpoint, in USD
+        return f"{_of(m.spent, m.budget)} (model budget), {_of(a.cost, a.config.cost_limit)} (session cost limit)"
     return f"{_of(a.cost, a.config.cost_limit)} (session cost limit)"
 
 
@@ -527,7 +529,7 @@ def main(argv=None) -> int:
         default="mech:chat",
         help="mech:<tool>[@mech] | connect:chat[@<chain or mech>] | litellm:<model> (default: %(default)s, the chat "
         "mech of the safe's chain; connect: the chat mech through Connect's OpenAI-compatible endpoint, for a "
-        "Connect that serves /v1/chat/completions, spend counted against --cost-limit; connect: and litellm: need "
+        "Connect that serves /v1/chat/completions, spending --model-budget; connect: and litellm: need "
         "the [litellm] extra). A litellm model takes options after '?', joined by '&': tools=1, "
         "provider=<openrouter provider>, reasoning_effort=none|minimal|low|medium|high|xhigh|max "
         "(litellm only; unset: the provider's default)",
@@ -621,7 +623,8 @@ def main(argv=None) -> int:
         "--model-budget",
         type=_amount,
         default=0.05,
-        help="USD that marketplace model calls may consume this session (converted to the mech's payment asset; "
+        help="USD that marketplace model calls (mech: and connect:) may consume this session (a mech: model's is "
+        "converted to the mech's payment asset; "
         "default: %(default)s)",
     )
     ap.add_argument("--resume", help="session id, or 'last' (--list-sessions shows them)")
