@@ -97,7 +97,7 @@ and the observation says so.
 |---|---|---|
 | Chat | a reply with no bash block ends the turn and goes to the user | Pearl is conversational, not one-shot |
 | Shell state | one persistent bash (cd, exports, venvs persist); stdin is `/dev/null`; each command and its end marker (a fresh random nonce) go to bash as one line, so the command can't read the nonce or end its own output early; a reported cwd that isn't a directory is ignored; on timeout, kill the process group and restart in the same cwd (or the starting one, if that is gone); once closed, the shell stays closed and a running turn ends | real work needs state between commands; a hung command must not hang the agent; a turn its caller gave up on must not act after the session closed |
-| Long sessions | one measure, the request's serialized bytes. A command's output is cut once, on arrival, to its head and tail, with the full output saved under `.ocb-agent/outputs/` and its path in the note. The fixed parts (system prompt, first task, latest summary, latest user message) are budgeted first and never cut: a system prompt that leaves too little room fails before any paid call, and a user message too big to fit is refused, not cut. Over budget, the oldest outputs (never the newest 2) become stubs that keep the returncode and up to 4 addresses or hashes, down to half the budget; only if that isn't enough does the model summarise the older messages (in at most 8,000 bytes), keeping a tail of half the free budget; the summary request itself is cut to fit. A failed summary leaves the masked history and isn't retried for 3 model calls; meanwhile older replies (never the newest 2) are cut to their head and tail. Observations are tagged when logged, never recognised by their text | sessions outlive a context window; masking is free and rare, a summary paid and rarer |
+| Long sessions | one measure, the request's serialized bytes. A command's output is cut once, on arrival, to its head and tail, with the full output saved under `.ocb-agent/outputs/` and its path in the note. The fixed parts (system prompt, first task, latest summary, latest user message) are budgeted first and never cut: a system prompt that leaves too little room fails before any paid call, and a user message too big to fit is refused, not cut. Over budget, the oldest outputs (never the newest 2) become stubs that keep the returncode and up to 4 addresses or hashes, down to half the budget; only if that isn't enough does the model summarise the older messages (in at most 8,000 bytes), keeping a tail of half the free budget. The summary request is kept to the target; a model with a bounded reply (`mech:` and `connect:`: the chat mech's 4,096 tokens, reasoning included) keeps it to half the target (45,000 bytes), its `summary_input_share`, so it has room to answer. The oldest command outputs it covers become stubs first, then its messages are cut to their head and tail. A failed summary (an error, or a reply with no summary in it: empty, blank or `None`) leaves the masked history and isn't retried for 3 model calls; meanwhile older replies (never the newest 2) are cut to their head and tail. Observations are tagged when logged, never recognised by their text | sessions outlive a context window; masking is free and rare, a summary paid and rarer |
 | Resume | an append-only JSONL session (messages, masks, compactions, cwd, the model's spend, the approved request ids, the model calls and tokens counted) in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/` (default `~/.local/state`), outside the agent's directory and denied to the sandbox (read and write, every workspace's sessions); without a sandbox (only with an explicit `--sandbox none`) this protection doesn't hold; `--resume last` replays it. The session caps live on Connect's session token, which is never saved: a resumed process mints a new one, and its caps start over | a crash or restart must not reset the model budget or lose the work, and the agent must not edit its own ledger or history |
 | Streaming | `on_token`, `on_action` and `on_observation` callbacks | the CLI prints them; Pearl's UI would render them |
 | Limits | steps per turn, cost per session, a model budget in the mech's payment units | runaway loops and runaway spend |
@@ -127,17 +127,29 @@ and the observation says so.
     `connect_not_charged` refusal a retry may clear (`mech-not-sent`, `completions-busy`, `request-in-flight`) or
     an `x-should-retry: true`, and on a failure with no answer from Connect (a dropped connection, a timeout, a
     body cut short, a plain-text 5xx). The list holds whatever the header says, since an older Connect sends
-    `x-should-retry: false` on every not-charged refusal. Connect answers a repeated key from the request it has
-    (merged while it runs, settled for 60 s, then from its mech ledger), so a resent call after a lost answer gets
-    that answer and its real cost, and the mech is paid once. A key is never replaced. A `connect_charged` or
+    `x-should-retry: false` on every not-charged refusal. `mech-not-sent-final` (a not-sent refusal no resend
+    clears, such as a nonce gap) is unpaid and never resent, whatever the header says. A 4xx answer without a
+    Connect error body (other than 408, 409 and 424, which may follow a payment) is no answer of the endpoint: it
+    is unpaid and not resent, and a 404 or 405 says the Connect has no chat endpoint (upgrade it, or use
+    `mech:chat@<chain>`); after an earlier attempt that may have reached Connect it counts as unknown instead.
+    Connect answers a repeated key from the request it has (merged while it runs, settled for 60 s, then from its
+    mech ledger), so a resent call after a lost answer gets that answer and its real cost, and the mech is paid once. A key is never replaced. A `connect_charged` or
     `connect_possibly_charged` answer is never resent; it is reported as a call that may have been paid, cost
     unknown, counted as below. Connect keeps that per-key memory in its process, so a restarted Connect would pay
     a resent call again. Once an attempt may have reached Connect, two signs of a restart stop the call, counted as
     unknown: a refused connection (Connect went away; a refusal on the first attempt still means nothing was sent),
-    and a response whose `x-connect-boot-id` (a random id fixed per Connect process) differs from the first one the
-    call saw, whatever that response says. A plain answer from the restarted Connect is kept, its cost counted as
-    unknown (the earlier attempt may have been paid as well). An older Connect sends no boot id: the
-    refused-connection rule alone applies.
+    and a response whose `x-connect-boot-id` (a random id fixed per Connect process) differs from the one known
+    before or during the call, whatever that response says. `build()` reads the boot id once, before anything is
+    minted (`GET /v1/models`; a 5xx or a timeout is tried once more after 1 s, any other failure stops the start,
+    and a 404 or 405 does so at once with the hint above), and hands it to the model, which keeps the last one seen
+    across calls, from every answer, successes included, so a drop followed by a restart is caught. A boot id that changed between calls, with nothing pending, is only
+    remembered. A plain answer from the restarted Connect is kept, its cost counted as unknown (the earlier attempt
+    may have been paid as well), and the user is told in one line. The rule is conservative: a Connect that
+    restarted between calls, before a first attempt that then dropped, also counts that call as unknown, since the
+    two cases look the same. An older Connect sends no boot id: the refused-connection rule alone applies.
+  - **Expiry:** with caps on, the minted tokens' `expires_at` is kept on the session's clients and on the model;
+    past it, calls are refused here with Connect's `token-expired` rule and its hint, not sent (Connect would
+    answer them with a bare 401, each counted toward its limit on failed authentications).
   - **Not streamed:** Connect streams only once it holds the whole answer, so `stream=False` loses nothing, and
     LiteLLM keeps Connect's `connect` block (`chain`, `mech`, `request_ids`, `payment`) on a plain answer (it drops
     it from a stream).
@@ -146,10 +158,12 @@ and the observation says so.
   - **Cost and budget:** the same `--model-budget` as `MechModel` (USD, default $0.05; `none` or `inf`: no budget,
     nothing counted against it), spent by Connect's `usage.cost` (USD, for a stablecoin- or xDAI-paid mech), the
     billed cost; without it (absent or null), by `connect.payment` priced through the payment asset of the chain and
-    mech the `connect` block names, as `MechModel`'s budget is (cost source `priced`; without both names, unknown);
-    calls stop once it is spent, and the spend is saved in the session for `--resume`. A charge still unknown
-    (unpriced, or a possibly paid failure) counts as the rest of the budget, as `MechModel` counts a charge it can't
-    read as its whole cap, with the cost source `unknown`; the agent counts that call in its calls, cost and cost
+    mech the `connect` block names, as `MechModel`'s budget is (cost source `priced`; without both names, unknown).
+    A `connect_charged` error (424: the answer pending, or a delivery with no completion) is priced the same way
+    from its `payment` and its `connect` block's `chain` and `mech`, and is unknown without them. An answer with no
+    text (blank content) is a model error, not an empty reply, with its cost counted. Calls stop once it is spent,
+    and the spend is saved in the session for `--resume`. A charge still unknown (unpriced, or a possibly paid
+    failure) counts as the rest of the budget, as `MechModel` counts a charge it can't read as its whole cap, with the cost source `unknown`; the agent counts that call in its calls, cost and cost
     sources, so the session totals and the budget agree (as it counts a billed call whose reply handling fails). A
     possibly paid failure is any failure without proof that nothing was paid: a `connect_charged` or
     `connect_possibly_charged` answer, an error type outside Connect's not-charged and OpenAI's pre-work refusals,
@@ -186,7 +200,8 @@ and the observation says so.
   passes without asking only if Connect flags it read-only (MCP `readOnlyHint`); until Connect sends flags, a
   fallback list of its five read-only tools applies, and a new unflagged tool needs approval.
 - **Session tokens** (`caps.py`). Whether caps are on follows the approval mode:
-  - `ask` (the default, and Pearl's launch): off unless a cap flag is given, since the user approves each value call;
+  - `ask` (the default, and Pearl's launch): off unless a cap flag is given with a bound (`inf`/`none` alone turns
+    nothing on), since the user approves each value call;
   - `auto`: on unless `--no-caps`;
   - `deny`: off, since nothing is sent.
 
@@ -269,8 +284,8 @@ and the observation says so.
 
 The policy sits in front of Connect's checks, never instead of them.
 - **Modes:** `ask` (the default: every value call shows a one-line summary of who is paid what, in the token's
-  units and USD, with the session's caps if any, and waits for y/N; caps off unless a cap flag is given), `auto`
-  (allowed; Connect holds it to the caps, on by default) and `deny` (no caps: nothing is sent).
+  units and USD, with the session's caps if any, and waits for y/N; caps off unless a --max-* flag with a bound is
+  given), `auto` (allowed; Connect holds it to the caps, on by default) and `deny` (no caps: nothing is sent).
 - **Nobody answering is not a no:** with no terminal to ask, at end of input (Ctrl-D), after the timeout, or after a
   Ctrl-C at the prompt, the call is refused by its own rule (`no-approver`, `input-closed`, `approval-timeout`,
   `approval-cancelled`), never as "the user declined". After Ctrl-C the prompt stops reading stdin before the REPL
@@ -332,7 +347,7 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 
 | Threat | A harness on Connect today | olas-ocb-agent |
 |---|---|---|
-| Injected text tells the agent to send funds | the model must refuse; the guardrail may block | the model must refuse; **plus** the broker asks (`ask`) or Connect caps the session token (`auto`, or `ask` with cap flags); plus the guardrail |
+| Injected text tells the agent to send funds | the model must refuse; the guardrail may block | the model must refuse; **plus** the broker asks (`ask`) or Connect caps the session token (`auto`, or `ask` with a --max-* flag with a bound); plus the guardrail |
 | The agent reads the token and calls the signer directly | possible from any script (`signer_client.py` does it by design) | blocked by the sandbox; the shim token reaches only the broker |
 | The agent reads key files | they're encrypted; the password isn't on disk for the agent | blocked by the sandbox as well |
 | A lost response, then a double spend | Connect's idempotency via `request_id` | the same, and the broker recognises the retry |

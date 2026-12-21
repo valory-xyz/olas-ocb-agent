@@ -346,3 +346,86 @@ def test_a_session_logged_by_0_1_2_still_replays_and_resumes(tmp_path):
     a = Agent.resume(Session(path), ScriptedModel(["done"]), None, "new sys")
     assert a.messages == [{"role": "system", "content": "new sys"}, cut] and a.n_calls == 1
     assert a.send("again") == "done"
+
+
+class Truncated(Mech):
+    """The chat mech whose summary reply is cut off before it begins: paid, and its delivery's result is None."""
+
+    def call_tool(self, name, args):
+        out = super().call_tool(name, args)
+        if "Summarise the conversation" in json.loads(args["prompt"])[-1]["content"]:
+            out["delivery_results"] = {"r": {"response": {"result": None}}}
+        return out
+
+
+def _long_history(a):
+    a._add({"role": "user", "content": "go"})
+    for i in range(12):
+        a._add({"role": "assistant", "content": f"{i}" + "x" * 8_000 + "END"})
+
+
+def test_a_summary_delivered_empty_is_a_failed_summary_and_its_payment_is_counted(tmp_path):
+    """A paid summary with no text keeps the history: no "None" summary replaces it, the call is counted, and the
+    next summary waits SUMMARY_RETRY calls, as after an error."""
+    m, infos = Truncated(), []
+    model = MechModel(m, tool="chat", budget=100)
+    a = Agent(model=model, shell=None, system_prompt="sys", session=Session.new(tmp_path))
+    _long_history(a)
+    before = list(a.messages)
+    a.compact(UI(on_info=infos.append))
+    assert a.messages == before and a.n_compactions == 0 and m.summaries == 1
+    assert infos == [infos[0]] and "the summary failed, going on without it" in infos[0]
+    assert "mech delivered an empty result" in infos[0] and "compacted" not in " ".join(infos)
+    assert model.spent == 1 and a.n_calls == 1 and a._summary_after == 1 + SUMMARY_RETRY
+    assert not any(e["type"] == "compaction" for e in a.session.events())
+
+
+@pytest.mark.parametrize("summary", ["", "  \n", "None", "```bash\nls\n```"])
+def test_an_empty_or_none_summary_is_a_failed_summary(summary):
+    infos = []
+    a = Agent(model=ScriptedModel([summary]), shell=None, system_prompt="sys")
+    _long_history(a)
+    before = list(a.messages)
+    a.compact(UI(on_info=infos.append))
+    assert a.messages == before and a.n_compactions == 0 and a.n_calls == 1
+    assert infos == ["[ocb-agent] the summary failed, going on without it: the model returned no summary"]
+    assert a._summary_after == 1 + SUMMARY_RETRY
+
+
+def test_the_summary_request_leaves_the_model_room_to_answer_oldest_outputs_first():
+    """A model with a bounded reply (the chat mech) keeps the summary request to its `summary_input_share` of the
+    target: the oldest command outputs it covers become stubs first, and the newer ones stay whole when that is
+    enough. A model without one (litellm:) keeps the whole target."""
+    share = MechModel.summary_input_share
+    assert share == 0.5
+
+    def history(a):
+        a._add({"role": "user", "content": "go"})
+        for i in range(7):
+            a._add({"role": "assistant", "content": f"```bash\ncmd {i}\n```"})
+            a._add(obs_msg(f"out {i} " + "x" * 11_000))
+
+    m = Mech()
+    a = Agent(model=MechModel(m, tool="chat"), shell=None, system_prompt="sys")
+    history(a)
+    assert len(json.dumps(a.messages)) > share * 90_000  # under the target, over the share
+    a.compact()
+    (req,) = m.prompts
+    assert len(json.dumps(req)) <= share * 90_000 and a.n_compactions == 1
+    outputs = [x["content"] for x in req if x["content"].startswith("<returncode>")]
+    stubbed = [MASKED_RE.match(x) is not None for x in outputs]
+    assert stubbed[0] and not stubbed[-1] and stubbed == sorted(stubbed, reverse=True)  # oldest first, newest whole
+    assert not any(CUT_FOR_SUMMARY in x["content"] for x in req)  # stubs were enough: nothing cut
+
+    sent = []
+
+    class Unbounded(ScriptedModel):  # a litellm: model: no request cap, no share
+        def query(self, messages, on_token=None):
+            sent.append(messages)
+            return super().query(messages, on_token)
+
+    a = Agent(model=Unbounded(["SUMMARY: kept"]), shell=None, system_prompt="sys")
+    history(a)
+    a.compact()
+    (req,) = sent
+    assert not any(MASKED_RE.match(x["content"]) or CUT_FOR_SUMMARY in x["content"] for x in req)  # whole

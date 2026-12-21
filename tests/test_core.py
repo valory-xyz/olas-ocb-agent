@@ -2,6 +2,7 @@ import json
 import os
 import platform
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,7 @@ from mock_connect.server import LLM_MECH, PRED_MECH, SAFE
 from olas_ocb_agent.agent import Agent, AgentConfig, Session
 from olas_ocb_agent.caps import SessionCaps
 from olas_ocb_agent.connect_client import ConnectClient
-from olas_ocb_agent.model import MechModel, ScriptedModel
+from olas_ocb_agent.model import MechModel, ModelError, ScriptedModel
 from olas_ocb_agent.policy import Policy
 from olas_ocb_agent.runtime import build
 from olas_ocb_agent.shell import PersistentShell
@@ -735,6 +736,63 @@ def test_erc20_amounts_are_capped_in_connect(connect_ws, mock):
         )
         assert res["isError"] and "token-cap-per-session" in res["content"][0]["text"]  # approvals draw on it too
         assert [e["decoded"]["erc20_transfer"]["amount"] for e in mock.s.ledger if e["kind"] == "tx"] == [2_000_000]
+    finally:
+        rt.close()
+
+
+def test_a_token_named_in_one_cap_dict_only_has_no_cap_in_the_other(connect_ws, mock):
+    """Connect reads an asset a cap dict leaves out as 0: a token named only per tx is carried into the per-session
+    dict unbounded (and the other way round), so a spend within its one cap goes through, and describe() agrees."""
+    from mock_connect.server import USDC
+
+    rcpt = "cd" * 20
+
+    def transfer(n, rid):
+        data = "0xa9059cbb" + rcpt.rjust(64, "0") + hex(n)[2:].rjust(64, "0")
+        intent = {"spend": {USDC: n}, "recipients": ["0x" + rcpt]}
+        return {"chain": "gnosis", "target": USDC, "data": data, "request_id": rid, "intent": intent}
+
+    for caps, over in (
+        (SessionCaps(tokens_per_tx={USDC: 5_000_000}), "token-cap-per-tx"),
+        (SessionCaps(native_per_tx=10, tokens_per_session={USDC: 5_000_000}), "token-cap-per-session"),
+    ):
+        mock.minted.clear()
+        rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=caps)
+        try:
+            (grant,) = mock.minted
+            assert USDC in grant["max_value_per_tx"] and USDC in grant["max_value_per_session"]
+            cli = ConnectClient(rt.broker.url, rt.broker.token)
+            assert not cli.call_tool_raw("safe_transaction", transfer(2_000_000, "t1")).get("isError")
+            res = cli.call_tool_raw("safe_transaction", transfer(6_000_000, "t2"))  # over its one cap
+            assert res["isError"] and over in res["content"][0]["text"]
+            line = rt.policy.caps.describe("gnosis")
+            assert f"{USDC} 5000000 base units per" in line and f"{USDC} no cap per" in line
+        finally:
+            rt.close()
+    # only when both dicts are sent: a lone dict needs no carrying
+    assert SessionCaps(native_per_session=None, tokens_per_tx={USDC: 1}).token_caps() == ({USDC: 1}, {})
+
+
+def test_an_expired_session_token_is_refused_here_with_the_hint(connect_ws, mock, monkeypatch):
+    """Past the minted tokens' expiry the broker and the mech model refuse calls themselves, with Connect's
+    'token-expired' rule and its hint, instead of sending them to collect bare 401s."""
+    now = [1e9]
+    monkeypatch.setattr(ConnectClient, "clock", staticmethod(lambda: now[0]))
+    rt = build(connect_ws, model=f"mech:chat@{LLM_MECH}", approval="auto", sandbox="none", token_ttl=3600)
+    try:
+        expires = rt.broker.upstream.expires_at
+        assert expires == rt.agent.model.client.expires_at and 0 < expires - time.time() <= 3600
+        cli = ConnectClient(rt.broker.url, rt.broker.token)
+        assert not cli.call_tool_raw("wallet_info", {}).get("isError")
+        now[0] = expires
+        calls = len(mock.s.ledger)
+        res = cli.call_tool_raw("wallet_info", {})
+        text = res["content"][0]["text"]
+        assert res["isError"] and "rule 'token-expired'" in text and "not sent to Connect" in text
+        assert "the user can restart ocb-agent (--resume continues the session)" in text
+        with pytest.raises(ModelError, match=r"rule 'token-expired'.*the user can restart ocb-agent"):
+            rt.agent.model.query([{"role": "user", "content": "hi"}])
+        assert len(mock.s.ledger) == calls  # nothing reached Connect
     finally:
         rt.close()
 

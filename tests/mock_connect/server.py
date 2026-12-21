@@ -100,6 +100,8 @@ class MockState:
     completion_requests: list = field(default_factory=list)  # every request: {"key", "body"} (tests read it)
     completion_cost: bool = True  # usage.cost in USD (stablecoins and xDAI); False: a charge Connect can't price
     completion_legacy_retry: bool = False  # an older Connect: x-should-retry false on every not-charged refusal
+    completion_endpoint: bool = True  # False: a Connect without the endpoint (404 on /v1/models and the completions)
+    completion_charge_names: bool = True  # False: a charged error's `connect` block without its chain and mech
 
     def __post_init__(self):
         p = chain_profile(self.chain)
@@ -188,22 +190,27 @@ TRANSPORT_FAULTS = ("text500", "drop", "partial", "restart")
 COMPLETION_FAULTS = {
     "busy": (503, NOT_CHARGED, "completions-busy", "4 completions are already waiting on a mech; nothing was sent"),
     "not-sent": (502, NOT_CHARGED, "mech-not-sent", "the mech was not reached; nothing was sent"),
+    "not-sent-final": (502, NOT_CHARGED, "mech-not-sent-final", "a nonce gap: the request was not sent"),
     "in-flight": (409, NOT_CHARGED, "request-in-flight", "another request under this Idempotency-Key is running"),
     "funds": (402, NOT_CHARGED, "insufficient-funds", "the safe cannot fund the mech's prepaid balance"),
     "possibly": (424, POSSIBLY_CHARGED, "mech-outcome-unknown", "the answer was lost; it may have been paid for"),
     "pending": (424, CHARGED, "mech-answer-pending", "the mech was paid and did not deliver in time"),
+    "unusable": (424, CHARGED, "mech-answer-unusable", "the mech was paid but its delivery holds no completion"),
 }
+# answers of a paid call that carry no text: a 200 whose content is blank (as an older Connect could answer)
+ANSWER_FAULTS = ("empty",)
 
 
 class CompletionError(Exception):
     """An OpenAI-style error answer, as Connect's endpoint words it."""
 
-    def __init__(self, status: int, kind: str, code: str, message: str):
+    def __init__(self, status: int, kind: str, code: str, message: str, extra: dict | None = None):
         super().__init__(message)
         self.status, self.kind, self.code, self.message = status, kind, code, message
+        self.extra = extra or {}  # a paid error's `payment` and `connect` block, as Connect adds them
 
     def body(self) -> dict:
-        return {"error": {"message": self.message, "type": self.kind, "param": None, "code": self.code}}
+        return {"error": {"message": self.message, "type": self.kind, "param": None, "code": self.code, **self.extra}}
 
     def headers(self, legacy: bool = False) -> dict:
         """`x-should-retry`: true on the refusals a retry may clear; false on every other Connect type. A legacy
@@ -462,7 +469,7 @@ class MockConnect:
                             return self._send(200, mock.rest_wallet())
                     except GrantRefused as e:
                         return self._send(e.status, {"detail": str(e)})
-                if path == "/v1/models":  # any valid token may read it
+                if path == "/v1/models" and mock.s.completion_endpoint:  # any valid token may read it
                     return self._send(200, mock.list_models(), self._boot())
                 self._send(404, {"detail": "not found"})
 
@@ -542,7 +549,7 @@ class MockConnect:
                     return
                 if path == "/mcp":
                     return self._mcp(body)
-                if path == "/v1/chat/completions":
+                if path == "/v1/chat/completions" and mock.s.completion_endpoint:
                     return self._completion(body)
                 if path == "/tokens" and mock.scoped:  # served only with the scoped_tokens switch
                     try:
@@ -1193,6 +1200,8 @@ class MockConnect:
             return answer
         faults = self.s.completion_faults
         fault = faults.pop(0) if faults and faults[0] not in TRANSPORT_FAULTS else None
+        empty = fault in ANSWER_FAULTS
+        fault = None if empty else fault
         if fault is not None and COMPLETION_FAULTS[fault][1] == NOT_CHARGED:
             raise CompletionError(*COMPLETION_FAULTS[fault])
         args = {"prompt": prompt, "tool": "chat", "priority_mech": mech, "max_payment": self.s.profile.mech_amount(1)}
@@ -1207,11 +1216,17 @@ class MockConnect:
         except ToolError as e:
             raise CompletionError(502, NOT_CHARGED, "mech-refused", str(e)) from None
         if fault is not None:  # paid, and then the answer was lost: kept under the key, as Connect's ledger does
-            lost = CompletionError(*COMPLETION_FAULTS[fault])
+            # Connect's `connect` block on a paid error: the ids, plus the chain and mech it paid; a charged one
+            # also names its payment
+            used = {"chain": self.s.chain, "mech": mech} if self.s.completion_charge_names else {}
+            extra = {"connect": {"request_id": out["request_ids"][0], "idempotency_key": key, **used}}
+            if COMPLETION_FAULTS[fault][1] == CHARGED:
+                extra.update(request_ids=out["request_ids"], payment=out["payment"])
+            lost = CompletionError(*COMPLETION_FAULTS[fault], extra=extra)
             if key is not None:
                 self.s.completion_keys[(token, key)] = (merged, lost)
             raise lost
-        text = out["delivery_results"][out["request_ids"][0]]["response"]["result"]
+        text = "" if empty else out["delivery_results"][out["request_ids"][0]]["response"]["result"]
         usage = {"prompt_tokens": len(prompt) // 4, "completion_tokens": len(text) // 4}
         usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
         # the charge in USD, as OpenRouter reports it: USDC, or Gnosis's xDAI at $1; null where Connect can't price it

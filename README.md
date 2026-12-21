@@ -106,11 +106,14 @@ ocb-agent --version
   `connect:` one, or the other way round, since they count spend in different units. Connect signs its own cap per
   request, so the last call may go past the budget by one call's price. Each call carries one `Idempotency-Key`,
   and every retry reuses it, so Connect answers a resent call from the one it has and pays once: a refusal Connect
-  says sent nothing (the mech not reached, every slot busy, the same key still running) and a failure with no
-  answer from Connect (a dropped connection, a timeout, a cut-off answer, a plain-text 5xx) are retried, 3 times at
-  most; a charged or possibly-charged answer is never resent. Connect remembers a key in memory only, so once an
-  attempt may have reached it, a sign that Connect restarted (a refused connection, or a changed
-  `x-connect-boot-id`) stops the call, counted as unknown, since a resend there could pay again.
+  says sent nothing (the mech not reached, every slot busy) and a failure with no answer from Connect (a dropped
+  connection, a timeout, a cut-off answer, a plain-text 5xx) are retried, 3 times at most; so is the same key still
+  running (`request-in-flight`), which may yet be paid: the resend under the same key gets that request's answer;
+  a charged or possibly-charged answer is never resent (a charged one is priced from the payment it names).
+  Connect remembers a key in memory only, so once an attempt may have reached it, a sign that Connect restarted (a
+  refused connection, or a changed `x-connect-boot-id`, read before the first call and kept across calls) stops
+  the call, counted as unknown, since a resend there could pay again; a reply kept from a restarted Connect says
+  so in one line. A Connect without the endpoint stops the start with a hint to upgrade it or use `mech:chat`.
 - **LiteLLM model options** go after `?`, joined by `&`: `tools=1` (native tool calling), `provider=<slug>` (pin one
   OpenRouter provider) and `reasoning_effort=none|minimal|low|medium|high|xhigh|max`, sent as LiteLLM's
   `reasoning_effort` (e.g. `--model 'litellm:openai/<model>?reasoning_effort=high'`); which levels a model honours is
@@ -123,7 +126,8 @@ ocb-agent --version
 - **Session caps are Connect's, and the approval mode decides whether they're on.**
   - `--approval ask` (the default, and how Pearl launches the agent): **caps are off**, since you approve each value
     call. Nothing is minted and the broker calls Connect with the workspace token, as in earlier releases (the
-    broker's own USD caps are gone). Pass any cap flag below and caps go on, the defaults covering what you don't set.
+    broker's own USD caps are gone). Pass any cap flag below with a bound and caps go on, the defaults covering what
+    you don't set. A cap flag set to `inf` or `none` alone turns nothing on in `ask`.
   - `--approval auto` (nobody approves): **caps are on** by default. `--no-caps` turns them off.
   - `--approval deny`: caps are off, since nothing is sent.
 
@@ -139,6 +143,7 @@ ocb-agent --version
   - `--max-token-per-session TOKEN=UNITS` and `--max-token-per-tx TOKEN=UNITS` (repeatable). **ERC-20 amounts are
     capped**: spend and approvals, as the call's intent declares them. Caps key by address, so an address that exists
     on several chains shares one cap across them. Once any value cap is set, a token you don't name is capped at 0;
+    a token named in only one of the two flags has no cap in the other;
   - `--max-mech-per-session UNITS` (default 1000000) and `--max-mech-payment UNITS` per request. This is **one figure
     across payment assets**, in base units of each mech's own: the default is $1.00 of a 6-decimal stablecoin, but a
     mech paid in an 18-decimal asset (xDAI, OLAS) needs far more (e.g. `1e17`). Connect draws each request's declared
@@ -162,6 +167,8 @@ ocb-agent --version
   its `scoped_tokens` switch off as in Connect's test interface, or `token-limit`) **stops the start** with one line
   that says how to go on. Connect keeps at most 64 live tokens per parent and can't revoke one, so tokens are short
   lived where they can be:
+  - past its expiry, the harness refuses calls itself with Connect's `token-expired` hint (restart, `--resume`
+    continues), rather than sending them to fail authentication;
   - a REPL's lasts 24 hours;
   - a `-p` turn's lasts `--turn-seconds` plus 10 minutes, or 2 hours without a deadline;
   - a mech model's pair is first minted for two minutes, so a failed second mint leaves no day-long orphan. If that
@@ -179,7 +186,8 @@ ocb-agent --version
   - `--max-value-calls none` is taken with a warning; a number (0 included) is an error, since value calls are no
     longer counted (the per-session caps bound the total).
 
-  `--no-caps` with any `--max-*` cap flag is an error (the old `inf` forms aren't cap flags). A `--max-token-*` on an
+  `--no-caps` with any bounded `--max-*` cap flag is an error (a flag set to `inf` or `none`, and the old `inf`
+  forms, aren't counted). A `--max-token-*` on an
   address Connect books as a native coin (Celo's CELO) is refused: use `--max-native-*` for it.
 
   Raw digest signing is off unless `--allow-sign-message`, which can't be combined with value caps: Connect refuses

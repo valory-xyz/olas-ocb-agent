@@ -191,7 +191,7 @@ def caps_line(rt) -> str:
     p = rt.policy
     if not p.token_capped:
         if p.mode == "ask":
-            return "caps: off (each value call is approved by you; a --max-* flag turns them on)"
+            return "caps: off (each value call is approved by you; a --max-* flag with a bound turns them on)"
         if p.mode == "deny":
             return "caps: off (value calls are refused)"
         return "caps: off (no scoped token was minted)"
@@ -346,15 +346,17 @@ UNSET = _Unset()
 
 
 def session_caps(a: argparse.Namespace, warn) -> SessionCaps:
-    """The session caps from the command line: on by approval mode, or on once any cap flag is given (unset caps
-    then take their defaults), off with --no-caps. The USD flags of earlier releases: 'inf' (no cap, as a benchmark
-    passes it) still means no cap, with a warning; a USD amount is an error, since caps are now in base units.
+    """The session caps from the command line: on by approval mode, or on once a --max-* flag with a bound is given
+    (unset caps then take their defaults), off with --no-caps. The USD flags of earlier releases: 'inf' (no cap, as a
+    benchmark passes it) still means no cap, with a warning; a USD amount is an error, since caps are now in base units.
     --max-value-calls is no longer counted (the per-session caps bound the total): a warning."""
     flags = (a.max_native_per_session, a.max_native_per_tx, a.max_mech_per_session, a.max_mech_payment)
-    # a cap flag given: caps on even in 'ask'. The old USD flags' 'inf' (no cap) turns nothing on
-    explicit = any(v is not UNSET for v in flags) or bool(a.max_token_per_session or a.max_token_per_tx)
+    tokens = (n for _, n in (*a.max_token_per_session, *a.max_token_per_tx))
+    # a cap flag with a bound turns caps on, even in 'ask'. 'inf' or 'none' (no cap) alone turns nothing on, as the
+    # old USD flags' 'inf' doesn't, so the deprecated flag and its replacement behave the same
+    explicit = any(v is not UNSET and v is not None for v in flags) or any(n is not None for n in tokens)
     if explicit and a.no_caps:
-        raise ValueError("--no-caps can't be combined with a --max-* cap flag: drop one of them")
+        raise ValueError("--no-caps can't be combined with a --max-* flag with a bound: drop one of them")
 
     def given(v, default):
         return default if v is UNSET else v
@@ -569,9 +571,9 @@ def main(argv=None) -> int:
         default="ask",
         choices=["ask", "auto", "deny"],
         help="calls that move funds or sign: ask = prompt for each one (default; no session caps unless a --max-* "
-        "flag is given); auto = allow them within the session caps (on by default); deny = refuse them all (no "
-        "caps: nothing is sent). The session caps are Connect's, on a scoped session token the harness mints at "
-        "start (see the --max-* flags and --no-caps)",
+        "flag with a bound is given); auto = allow them within the session caps (on by default); deny = refuse them "
+        "all (no caps: nothing is sent). The session caps are Connect's, on a scoped session token the harness "
+        "mints at start (see the --max-* flags and --no-caps)",
     )
     ap.add_argument(
         "--sandbox",
@@ -582,7 +584,8 @@ def main(argv=None) -> int:
     )
     caps = ap.add_argument_group(
         "session caps",
-        "On by default with --approval auto; with --approval ask only once a --max-* flag is given (each value call "
+        "On by default with --approval auto; with --approval ask only once a --max-* flag with a bound (not inf) is "
+        "given (each value call "
         "is approved by you), the defaults below then covering what isn't set; never with --approval deny. Connect "
         "enforces them on a scoped token the harness mints at start (POST /tokens); a Connect that can't mint one "
         "stops the start. Amounts are base units (wei for native coin); 'inf': no cap. Once any value cap is set: an "
