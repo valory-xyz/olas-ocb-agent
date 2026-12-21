@@ -20,7 +20,7 @@ from .broker import Broker
 from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
-from .model import LitellmModel, MechModel, ModelError, import_litellm, parse_spec, probe_connect
+from .model import ConnectModel, LitellmModel, ModelError, import_litellm, probe_connect
 from .policy import CALL_DEADLINE_S, Policy, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
@@ -58,8 +58,6 @@ class Runtime:
     broker: Broker | None
     policy: Policy
     sandbox_desc: str
-    model_asset: tuple | None = None  # (decimals, USD price, symbol) of a marketplace model's payment asset
-    model_budget: int | None = None  # in that asset's base units
 
     def close(self):
         self.shell.close()
@@ -70,59 +68,50 @@ class Runtime:
 _NO_CONNECT = (
     "a Connect workspace (no .mcp.json found): run in Pearl Connect's workspace, or pass --model litellm:<model>"
 )
-NEEDS_CONNECT = {  # the model kinds Connect pays for, and what to say without it
-    "mech": f"a mech model needs {_NO_CONNECT}",
-    "connect": f"a connect model needs {_NO_CONNECT}",
-}
+NEEDS_CONNECT = {"connect": f"a connect model needs {_NO_CONNECT}"}  # the model kinds Connect pays for
+MECH_REMOVED = "mech: models are no longer supported: use --model connect:chat@<mech address>"
 
 
 def make_model(
     spec: str,
     upstream: ConnectClient | None,
-    model_budget: int | None = None,
+    model_budget: float | None = None,
     price_payment=None,
     boot: str | None = None,
 ):
-    """spec: 'mech:<tool>[@<mech address>]' | 'connect:chat[@<chain or mech address>]' | 'litellm:<model>' | a model
-    instance. model_budget is in base units of the payment asset for a mech: model (build() converts from USD), in
-    USD for a connect: model (Connect bills it in USD). price_payment: a connect: model's `connect.payment` (base
+    """spec: 'connect:chat[@<chain or mech address>]' | 'litellm:<model>' | a model instance. model_budget: a
+    connect: model's, in USD (Connect bills it in USD). price_payment: a connect: model's `connect.payment` (base
     units) in USD, for an answer without `usage.cost`. boot: Connect's boot id for a connect: model, as
     `probe_connect` read it before the mint.
 
     connect: is the chat mech through Connect's OpenAI-compatible endpoint (POST /v1/chat/completions), with the
-    token the mech path uses: Connect's model id goes to LiteLLM as `openai/<id>`, at Connect's base URL + /v1."""
+    model token: Connect's model id is what follows `connect:`."""
     if not isinstance(spec, str):
         return spec
     check_spec(spec)
     kind, _, rest = spec.partition(":")
     if kind in NEEDS_CONNECT and upstream is None:
         raise ValueError(NEEDS_CONNECT[kind])
-    if kind == "mech":
-        tool, _, mech = rest.partition("@")
-        return MechModel(upstream, tool=tool, priority_mech=mech or None, budget=model_budget)
     if kind == "connect":
-        return LitellmModel.for_connect(
+        return ConnectModel(
             rest, upstream.base_url, upstream.token, model_budget, price_payment, upstream.expires_at, boot
         )
     return LitellmModel.from_spec(rest)  # litellm:<model>[?tools=1&provider=<provider>&reasoning_effort=<level>]
 
 
 def check_spec(spec) -> None:
-    """Refuse a model spec that can't run: an unknown kind, reasoning_effort on a mech model, a bad litellm option, a
-    connect: model other than the chat mech's or with options, or litellm not installed. build() runs it before
-    anything is minted (Connect can't revoke a token)."""
+    """Refuse a model spec that can't run: an unknown kind (a mech: model among them), a bad litellm option, a
+    connect: model other than the chat mech's or with options, or litellm not installed for a litellm: model.
+    build() runs it before anything is minted (Connect can't revoke a token). A connect: model needs no extra."""
     if not isinstance(spec, str):
         return
     kind, _, rest = spec.partition(":")
     if kind == "connect":
         if rest.partition("@")[0] != "chat" or "?" in rest or rest.endswith("@"):
             raise ValueError(f"a connect model is connect:chat or connect:chat@<chain or mech address>, not {spec!r}")
-        import_litellm()  # it runs on LiteLLM's OpenAI client
         return
-    if kind in NEEDS_CONNECT:
-        if "reasoning_effort" in parse_spec(rest)[1]:
-            raise ValueError(f"reasoning_effort is for a litellm: model; a {kind} model can't set it")
-        return
+    if kind == "mech":
+        raise ValueError(MECH_REMOVED)
     if kind != "litellm":
         raise ValueError(f"unknown model spec {spec!r}")
     LitellmModel.from_spec(rest)  # its options
@@ -148,11 +137,9 @@ def build(
     allow_brief_edits: bool = False,
     token_ttl: int = SESSION_TOKEN_TTL_S,
 ) -> Runtime:
-    """model_budget: USD that marketplace model calls may consume this session (default $0.05),
-    converted to the payment asset's base units here. It replaces cost_limit for
-    marketplace backends, which report no USD
-    cost. allow_brief_edits: in a plain directory, let the agent write AGENTS.md and CLAUDE.md (read-only by default;
-    a Connect workspace's brief is always read-only)."""
+    """model_budget: USD that a connect: model's calls may consume this session (default $0.05). allow_brief_edits:
+    in a plain directory, let the agent write AGENTS.md and CLAUDE.md (read-only by default; a Connect workspace's
+    brief is always read-only)."""
     if model_budget is not None and math.isinf(model_budget):  # no budget: nothing to convert or count against
         model_budget = None
     ws = Workspace.open(
@@ -161,9 +148,9 @@ def build(
     caps = (caps or SessionCaps()).for_mode(approval)  # on by default in 'auto' only; never in 'deny'
     policy = Policy(mode=approval, caps=caps, approver=approver, native_prices=native_prices or {})
     kind = model.split(":")[0] if isinstance(model, str) else ""
-    if kind in NEEDS_CONNECT and not ws.connect:  # before the budget conversion, which needs Connect's chain
-        raise ValueError(NEEDS_CONNECT[kind])
     check_spec(model)  # a model that can't run stops the start before anything is minted
+    if kind in NEEDS_CONNECT and not ws.connect:
+        raise ValueError(NEEDS_CONNECT[kind])
     # refuse a sandbox that can't run before anything starts: no broker thread, no .mcp.json shim to a dead port. The
     # wrapper itself is built below, once the paths it covers (the shim among them) exist.
     kind_of_sandbox = resolve_sandbox(sandbox)
@@ -203,7 +190,6 @@ def build(
         except (ValueError, KeyError, TypeError) as e:
             raise ValueError(f"the session file {path} can't be replayed ({type(e).__name__}: {e})") from None
     broker = upstream = shell = tokens = expires_at = boot = None
-    budget = asset = None
     env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
     if ws.connect:
         url, root = ws.upstream_mcp()
@@ -218,21 +204,12 @@ def build(
         policy.caps = policy.caps.resolved(chains, policy.native_prices)
         policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
         policy.token_lookup = token_lookup(chains)  # the approval prompt's ERC-20 amounts
-        if model == "mech:chat":  # no address: the session chain's chat mech
+        if model == "connect:chat":  # no address: the safe chain's chat mech
             if policy.default_chain not in CHAT_MECHS:
-                raise ValueError(f"no chat mech on {policy.default_chain}; pass --model mech:chat@<address>{why}")
-            model = f"mech:chat@{CHAT_MECHS[policy.default_chain]}"
-        if model_budget is not None and kind == "mech":
-            chain, mech = policy.default_chain, model.partition("@")[2]
-            asset = policy.mech_asset_lookup(chain, mech) if mech else None
-            if asset is None or asset[1] is None:
-                raise ValueError(
-                    f"the model's payment asset on {chain!r} isn't known, so the ${model_budget} model budget can't "
-                    f"be converted: name the mech (mech:<tool>@<address>, paid in native or a USD stablecoin){why}"
-                )
-            budget = int(model_budget / asset[1] * 10 ** asset[0])  # USD -> base units
-        # a resumed model spend in another unit (USD, another asset's base units) stops the start before the mint
-        check_spend_unit(saved, spend_unit(kind, policy.default_chain, asset))
+                raise ValueError(f"no chat mech on {policy.default_chain}; pass --model connect:chat@<address>{why}")
+            model = f"connect:chat@{CHAT_MECHS[policy.default_chain]}"
+        # a resumed model spend in another unit (an older mech: model's base units) stops the start before the mint
+        check_spend_unit(saved, spend_unit(kind))
         # read-only tools as Connect flags them (MCP readOnlyHint); best effort: without its list, every call asks
         with contextlib.suppress(Exception):
             policy.read_only = read_only_from(setup.list_tools())
@@ -253,8 +230,8 @@ def build(
     minted_at = time.time()
     try:  # what can still fail after the mint (binding the broker, writing the shim) stops cleanly and says so
         if ws.connect:
-            # the broker gets its own upstream session; the model client is separate so a long
-            # mech model call never blocks the agent's own `pearl` calls
+            # the broker gets its own upstream session; the model's client is separate so a long
+            # model call never blocks the agent's own `pearl` calls
             upstream = ConnectClient(url, model_token or agent_token, expires_at=expires_at)
             broker = Broker(ConnectClient(url, agent_token, expires_at=expires_at), policy).start()
             ws.install_shim(broker.shim_mcp_json())
@@ -274,11 +251,9 @@ def build(
             shell.hold, shell.max_hold = broker.busy, CALL_DEADLINE_S
             shell.on_kill = broker.command_killed  # its calls not yet sent are refused
         system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
-        if kind == "connect":  # bills in USD; an unbilled payment is priced as a mech: model's is
-            m = make_model(model, upstream, model_budget, connect_pricer(policy), boot)
-        else:
-            m = make_model(model, upstream, budget)
-        ledger = SpendLedger(policy, m, asset)
+        # a connect: model bills in USD; a payment Connect doesn't bill is priced through the mech's payment asset
+        m = make_model(model, upstream, model_budget, connect_pricer(policy), boot)
+        ledger = SpendLedger(policy, m)
         if path is not None:
             agent = Agent.resume(Session(path), m, shell, system, config, ledger=ledger)
         else:
@@ -311,8 +286,6 @@ def build(
         broker=broker,
         policy=policy,
         sandbox_desc=sandbox_desc,
-        model_asset=asset,
-        model_budget=budget,
     )
 
 
@@ -357,8 +330,8 @@ class SpendLedger:
 
     CARRIED = ("model_spent", "model_unit", "model_usd")  # kept through a model that counts no spend of its own
 
-    def __init__(self, policy: Policy, model, asset: tuple | None = None):
-        self.policy, self.model, self.asset = policy, model, asset
+    def __init__(self, policy: Policy, model):
+        self.policy, self.model = policy, model
         self.carried: dict = {}
 
     def snapshot(self) -> dict:
@@ -366,14 +339,9 @@ class SpendLedger:
         out = {"approved": sorted(map(list, self.policy.approved.copy()))}  # copy: the broker thread may add one
         if not hasattr(self.model, "spent"):  # a litellm: model: an earlier model's spend, kept for a later resume
             return out | self.carried
-        out.update({f"model_{k}": getattr(self.model, k) for k in self.MODEL if hasattr(self.model, k)})
-        connect = getattr(self.model, "connect", False)
-        # its unit, so --resume never reads USD as base units, nor one asset's base units as another's
-        out["model_unit"] = spend_unit("connect" if connect else "mech", self.policy.default_chain, self.asset)
-        if connect:  # Connect bills it in USD
-            out["model_usd"] = self.model.spent
-        elif self.asset is not None:  # the mech model's spend in USD (listings)
-            out["model_usd"] = self.model.spent / 10 ** self.asset[0] * self.asset[1]
+        out.update({f"model_{k}": getattr(self.model, k) for k in self.MODEL})
+        # its unit, so --resume never reads an older mech: model's base units as USD; Connect bills it in USD
+        out["model_unit"], out["model_usd"] = USD, self.model.spent
         return out
 
     def restore(self, state: dict) -> None:
@@ -387,7 +355,7 @@ class SpendLedger:
 
 def connect_pricer(policy: Policy):
     """A connect: model's `connect.payment` (base units) -> USD, on the chain and mech Connect's answer names,
-    through the mech's payment asset as a mech: model's budget reads it; None where it isn't known."""
+    through the mech's payment asset (Connect's `mech_tools`); None where it isn't known."""
 
     def price(units: int, chain: str, mech: str) -> float | None:
         lookup = getattr(policy, "mech_asset_lookup", None)
@@ -397,34 +365,24 @@ def connect_pricer(policy: Policy):
     return price
 
 
-USD, BASE_UNITS = "USD", "base units"  # what a connect: and a mech: model's saved `model_spent` count
+# what a connect: model's saved `model_spent` counts; and an older mech: model's (base units of its payment asset)
+USD, BASE_UNITS = "USD", "base units"
 
 
-def spend_unit(kind: str, chain: str | None = None, asset: tuple | None = None) -> str | None:
-    """The unit a model kind's spend counts: USD for connect:; for mech:, base units of its payment asset, named
-    (symbol, decimals, chain) when known. None for a kind that counts no spend of its own."""
-    if kind == "connect":
-        return USD
-    if kind != "mech":
-        return None
-    return BASE_UNITS if asset is None else f"{BASE_UNITS} of {asset[2]} ({asset[0]} decimals) on {chain}"
+def spend_unit(kind: str) -> str | None:
+    """The unit a model kind's spend counts: USD for connect:; None for a kind that counts no spend of its own."""
+    return USD if kind == "connect" else None
 
 
 def check_spend_unit(state: dict, unit: str | None) -> None:
-    """Refuse to resume a session whose saved model spend is in another unit than this model counts: USD against base
-    units, or one asset's base units against another's. Nothing spent, or a model that counts no spend, is never
-    refused. A session saved before units were recorded counted base units of an unnamed asset (only mech models
-    saved a spend), which matches any mech model's."""
+    """Refuse to resume a session whose saved model spend is in another unit than this model counts: a session an
+    older mech: model ran saved base units of its payment asset (with no unit, before units were recorded). Nothing
+    spent, or a model that counts no spend, is never refused."""
     if unit is None or not state.get("model_spent"):
         return
     saved = state.get("model_unit") or BASE_UNITS
-    family = saved.split(" ")[0] == unit.split(" ")[0]
-    named = BASE_UNITS not in (saved, unit)
-    if not family or (named and saved != unit):
-        raise ValueError(
-            f"the session's model spend is in {saved}, and this model counts {unit}: resume it with the same model "
-            "(the same payment asset), or start a new session"
-        )
+    if saved != unit:
+        raise ValueError(f"the session's model spend is in {saved}, and this model counts {unit}: start a new session")
 
 
 def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict):

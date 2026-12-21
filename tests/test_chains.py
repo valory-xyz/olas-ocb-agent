@@ -92,12 +92,10 @@ def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
     assert _decode_symbol("0x" + b"WXDAI".hex().ljust(64, "0")) == "WXDAI"  # bytes32-style symbol
 
 
-def test_model_budget_needs_a_known_asset(connect_ws, mock):
-    with pytest.raises(ValueError, match="isn't known"):
-        build(connect_ws, model="mech:other", approval="auto", sandbox="none")  # no mech named: no asset
-    rt = build(connect_ws, model="mech:chat@" + PRED_MECH, approval="auto", sandbox="none", model_budget=0.05)
+def test_the_model_budget_is_in_usd_and_native_prices_are_kept(connect_ws, mock):
+    rt = build(connect_ws, model="connect:chat@" + PRED_MECH, approval="auto", sandbox="none", model_budget=0.05)
     try:
-        assert rt.agent.model.budget == 5 * 10**16  # the mech reports native on gnosis
+        assert rt.agent.model.budget == 0.05  # USD, as Connect bills it: no conversion to the mech's asset
     finally:
         rt.close()
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", native_prices={"x": 3.0})
@@ -105,21 +103,21 @@ def test_model_budget_needs_a_known_asset(connect_ws, mock):
     rt.close()
 
 
-def test_mech_chat_without_an_address_uses_the_chains_chat_mech(connect_ws, mock):
+def test_connect_chat_without_an_address_uses_the_chains_chat_mech(connect_ws, mock):
     assert CHAT_MECHS["gnosis"] == "0x4a8A3FA1cde489DFec96F8442d65e9526ec3405c"  # as Pearl Connect launches it
-    rt = build(connect_ws, model="mech:chat", approval="auto", sandbox="none", model_budget=None)
+    rt = build(connect_ws, model="connect:chat", approval="auto", sandbox="none", model_budget=None)
     try:
-        assert (rt.agent.model.tool, rt.agent.model.priority_mech) == ("chat", CHAT_MECHS["gnosis"])
+        assert rt.agent.model.model == f"chat@{CHAT_MECHS['gnosis']}"
     finally:
         rt.close()
 
 
-def test_mech_chat_on_a_chain_without_a_chat_mech_says_what_to_pass(connect_ws, mock, monkeypatch):
+def test_connect_chat_on_a_chain_without_a_chat_mech_says_what_to_pass(connect_ws, mock, monkeypatch):
     from olas_ocb_agent import runtime
 
     monkeypatch.setattr(runtime, "CHAT_MECHS", {})  # the session's chain (gnosis) has none
-    with pytest.raises(ValueError, match=r"^no chat mech on gnosis; pass --model mech:chat@<address>$"):
-        build(connect_ws, model="mech:chat", approval="auto", sandbox="none")
+    with pytest.raises(ValueError, match=r"^no chat mech on gnosis; pass --model connect:chat@<address>$"):
+        build(connect_ws, model="connect:chat", approval="auto", sandbox="none")
 
 
 def test_cli_accepts_native_prices(connect_ws, mock, monkeypatch):

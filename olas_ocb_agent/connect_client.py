@@ -1,8 +1,8 @@
 """Minimal client for the Pearl Connect server (MCP over streamable HTTP, plus its REST routes).
 
-Used by three callers: the broker (upstream to the real connect server), the
-`pearl` CLI (to the broker, via the shim .mcp.json) and MechModel (model calls
-bought from the marketplace). Stdlib only, so it runs inside any sandbox.
+Used by the broker (upstream to the real connect server), the `pearl` CLI (to the
+broker, via the shim .mcp.json) and the runtime's setup (wallet, tool list, token
+mint). Stdlib only, so it runs inside any sandbox.
 """
 
 from __future__ import annotations

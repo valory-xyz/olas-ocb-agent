@@ -118,7 +118,8 @@ Connect tokens would), stablecoin symbol spoofing, other processes on the same s
   in a stablecoin was under-counted. **Fix:** every `mech_request` must name its mech, whose own asset prices
   `max_payment`. Regression module: `default_asset`.
 - **F7 (fixed): a paid model call whose follow-up failed wasn't counted.** **Fix:** a request that went out is
-  counted even when its follow-up fails (`MechModel.query`). Regression module: `paid_uncounted`.
+  counted even when its follow-up fails (now `ConnectModel.query`: a charge is counted before the reply is
+  read). Regression module: `paid_uncounted`.
 - **F8 (fixed): the shell timed out a command while one of its broker calls waited for approval**, so the agent saw
   a timeout for a call that could still be sent. **Fix:** the shell holds its deadline while the broker handles a
   call of the command. Regression module: `no_hold`.

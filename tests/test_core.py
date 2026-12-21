@@ -11,9 +11,9 @@ from mock_connect.server import LLM_MECH, PRED_MECH, SAFE
 from olas_ocb_agent.agent import Agent, AgentConfig, Session
 from olas_ocb_agent.caps import SessionCaps
 from olas_ocb_agent.connect_client import ConnectClient
-from olas_ocb_agent.model import MechModel, ModelError, ScriptedModel
+from olas_ocb_agent.model import ModelError, ScriptedModel
 from olas_ocb_agent.policy import Policy
-from olas_ocb_agent.runtime import build
+from olas_ocb_agent.runtime import build, make_model
 from olas_ocb_agent.shell import PersistentShell
 
 PWD = "pwd -W" if os.name == "nt" else "pwd"  # Git Bash's plain pwd prints /c/... on Windows
@@ -444,12 +444,13 @@ def test_cost_sources_are_counted_and_survive_resume(tmp_path):
 
 
 # ---- the model bought from the marketplace ------------------------------------
-def test_mech_model_round_trip(mock):
+def test_connect_model_round_trip(mock):
     mock.s.llm_backend = lambda messages: f"echo:{messages[-1]['content']}"
-    m = MechModel(ConnectClient(mock.url, mock.token), tool="chat", priority_mech=LLM_MECH, budget=5 * 10**15)
+    price = mock.s.mechs[LLM_MECH]["price"] / 10**18  # xDAI, at $1
+    m = make_model(f"connect:chat@{LLM_MECH}", ConnectClient(mock.url, mock.token), 5 * price)
     out = m.query([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
     assert out["content"] == "echo:hi"
-    assert m.spent == 10**15
+    assert m.spent == price
     assert mock.s.native[SAFE] < 2 * 10**18  # auto_deposit topped up the prepaid balance from the safe
     for _ in range(4):
         m.query([{"role": "user", "content": "again"}])
@@ -778,10 +779,10 @@ def test_an_expired_session_token_is_refused_here_with_the_hint(connect_ws, mock
     'token-expired' rule and its hint, instead of sending them to collect bare 401s."""
     now = [1e9]
     monkeypatch.setattr(ConnectClient, "clock", staticmethod(lambda: now[0]))
-    rt = build(connect_ws, model=f"mech:chat@{LLM_MECH}", approval="auto", sandbox="none", token_ttl=3600)
+    rt = build(connect_ws, model=f"connect:chat@{LLM_MECH}", approval="auto", sandbox="none", token_ttl=3600)
     try:
         expires = rt.broker.upstream.expires_at
-        assert expires == rt.agent.model.client.expires_at and 0 < expires - time.time() <= 3600
+        assert expires == rt.agent.model.expires_at and 0 < expires - time.time() <= 3600
         cli = ConnectClient(rt.broker.url, rt.broker.token)
         assert not cli.call_tool_raw("wallet_info", {}).get("isError")
         now[0] = expires

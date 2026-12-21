@@ -25,8 +25,8 @@ first. **On Linux (and WSL2), bubblewrap must be installed** (`sudo apt-get inst
 without it. To install the agent yourself, from PyPI with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv tool install olas-ocb-agent                          # the default model (mech:chat, through Pearl Connect)
-uv tool install 'olas-ocb-agent[litellm]'               # also --model litellm:<model> (your own API key), connect:chat@<chain>
+uv tool install olas-ocb-agent                          # the default model (connect:chat, through Pearl Connect)
+uv tool install 'olas-ocb-agent[litellm]'               # also --model litellm:<model> (your own API key)
 ```
 
 Or with the install script (macOS, Linux, WSL2), fetched from the repo, without a checkout:
@@ -80,7 +80,7 @@ without it the agent refuses to start, unless you pass `--sandbox none` to run w
 
 ```bash
 ocb-agent                                                   # your Pearl Connect workspace (found under ~/.operate)
-ocb-agent --model 'mech:<tool>@<mech address>' --model-budget 0.05
+ocb-agent --model 'connect:chat@<mech address>' --model-budget 0.05
 ocb-agent --model litellm:anthropic/claude-sonnet-5-5       # bring your own key (needs the [litellm] extra)
 ocb-agent --dir ~/some/project --model litellm:deepseek/deepseek-v4.1-flash   # any directory, no chain
 ocb-agent --trust-skill <persistent_data>/.claude/skills/<name>/SKILL.md      # a skill as instructions
@@ -90,36 +90,36 @@ ocb-agent --help                                            # every flag, with i
 ocb-agent --version
 ```
 
-- **The default model** is `mech:chat`, the chat mech of your Safe's chain, which is what Pearl Connect launches
-  (`--model 'mech:chat@<mech address>'`). It needs a Pearl Connect workspace, and is paid through Connect from the
-  `--model-budget` (USD, default $0.05 a session). In a plain `--dir` without Connect, use `--model litellm:<model>`.
-- **`connect:chat@<chain>`** (or `connect:chat@<mech address>`, or `connect:chat` for Connect's default) is the same
-  chat mech through Connect's OpenAI-compatible endpoint (`POST /v1/chat/completions`, coming in a Connect release
-  after 0.1.27; see [valory-xyz/connect#140](https://github.com/valory-xyz/connect/pull/140)). Use it once your
-  Connect serves that endpoint; until then keep the default `mech:chat`, which works with every Connect. It needs
-  the `[litellm]` extra, and calls Connect at its own base URL + `/v1` with the token the mech path uses (with caps
-  on, the session's model token). It spends the same `--model-budget` as `mech:chat` (USD, default $0.05 a session;
-  `none` or `inf` for no budget): what Connect bills in `usage.cost` (USD, for a stablecoin- or xDAI-paid mech),
-  or else Connect's `connect.payment` priced as `mech:chat` prices its asset, on the chain and mech the answer
-  names. A call whose charge is still unknown (unpriced, or a failure that may have been paid) counts as the rest of
-  the budget, never as $0, and is listed in
-  the session's calls and cost with the source `unknown`. A session can't be resumed with a `mech:` model after a
-  `connect:` one, or the other way round, since they count spend in different units. Connect signs its own cap per
-  request, so the last call may go past the budget by one call's price. Each call carries one `Idempotency-Key`,
-  and every retry reuses it, so Connect answers a resent call from the one it has and pays once: a refusal Connect
-  says sent nothing (the mech not reached, every slot busy) and a failure with no answer from Connect (a dropped
-  connection, a timeout, a cut-off answer, a plain-text 5xx) are retried, 3 times at most; so is the same key still
-  running (`request-in-flight`), which may yet be paid: the resend under the same key gets that request's answer;
-  a charged or possibly-charged answer is never resent (a charged one is priced from the payment it names).
-  Connect remembers a key in memory only, so once an attempt may have reached it, a sign that Connect restarted (a
-  refused connection, or a changed `x-connect-boot-id`, read before the first call and kept across calls) stops
-  the call, counted as unknown, since a resend there could pay again; a reply kept from a restarted Connect says
-  so in one line. A Connect without the endpoint stops the start with a hint to upgrade it or use `mech:chat`.
+- **The default model** is `connect:chat`, the chat mech of your Safe's chain, through Pearl Connect's
+  OpenAI-compatible endpoint (`POST /v1/chat/completions`, Connect v0.1.29 or later). `connect:chat@<mech address>`
+  names the mech (as Pearl Connect launches the agent), and `connect:chat@<chain>` lets Connect pick that chain's.
+  It needs a Pearl Connect workspace and no extra: the client is the standard library's, so a plain install (and
+  Pearl's) runs it. In a plain `--dir` without Connect, use `--model litellm:<model>`. The `mech:` models of
+  earlier releases are gone: a `mech:` model on the command line fails with one line naming `connect:chat@<address>`.
+- **What it spends:** the `--model-budget` (USD, default $0.05 a session; `none` or `inf` for no budget): what
+  Connect bills in `usage.cost` (USD, for a stablecoin- or xDAI-paid mech), or else Connect's `connect.payment`
+  priced through the mech's payment asset, on the chain and mech the answer names. A call whose charge is still
+  unknown (unpriced, or a failure that may have been paid) counts as the rest of the budget, never as $0, and is
+  listed in the session's calls and cost with the source `unknown`. A session an earlier `mech:` model ran (its
+  spend in the mech's base units) can't be resumed. Connect signs its own cap per request, so the last call may go
+  past the budget by one call's price. Calls go to Connect at its own base URL with the session's model token (caps
+  on) or the workspace token (caps off).
+- **Lost answers are never paid twice.** Each call carries one `Idempotency-Key`, and every retry reuses it, so
+  Connect answers a resent call from the one it has and pays once: a refusal Connect says sent nothing (the mech not
+  reached, every slot busy) and a failure with no answer from Connect (a dropped or reset connection, a timeout, a
+  cut-off or unreadable answer, a plain-text 5xx) are retried, 3 times at most (after 2, 4 and 8 s); so is the same
+  key still running (`request-in-flight`), which may yet be paid: the resend under the same key gets that request's
+  answer; a charged or possibly-charged answer is never resent (a charged one is priced from the payment it names).
+  Only a refused connection or a host name that doesn't resolve counts as never sent. Connect remembers a key in
+  memory only, so once an attempt may have reached it, a sign that Connect restarted (a refused connection, or a
+  changed `x-connect-boot-id`, read before the first call and kept across calls) stops the call, counted as unknown,
+  since a resend there could pay again; a reply kept from a restarted Connect says so in one line. A Connect without
+  the endpoint stops the start with a hint to upgrade it.
 - **LiteLLM model options** go after `?`, joined by `&`: `tools=1` (native tool calling), `provider=<slug>` (pin one
   OpenRouter provider) and `reasoning_effort=none|minimal|low|medium|high|xhigh|max`, sent as LiteLLM's
   `reasoning_effort` (e.g. `--model 'litellm:openai/<model>?reasoning_effort=high'`); which levels a model honours is
   up to its provider. Without the option, requests carry no reasoning setting and the provider's default applies.
-  Mech models can't set it and refuse the option.
+  `connect:` models can't set it and refuse the option.
 - **Approval** defaults to `--approval ask`: every value call shows a one-line summary (amounts in the token's units
   and USD, and the session's caps), plus the agent's one-line reason when it gives one (`pearl ... --reason`),
   and waits for y/N. A call nobody could answer (no terminal, end of input,
@@ -172,10 +172,10 @@ ocb-agent --version
     continues), rather than sending them to fail authentication;
   - a REPL's lasts 24 hours;
   - a `-p` turn's lasts `--turn-seconds` plus 10 minutes, or 2 hours without a deadline;
-  - a mech model's pair is first minted for two minutes, so a failed second mint leaves no day-long orphan. If that
+  - a `connect:` model's pair is first minted for two minutes, so a failed second mint leaves no day-long orphan. If that
     short-lived pair's own slots are what hits `token-limit`, the long-lived pair is tried once more after it expires;
   - every check that can stop the start runs before the mint, so a start that fails on one (a bad `--resume` id or
-    session file, an unknown model spec or payment asset, litellm not installed, ...) mints nothing. If what has to
+    session file, an unknown model spec, litellm not installed for a `litellm:` model, ...) mints nothing. If what has to
     come after the mint fails (binding the broker, writing the shim), the start stops and says until when the
     minted tokens stay live.
 

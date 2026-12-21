@@ -7,7 +7,7 @@
   (`--native-usd <chain>=<price>`); without one, value calls there are refused with that instruction.
 - **Mech payment assets** come from the mech itself (Connect's `mech_tools` reports `payment_token`), so
   every mech request names its mech.
-- **Chat mechs** are the ones Pearl Connect ships, one per chain: `mech:chat` with no address uses the session
+- **Chat mechs** are the ones Pearl Connect ships, one per chain: `connect:chat` with no address uses the safe
   chain's.
 - **Prices are rough**: they show the approval prompt's amounts in USD and set the default native cap ($0.10 at the
   priciest native coin among the wallet's chains; the caps themselves are Connect's, in base units). A
@@ -41,7 +41,7 @@ OLAS_EVM_CHAINS: dict[str, ChainInfo] = {
     "robinhood": ChainInfo("ETH", 3000.0),
 }
 
-# The chat mech per chain, as Pearl Connect launches the agent with it (`--model mech:chat@<mech>`)
+# The chat mech per chain, as Pearl Connect launches the agent with it (`--model connect:chat@<mech>`)
 CHAT_MECHS: dict[str, str] = {
     "gnosis": "0x4a8A3FA1cde489DFec96F8442d65e9526ec3405c",
     "polygon": "0x364b8238C7d9a05e0F68F87cfF364b6aBD926fEc",

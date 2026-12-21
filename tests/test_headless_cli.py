@@ -290,7 +290,7 @@ def test_defaults_are_unchanged(connect_ws, mock, monkeypatch):
     assert seen["caps"] == SessionCaps() and seen["approval"] == "ask"
     assert seen["sessions_dir"] is None and seen["agent_subdir"] == "ocb-agent"
     assert seen["trusted_skills"] == set() and seen["shell_env"] == {}
-    assert seen["model"] == "mech:chat"
+    assert seen["model"] == "connect:chat"
 
 
 @pytest.mark.parametrize(

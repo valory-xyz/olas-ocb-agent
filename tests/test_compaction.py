@@ -1,8 +1,10 @@
 """Context management: one byte measure, tool output cut once on arrival, the fixed parts budgeted first, old outputs
 masked before anything is summarised, and the request size checked before every send."""
 
+import io
 import json
 import os
+import urllib.error
 
 import pytest
 
@@ -23,31 +25,50 @@ from olas_ocb_agent.agent import (
     is_request,
     mask,
 )
-from olas_ocb_agent.connect_client import ConnectError
-from olas_ocb_agent.model import ContextTooLarge, MechModel, ModelError, ScriptedModel
+from olas_ocb_agent.model import ConnectModel, ContextTooLarge, ScriptedModel
 from olas_ocb_agent.shell import ELIDED, MAX_OUTPUT
+
+PRICE = 0.001  # USD Connect bills for each completion
+
+
+def _refused(message):
+    """Connect's not-charged refusal that a resend would meet again: the call fails at once, nothing paid."""
+    body = {"error": {"type": "connect_not_charged", "code": "mech-not-sent-final", "message": message}}
+    return urllib.error.HTTPError(
+        "http://connect/v1/chat/completions", 502, message, {}, io.BytesIO(json.dumps(body).encode())
+    )
 
 
 class Mech:
-    """A chat mech double: a summary request gets `summary` (or fails), any other gets `reply`. Records each prompt."""
+    """The chat mech through Connect, as a double of one attempt (`ConnectModel._send`): a summary request gets
+    `summary` (or fails, unpaid), any other gets `reply`. Records each request's messages."""
 
     def __init__(self, reply="```bash\ncat big\n```", summary="SUMMARY: kept"):
         self.reply, self.summary, self.prompts, self.summaries = reply, summary, [], 0
 
-    def call_tool(self, name, args):
-        msgs = json.loads(args["prompt"])
-        self.prompts.append(msgs)
+    def answer(self, msgs) -> str | None:
         if "Summarise the conversation" in msgs[-1]["content"]:
             self.summaries += 1
             if self.summary is None:
-                raise ConnectError("mech down")
-            text = self.summary
-        else:
-            text = self.reply(msgs) if callable(self.reply) else self.reply
-        return {"delivery_results": {"r": {"result": text}}, "payment": 1}
+                raise _refused("mech down")
+            return self.summary
+        return self.reply(msgs) if callable(self.reply) else self.reply
+
+    def send(self, body: bytes, key: str):
+        msgs = json.loads(body)["messages"]
+        self.prompts.append(msgs)
+        content = self.answer(msgs)
+        return {}, json.dumps({"choices": [{"message": {"content": content}}], "usage": {"cost": PRICE}}).encode()
 
     def sizes(self):
         return [len(json.dumps(p)) for p in self.prompts]
+
+
+def chat(m: Mech, budget: float | None = None) -> ConnectModel:
+    """A connect: model whose Connect is the double `m`."""
+    model = ConnectModel("chat@gnosis", "http://connect", "t", budget)
+    model._send = m.send
+    return model
 
 
 class Shell:
@@ -83,7 +104,7 @@ def test_a_long_output_is_cut_once_on_arrival_and_saved_in_full(tmp_path):
     full = "漢" * 30_000 + "\nERROR: execution reverted"  # ~180 KB as JSON: the error is on the last line
     replies = iter(["```bash\nrun\n```", "done"])
     m = Mech(reply=lambda msgs: next(replies))
-    a = Agent(model=MechModel(m, tool="chat"), shell=Shell(full, home=tmp_path, rc=1), system_prompt="s")
+    a = Agent(model=chat(m), shell=Shell(full, home=tmp_path, rc=1), system_prompt="s")
     a.send("go")
     seen = a.messages[3]["content"]
     assert len(json.dumps(seen)) < 12_500 and "ERROR: execution reverted" in seen and seen.startswith("<returncode>1")
@@ -105,13 +126,13 @@ def test_a_linked_outputs_directory_is_refused_and_nothing_is_written_outside(tm
     (home / linked).parent.mkdir(parents=True)
     outside.mkdir()
     os.symlink(outside, home / linked)  # what a process the agent started could swap in at any moment
-    a = Agent(model=MechModel(Mech(), tool="chat"), shell=Shell("", home=home), system_prompt="s")
+    a = Agent(model=chat(Mech()), shell=Shell("", home=home), system_prompt="s")
     assert "could not be saved" in a._observation({"output": "x" * 20_000, "returncode": 0})
     assert list(outside.iterdir()) == []
 
 
 def test_the_note_says_when_the_shell_cut_the_output_first_and_only_the_newest_outputs_are_kept(tmp_path):
-    a = Agent(model=MechModel(Mech(), tool="chat"), shell=Shell("", home=tmp_path), system_prompt="s")
+    a = Agent(model=chat(Mech()), shell=Shell("", home=tmp_path), system_prompt="s")
     guarded = "a" * 20_000 + f"\n[... 5 {ELIDED} (head, grep, tail) ...]\n" + "b" * 20_000
     note = a._observation({"output": guarded, "returncode": 0})
     assert f"already cut by the shell to {MAX_OUTPUT:,} characters" in note and "full output" not in note
@@ -123,7 +144,7 @@ def test_the_note_says_when_the_shell_cut_the_output_first_and_only_the_newest_o
 def test_old_outputs_are_masked_oldest_first_and_the_newest_two_kept(tmp_path):
     ids = [f"0x{i:040x}" for i in range(1, 6)] + ["0x" + "ab" * 32]
     m = Mech()
-    a = Agent(model=MechModel(m, tool="chat"), shell=None, system_prompt="sys", session=Session.new(tmp_path))
+    a = Agent(model=chat(m), shell=None, system_prompt="sys", session=Session.new(tmp_path))
     a._add({"role": "user", "content": "go"})
     for i in range(9):
         a._add({"role": "assistant", "content": f"```bash\ncmd {i}\n```"})
@@ -157,7 +178,7 @@ def test_a_long_mech_session_masks_rarely_never_summarises_and_stays_under_the_c
     m = Mech()
     out = ("x" * 70 + ' "q" €\n') * 400  # ~32,000 characters, quotes and multibyte: cut to 12 KB on arrival
     sys = "sys " * 5000  # a 20 KB system prompt, as Pearl's
-    a = Agent(model=MechModel(m, tool="chat"), shell=Shell(out), system_prompt=sys, session=Session.new(tmp_path))
+    a = Agent(model=chat(m), shell=Shell(out), system_prompt=sys, session=Session.new(tmp_path))
     a.config.step_limit = 60
     a.send("go")
     masks = [e for e in a.session.events() if e["type"] == "mask"]
@@ -171,7 +192,7 @@ def test_a_summary_keeps_the_first_task_the_latest_message_and_itself_verbatim(t
     # a 30 KB system prompt and replies too long to mask: only a summary makes room, and it never wipes the summary
     m = Mech(reply="```bash\necho " + "y" * 8_000 + "\n```")
     sess = Session.new(tmp_path)
-    a = Agent(model=MechModel(m, tool="chat"), shell=Shell("ok"), system_prompt="s" * 30_000, session=sess)
+    a = Agent(model=chat(m), shell=Shell("ok"), system_prompt="s" * 30_000, session=sess)
     a.config.step_limit = 3
     a.send("first task")
     a.config.step_limit = 20
@@ -185,7 +206,7 @@ def test_a_summary_keeps_the_first_task_the_latest_message_and_itself_verbatim(t
 def test_a_failed_summary_goes_on_cuts_older_replies_and_waits_before_the_next(tmp_path):
     m = Mech(summary=None)
     infos = []
-    a = Agent(model=MechModel(m, tool="chat"), shell=None, system_prompt="sys", session=Session.new(tmp_path))
+    a = Agent(model=chat(m), shell=None, system_prompt="sys", session=Session.new(tmp_path))
     a._add({"role": "user", "content": "go"})
     for i in range(12):
         a._add({"role": "assistant", "content": f"{i}" + "x" * 8_000 + "END"})
@@ -205,7 +226,7 @@ def test_a_failed_summary_goes_on_cuts_older_replies_and_waits_before_the_next(t
 def test_a_failing_summary_is_tried_every_few_steps_not_every_step():
     # ~12 KB replies: with the newest 2 replies and outputs kept whole, the older replies are cut instead
     m = Mech(reply="```bash\ncat > f.py <<'X'\n" + 'print("hi")\n' * 1_000 + "X\n```", summary=None)
-    a = Agent(model=MechModel(m, tool="chat"), shell=Shell("o" * 20_000), system_prompt="s" * 30_000)
+    a = Agent(model=chat(m), shell=Shell("o" * 20_000), system_prompt="s" * 30_000)
     a.config.step_limit = 30
     a.send("write the files")
     steps = len(m.prompts) - m.summaries
@@ -219,14 +240,14 @@ def test_after_a_failed_summary_a_request_over_the_cap_tries_the_summary_again_o
     class Flaky(Mech):
         fails = 1
 
-        def call_tool(self, name, args):
-            if "Summarise the conversation" in json.loads(args["prompt"])[-1]["content"] and self.fails:
+        def answer(self, msgs):
+            if "Summarise the conversation" in msgs[-1]["content"] and self.fails:
                 self.fails -= 1
-                raise ConnectError("mech timeout")
-            return super().call_tool(name, args)
+                raise _refused("mech timeout")
+            return super().answer(msgs)
 
     m = Flaky(reply="```bash\ncat > f.py <<'X'\n" + 'print("hi")\n' * 2_857 + "X\n```")
-    a = Agent(model=MechModel(m, tool="chat"), shell=Shell("o" * 12_000), system_prompt="s" * 5_000)
+    a = Agent(model=chat(m), shell=Shell("o" * 12_000), system_prompt="s" * 5_000)
     with pytest.raises(ContextTooLarge, match="over the 100000-byte limit"):
         a.send("write the files")
     assert m.fails == 0 and a.n_calls < a._summary_after  # failed, and still within the wait
@@ -239,7 +260,7 @@ def test_long_unmaskable_replies_never_leave_the_session_stuck():
     # a 30 KB system prompt, ~30 KB heredoc replies, 20 KB outputs: the summary request is cut to fit, so the session
     # recovers, and /compact works in the same state
     m = Mech(reply="```bash\ncat > f.py <<'X'\n" + 'print("hi")\n' * 2_142 + "X\n```")
-    a = Agent(model=MechModel(m, tool="chat"), shell=Shell("o" * 20_000), system_prompt="s" * 30_000)
+    a = Agent(model=chat(m), shell=Shell("o" * 20_000), system_prompt="s" * 30_000)
     a.config.step_limit = 30
     a.send("write the files")
     assert len(m.prompts) - m.summaries == 30 and m.summaries >= 1 and max(m.sizes()) < 100_000
@@ -253,7 +274,7 @@ def test_long_unmaskable_replies_never_leave_the_session_stuck():
 
 def test_a_summary_request_that_would_be_over_the_cap_is_cut_to_fit():
     m = Mech(summary="S" * 20_000)  # and a summary over its limit is cut to it
-    a = Agent(model=MechModel(m, tool="chat"), shell=None, system_prompt="s" * 30_000)
+    a = Agent(model=chat(m), shell=None, system_prompt="s" * 30_000)
     a._add({"role": "user", "content": "go"})
     for i in range(6):
         a._add({"role": "assistant", "content": f"reply {i} " + "x" * 30_000})
@@ -281,7 +302,7 @@ def test_the_over_limit_error_says_what_already_ran_and_what_to_do():
 
 
 def test_a_user_message_that_looks_like_an_observation_is_never_masked():
-    a = Agent(model=MechModel(Mech(), tool="chat"), shell=None, system_prompt="s")
+    a = Agent(model=chat(Mech()), shell=None, system_prompt="s")
     paste = "<returncode>1</returncode> was in my CI log; here it is:\n" + "log line\n" * 2_000
     a._add({"role": "user", "content": "go"})
     a._add({"role": "user", "content": paste})
@@ -295,19 +316,17 @@ def test_a_user_message_that_looks_like_an_observation_is_never_masked():
 
 def test_a_paste_that_fits_is_sent_verbatim_and_one_too_big_is_refused_unpaid():
     m = Mech(reply="noted")
-    a = Agent(model=MechModel(m, tool="chat"), shell=None, system_prompt="s" * 20_000)
+    a = Agent(model=chat(m), shell=None, system_prompt="s" * 20_000)
     paste = "data " * 8_000 + "\nNow sum the column."  # 40 KB with a 20 KB system prompt: 60 KB fits the 90 KB budget
     assert a.send(paste) == "noted" and m.prompts[0][-1]["content"] == paste
     with pytest.raises(ContextTooLarge, match="save long text to a file"):
         a.send("x" * 150_000)
     assert len(m.prompts) == 1 and all(len(x["content"]) < 150_000 for x in a.messages)  # never sent, never logged
-    with pytest.raises(ModelError, match="not sent"):  # MechModel's own refusal stays, behind the agent's
-        MechModel(m, tool="chat").query([{"role": "user", "content": "漢" * 20_000}])
 
 
 def test_a_system_prompt_that_leaves_too_little_room_fails_before_any_paid_call():
     m = Mech()
-    a = Agent(model=MechModel(m, tool="chat"), shell=None, system_prompt="s" * 70_000)
+    a = Agent(model=chat(m), shell=None, system_prompt="s" * 70_000)
     with pytest.raises(ContextTooLarge, match="the system prompt is 70033 bytes"):  # as sent: the whole message
         a.send("hi")
     assert m.prompts == []
@@ -349,13 +368,11 @@ def test_a_session_logged_by_0_1_2_still_replays_and_resumes(tmp_path):
 
 
 class Truncated(Mech):
-    """The chat mech whose summary reply is cut off before it begins: paid, and its delivery's result is None."""
+    """The chat mech whose summary reply is cut off before it begins: paid, and its content is None."""
 
-    def call_tool(self, name, args):
-        out = super().call_tool(name, args)
-        if "Summarise the conversation" in json.loads(args["prompt"])[-1]["content"]:
-            out["delivery_results"] = {"r": {"response": {"result": None}}}
-        return out
+    def answer(self, msgs):
+        text = super().answer(msgs)
+        return None if "Summarise the conversation" in msgs[-1]["content"] else text
 
 
 def _long_history(a):
@@ -368,15 +385,15 @@ def test_a_summary_delivered_empty_is_a_failed_summary_and_its_payment_is_counte
     """A paid summary with no text keeps the history: no "None" summary replaces it, the call is counted, and the
     next summary waits SUMMARY_RETRY calls, as after an error."""
     m, infos = Truncated(), []
-    model = MechModel(m, tool="chat", budget=100)
+    model = chat(m, budget=1.0)
     a = Agent(model=model, shell=None, system_prompt="sys", session=Session.new(tmp_path))
     _long_history(a)
     before = list(a.messages)
     a.compact(UI(on_info=infos.append))
     assert a.messages == before and a.n_compactions == 0 and m.summaries == 1
     assert infos == [infos[0]] and "the summary failed, going on without it" in infos[0]
-    assert "mech delivered an empty result" in infos[0] and "compacted" not in " ".join(infos)
-    assert model.spent == 1 and a.n_calls == 1 and a._summary_after == 1 + SUMMARY_RETRY
+    assert "returned no text" in infos[0] and "compacted" not in " ".join(infos)
+    assert model.spent == PRICE and a.n_calls == 1 and a._summary_after == 1 + SUMMARY_RETRY
     assert not any(e["type"] == "compaction" for e in a.session.events())
 
 
@@ -396,7 +413,7 @@ def test_the_summary_request_leaves_the_model_room_to_answer_oldest_outputs_firs
     """A model with a bounded reply (the chat mech) keeps the summary request to its `summary_input_share` of the
     target: the oldest command outputs it covers become stubs first, and the newer ones stay whole when that is
     enough. A model without one (litellm:) keeps the whole target."""
-    share = MechModel.summary_input_share
+    share = ConnectModel.summary_input_share
     assert share == 0.5
 
     def history(a):
@@ -406,7 +423,7 @@ def test_the_summary_request_leaves_the_model_room_to_answer_oldest_outputs_firs
             a._add(obs_msg(f"out {i} " + "x" * 11_000))
 
     m = Mech()
-    a = Agent(model=MechModel(m, tool="chat"), shell=None, system_prompt="sys")
+    a = Agent(model=chat(m), shell=None, system_prompt="sys")
     history(a)
     assert len(json.dumps(a.messages)) > share * 90_000  # under the target, over the share
     a.compact()

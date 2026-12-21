@@ -203,7 +203,7 @@ module ocb_agent {
     keepM, keepT,
   }
 
-  // a marketplace model call (MechModel): the request goes out and is paid; the follow-up may fail
+  // a marketplace model call: the request goes out and is paid; the follow-up may fail
   action modelCall = all {
     p.mem.model + MODEL_PRICE <= BUDGET,
     nondet followUpFails = Set(true, false).oneOf()

@@ -231,24 +231,28 @@ def test_broker_catch_all_turns_errors_into_refusals(connect_ws, mock, monkeypat
 
 def test_make_model_errors_and_kinds(mock):
     up = ConnectClient(mock.url, mock.token)
-    with pytest.raises(ValueError, match="mech model needs"):
-        make_model("mech:chat", None)
+    with pytest.raises(ValueError, match="connect model needs"):
+        make_model("connect:chat", None)
     with pytest.raises(ValueError, match="unknown model spec"):
         make_model("facilitator:gemini-2.5-flash", up)  # removed: the chat mech serves the default model
     assert make_model("litellm:openrouter/x?tools=1&provider=fireworks", None).tools is True
-    assert make_model("mech:chat@0xabc", up, model_budget=5).priority_mech == "0xabc"
-    with pytest.raises(ValueError, match="reasoning_effort is for a litellm: model"):
-        make_model("mech:chat?reasoning_effort=high", up)
+    m = make_model("connect:chat@0xabc", up, model_budget=5)
+    assert (m.model, m.budget, m.url) == ("chat@0xabc", 5, f"{up.base_url}/v1/chat/completions")
+    for spec in ("mech:chat", "mech:chat@0xabc", "mech:chat?reasoning_effort=high", "mech:other"):
+        with pytest.raises(ValueError, match=r"^mech: models are no longer supported: use --model connect:chat@"):
+            make_model(spec, up)  # removed: one line that names its replacement
 
 
-def test_build_budget_conversion_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
+def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
     from mock_connect.server import LLM_MECH
 
-    rt = build(connect_ws, model=f"mech:chat@{LLM_MECH}", approval="auto", sandbox="none", model_budget=0.05)
-    assert rt.agent.model.budget == 5 * 10**16  # $0.05 on gnosis: native xDAI at $1, 18 decimals
+    rt = build(connect_ws, model=f"connect:chat@{LLM_MECH}", approval="auto", sandbox="none", model_budget=0.05)
+    assert rt.agent.model.budget == 0.05  # USD, as Connect bills it
     rt.close()
-    with pytest.raises(ValueError, match="payment asset"):  # no mech named: its asset can't be known
+    minted = len(mock.minted)
+    with pytest.raises(ValueError, match="mech: models are no longer supported"):  # before anything is minted
         build(connect_ws, model="mech:other", approval="auto", sandbox="none")
+    assert len(mock.minted) == minted
     sess = build(connect_ws, model=ScriptedModel(["hi"]), approval="auto", sandbox="none")
     sess.policy.approved.add(("r1", "h"))  # a call the broker approved during the session
     sess.agent.model.spent = 7  # a model with its own budget

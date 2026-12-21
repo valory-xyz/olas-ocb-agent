@@ -1,6 +1,5 @@
-"""LitellmModel (with a fake litellm), MechModel edges, the `pearl` CLI and the olas-ocb-agent REPL."""
+"""LitellmModel (with a fake litellm), the `pearl` CLI and the olas-ocb-agent REPL."""
 
-import json
 import sys
 import types
 
@@ -8,8 +7,7 @@ import pytest
 from mock_connect.server import LLM_MECH
 
 from olas_ocb_agent import cli, pearl_cli
-from olas_ocb_agent.connect_client import ConnectError
-from olas_ocb_agent.model import LitellmModel, MechModel, ModelError, extract_mech_answer, mech_charge, parse_spec
+from olas_ocb_agent.model import LitellmModel, ModelError, parse_spec
 
 # ---- LitellmModel ------------------------------------------------------------------
 
@@ -82,144 +80,6 @@ def test_litellm_reasoning_effort_is_sent_only_when_set(monkeypatch):
 
 def test_parse_spec_options():
     assert parse_spec("m?tools=0&flag&provider=a") == ("m", {"tools": False, "flag": True, "provider": "a"})
-
-
-# ---- MechModel and answer extraction ------------------------------------------------
-
-
-class _Client:
-    def __init__(self, replies):
-        self.replies = list(replies)
-
-    def call_tool(self, name, args):
-        r = self.replies.pop(0)
-        if isinstance(r, Exception):
-            raise r
-        return r
-
-
-def test_mech_model_pending_then_delivered_and_errors():
-    delivered = {"delivery_results": {"r": {"response": {"text": "hi"}}}, "payment": 7}
-    m = MechModel(_Client([{"pending_request_ids": ["r"]}, delivered]), tool="chat", budget=100)
-    assert m.query([{"role": "user", "content": "x"}])["content"] == "hi" and m.spent == 7
-    with pytest.raises(ModelError, match="budget exhausted"):
-        MechModel(_Client([ConnectError("price 9 exceeds max_payment 1")]), tool="chat", budget=1).query([])
-    with pytest.raises(ModelError, match="mech model call failed"):
-        MechModel(_Client([ConnectError("down")]), tool="chat").query([])
-    with pytest.raises(ModelError, match="budget exhausted"):
-        MechModel(_Client([]), tool="chat", budget=0).query([])
-    expired = ConnectError("HTTP 401: rule 'token-expired': this token expired")  # the model's session token
-    with pytest.raises(ModelError, match=r"the user can restart ocb-agent \(--resume continues the session\)"):
-        MechModel(_Client([expired]), tool="chat").query([])
-
-
-def test_mech_model_real_answers():
-    """A real Connect's answers: the inline off-chain envelope two wrappers deep, the mech report's payment label
-    (a dict) where the charge would be, and mech_result's shape when the delivery comes after a poll."""
-    envelope = {
-        "request_id": "1",
-        "status": "ok",
-        "content_cid": "f0170",
-        "response": {"schema_version": "2.0", "requestId": 1, "result": "ok\n```bash\nls\n```", "tool": "chat"},
-    }
-    label = {"delivery_results": {"r": envelope}, "payment": {"type": "usdc", "note": "x"}}
-    m = MechModel(_Client([label]), tool="chat", budget=100)
-    out = m.query([{"role": "user", "content": "x"}])
-    assert out["content"] == "ok\n```bash\nls\n```" and m.spent == 100 and out["usage"]["mech_payment"] == 100
-    polled = [
-        {"pending_request_ids": ["r"], "payment": 20000},
-        {"request_id": "r", "delivered": False, "note": "no delivery yet"},
-        {"request_id": "r", "delivered": True, "result": envelope},
-    ]
-    m = MechModel(_Client(polled), tool="chat", budget=10**6)
-    assert m.query([])["content"].startswith("ok") and m.spent == 20000
-    m = MechModel(_Client([{"pending_request_ids": ["r"], "payment": 5}, ConnectError("gone")]), tool="chat")
-    with pytest.raises(ModelError, match="mech model call failed"):
-        m.query([])
-    assert m.spent == 5  # paid, then the poll failed: the charge from mech_request's answer counts
-
-
-def test_mech_charge():
-    assert [mech_charge({"payment": p}, 9) for p in (7, "7", 0, -3, 2.0)] == [7, 7, 0, 0, 2]
-    for garbage in ({"type": "usdc"}, [1], "lots", True, float("inf"), None):
-        assert mech_charge({"payment": garbage}, 9) == 9
-    assert mech_charge({}, 9) == 9 and mech_charge({}, None) == 0
-
-
-def test_a_paid_mech_call_whose_follow_up_fails_is_counted_as_a_call():
-    """mech_request paid, then mech_result fails: the payment is spent, and the error carries model_cost so the agent
-    counts the call (model_calls) as it counts an empty result."""
-    from olas_ocb_agent.agent import Agent
-
-    class Client:
-        def call_tool(self, name, args):
-            if name == "mech_request":
-                return {"payment": 7, "pending_request_ids": ["r"]}
-            raise ConnectError("HTTP 502: bad gateway")
-
-    model = MechModel(Client(), tool="chat", budget=100)
-    agent = Agent(model=model, shell=None, system_prompt="sys")
-    with pytest.raises(ModelError, match="mech model call failed: HTTP 502") as e:
-        agent._query([{"role": "user", "content": "hi"}])
-    assert model.spent == 7 and e.value.model_cost == 0.0 and agent.n_calls == 1
-
-    class Unpaid:
-        def call_tool(self, name, args):
-            raise ConnectError("refused before payment")
-
-    agent = Agent(model=MechModel(Unpaid(), tool="chat"), shell=None, system_prompt="sys")
-    with pytest.raises(ModelError) as e:
-        agent._query([{"role": "user", "content": "hi"}])
-    assert not hasattr(e.value, "model_cost") and agent.n_calls == 0  # nothing paid: no call counted
-
-
-def test_extract_mech_answer_shapes():
-    with pytest.raises(ModelError):
-        extract_mech_answer({})
-    with pytest.raises(ModelError):
-        extract_mech_answer({"delivered": False, "completion": None})
-    # the bench stand-in: one wrapper around a message
-    assert extract_mech_answer({"delivery_results": {"r": {"requestId": "r", "result": {"content": "s"}}}}) == "s"
-    assert extract_mech_answer({"delivery_results": {"r": {"result": {"completion": "c"}}}}) == "c"
-    assert extract_mech_answer({"delivery_results": {"r": {"response": {"text": "hi"}}}}) == "hi"
-    # a mech's inline off-chain envelope: response, then result
-    env = {"request_id": "1", "status": "ok", "response": {"schema_version": "2.0", "result": "two", "tool": "chat"}}
-    assert extract_mech_answer({"delivery_results": {"r": env}}) == "two"
-    assert extract_mech_answer({"delivery_results": {"r": env}, "completion": "connect's"}) == "two"
-    # a result file (one wrapper around the text), and mech_result's answer
-    assert extract_mech_answer({"delivery_results": {"r": {"result": "file"}}}) == "file"
-    assert extract_mech_answer({"request_id": "r", "delivered": True, "result": env}) == "two"
-    # Connect's top-level completion: when the delivery holds no text, or only an empty one, or none came
-    tool_call = {"response": {"result": {"content": None, "tool_calls": [{}]}}}
-    assert extract_mech_answer({"delivery_results": {"r": tool_call}, "completion": "```bash\nls\n```"}) == (
-        "```bash\nls\n```"
-    )
-    empty = {"delivery_results": {"r": {"result": {"content": ""}}}}
-    assert extract_mech_answer({**empty, "completion": "c"}) == "c"
-    assert extract_mech_answer({"completion": "only"}) == "only"
-    # no text at all (a reply cut off before it began): an error, never "" or "None" taken as the reply
-    cut = {"request_id": "1", "status": "ok", "response": {"schema_version": "2.0", "result": None, "tool": "chat"}}
-    for res in (
-        empty,
-        {"delivery_results": {"r": cut}},
-        {"delivery_results": {"r": cut}, "completion": None},
-        {"delivery_results": {"r": cut}, "completion": "  \n"},
-        {"delivery_results": {"r": {"result": " "}}},
-        {"delivery_results": {"r": None}},
-        {"request_id": "r", "delivered": True, "result": None},
-        {"completion": " "},
-    ):
-        with pytest.raises(ModelError, match=r"mech delivered (an empty result|no result)"):
-            extract_mech_answer(res)
-    # an older Connect: blank text beside tool calls, and no completion: the delivery as JSON, as before
-    calls = {"content": "", "tool_calls": [{"function": {"name": "bash", "arguments": '{"command": "ls"}'}}]}
-    assert json.loads(extract_mech_answer({"delivery_results": {"r": {"response": {"result": calls}}}})) == calls
-    # garbage: never a crash, the unread payload as text
-    assert extract_mech_answer({"delivery_results": {"r": {"result": {"other": 1}}}}) == '{"other": 1}'
-    assert extract_mech_answer({"delivery_results": {"r": {"response": {"result": [1, 2]}}}}) == "[1, 2]"
-    assert extract_mech_answer({"delivery_results": {"r": {"response": {"result": 3}}}}) == "3"
-    assert extract_mech_answer({"delivery_results": {"r": {"status": "error"}}}) == '{"status": "error"}'
-    assert extract_mech_answer({"delivery_results": {"r": "plain"}}) == "plain"
 
 
 # ---- the pearl CLI ---------------------------------------------------------------------
@@ -332,7 +192,7 @@ def test_the_repl_starts_each_turn_with_prompts_allowed(connect_ws, mock, monkey
     cli._cancel.set()
     replies = iter(["hello", "/exit"])
     monkeypatch.setattr("builtins.input", lambda *a: next(replies))
-    assert cli.main(["--dir", str(connect_ws), "--sandbox", "none", "--model", f"mech:chat@{LLM_MECH}"]) == 0
+    assert cli.main(["--dir", str(connect_ws), "--sandbox", "none", "--model", f"connect:chat@{LLM_MECH}"]) == 0
     assert seen == [False]
 
 
@@ -377,7 +237,7 @@ def test_cli_main_paths(connect_ws, mock, monkeypatch, capsys):
     assert cli.main([]) == 2
     mock.s.llm_backend = lambda msgs: "DONE: hi there"
     mock.s.prepaid = 10**18
-    args = ["--dir", str(connect_ws), "--model", f"mech:chat@{LLM_MECH}", "--sandbox", "none"]
+    args = ["--dir", str(connect_ws), "--model", f"connect:chat@{LLM_MECH}", "--sandbox", "none"]
     assert cli.main([*args, "-p", "hello"]) == 0
     replies = iter(["", "/cost", "/compact", "chat", "boom", "stop", "/exit"])
     monkeypatch.setattr("builtins.input", lambda *a: next(replies))
@@ -422,13 +282,6 @@ def test_headless_model_error_exits_cleanly(connect_ws, mock, monkeypatch, capsy
     monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": Broken()}))
     assert cli.main(["--dir", str(connect_ws), "--sandbox", "none", "-p", "hi"]) == 1
     assert "[model] budget exhausted" in capsys.readouterr().err
-
-
-def test_mech_model_counts_a_paid_call_whose_follow_up_fails():
-    m = MechModel(_Client([{"pending_request_ids": ["r"]}, ConnectError("down")]), tool="chat", budget=100)
-    with pytest.raises(ModelError, match="mech model call failed"):
-        m.query([{"role": "user", "content": "x"}])
-    assert m.spent == 100  # paid (up to the cap it sent), so it counts against the budget
 
 
 def test_litellm_model_prefers_what_openrouter_billed(monkeypatch):
