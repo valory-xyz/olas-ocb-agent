@@ -731,6 +731,7 @@ class _Redirecting(http.server.BaseHTTPRequestHandler):
 
     def _redirect(self):
         self.seen.append((self.command, self.headers.get("Authorization")))
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))  # read it all: Windows aborts an unread request
         self.send_response(self.status)
         self.send_header("Location", "http://198.51.100.1/steal")
         self.send_header("Content-Length", "0")
