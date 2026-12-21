@@ -90,6 +90,16 @@ class MockState:
     connect_settle_failures: int = 0
     market_lock: object = field(default_factory=threading.Lock)
     mechs: dict = field(default_factory=dict)  # filled in __post_init__, priced in the chain's mech asset
+    # POST /v1/chat/completions: the next requests' injected outcomes, in order (keys of COMPLETION_FAULTS)
+    completion_faults: list = field(default_factory=list)
+    # (token, Idempotency-Key) -> (request hash, answer or the possibly-charged CompletionError it ended in);
+    # in memory, as Connect's: a restart forgets it
+    completion_keys: dict = field(default_factory=dict)
+    boot_id: str = field(default_factory=lambda: secrets.token_hex(8))  # x-connect-boot-id: fixed per process
+    completion_boot_id: bool = True  # False: an older Connect, no x-connect-boot-id header
+    completion_requests: list = field(default_factory=list)  # every request: {"key", "body"} (tests read it)
+    completion_cost: bool = True  # usage.cost in USD (stablecoins and xDAI); False: a charge Connect can't price
+    completion_legacy_retry: bool = False  # an older Connect: x-should-retry false on every not-charged refusal
 
     def __post_init__(self):
         p = chain_profile(self.chain)
@@ -165,6 +175,45 @@ REQUIRED = {
 
 class ToolError(Exception):
     pass
+
+
+# ---- Connect's OpenAI-compatible chat completions endpoint (connect/server/completions.py), in miniature --------
+NOT_CHARGED, CHARGED, POSSIBLY_CHARGED = "connect_not_charged", "connect_charged", "connect_possibly_charged"
+CHAT_ROLES = ("system", "developer", "user", "assistant")
+CHAT_PROMPT_LIMIT = 100_000  # the chat mech's request limit, in bytes of the messages as JSON
+# injectable outcomes: (status, type, code, message), each answered before (or, possibly-charged, after) payment
+# faults of the transport, not answers of Connect: a plain-text 500, a connection dropped after payment, a body
+# broken off after payment, and a Connect restart before the request (its per-key memory and boot id renewed)
+TRANSPORT_FAULTS = ("text500", "drop", "partial", "restart")
+COMPLETION_FAULTS = {
+    "busy": (503, NOT_CHARGED, "completions-busy", "4 completions are already waiting on a mech; nothing was sent"),
+    "not-sent": (502, NOT_CHARGED, "mech-not-sent", "the mech was not reached; nothing was sent"),
+    "in-flight": (409, NOT_CHARGED, "request-in-flight", "another request under this Idempotency-Key is running"),
+    "funds": (402, NOT_CHARGED, "insufficient-funds", "the safe cannot fund the mech's prepaid balance"),
+    "possibly": (424, POSSIBLY_CHARGED, "mech-outcome-unknown", "the answer was lost; it may have been paid for"),
+    "pending": (424, CHARGED, "mech-answer-pending", "the mech was paid and did not deliver in time"),
+}
+
+
+class CompletionError(Exception):
+    """An OpenAI-style error answer, as Connect's endpoint words it."""
+
+    def __init__(self, status: int, kind: str, code: str, message: str):
+        super().__init__(message)
+        self.status, self.kind, self.code, self.message = status, kind, code, message
+
+    def body(self) -> dict:
+        return {"error": {"message": self.message, "type": self.kind, "param": None, "code": self.code}}
+
+    def headers(self, legacy: bool = False) -> dict:
+        """`x-should-retry`: true on the refusals a retry may clear; false on every other Connect type. A legacy
+        Connect sends false on every one of them."""
+        if self.kind not in (NOT_CHARGED, CHARGED, POSSIBLY_CHARGED):
+            return {}
+        return {"x-should-retry": "true" if self.code in RETRY_CODES and not legacy else "false"}
+
+
+RETRY_CODES = ("completions-busy", "mech-not-sent", "request-in-flight")
 
 
 class Timeoutish(Exception):
@@ -405,14 +454,80 @@ class MockConnect:
             def do_GET(self):
                 if not self._auth():
                     return
-                if urlsplit(self.path).path.rstrip("/") == "/wallet":
+                path = urlsplit(self.path).path.rstrip("/")
+                if path == "/wallet":
                     try:
                         with mock.lock:
                             mock.authorize(self.tok, "wallet_info", {})
                             return self._send(200, mock.rest_wallet())
                     except GrantRefused as e:
                         return self._send(e.status, {"detail": str(e)})
+                if path == "/v1/models":  # any valid token may read it
+                    return self._send(200, mock.list_models(), self._boot())
                 self._send(404, {"detail": "not found"})
+
+            def _boot(self, extra=None):
+                return {**(extra or {}), **({"x-connect-boot-id": mock.s.boot_id} if mock.s.completion_boot_id else {})}
+
+            def _completion(self, body):
+                faults = mock.s.completion_faults
+                transport = faults.pop(0) if faults and faults[0] in TRANSPORT_FAULTS else None
+                if transport == "text500":  # a proxy's (or a crashed server's) plain-text error: no Connect body
+                    return self._send_text(500, "Internal Server Error")
+                if transport == "restart":
+                    with mock.lock:
+                        mock.restart()
+                try:
+                    with mock.lock:
+                        answer = mock.chat_completion(self.tok, body, self.headers.get("Idempotency-Key"))
+                except CompletionError as e:
+                    headers = self._boot(e.headers(mock.s.completion_legacy_retry))
+                    if transport == "partial":  # the error's body breaks off half way
+                        data = json.dumps(e.body()).encode()
+                        return self._send_cut(e.status, "application/json", data, len(data) // 2, headers)
+                    return self._send(e.status, e.body(), headers)
+                if transport == "drop":  # paid, then the connection drops before any answer
+                    self.close_connection = True
+                    return None
+                streamed = bool(body.get("stream"))
+                if streamed:
+                    include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+                    chunks = completion_chunks(answer, include_usage)
+                    data = b"".join(f"data: {json.dumps(c)}\n\n".encode() for c in chunks) + b"data: [DONE]\n\n"
+                else:
+                    data = json.dumps(answer).encode()
+                if transport != "partial":
+                    if not streamed:
+                        return self._send(200, answer, self._boot())
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    for k, v in self._boot().items():
+                        self.send_header(k, v)
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return None
+                # paid, then the body breaks off
+                ctype, cut = ("text/event-stream", data.index(b"\n\n") + 2) if streamed else ("application/json", None)
+                return self._send_cut(200, ctype, data, cut or len(data) // 2, self._boot())
+
+            def _send_cut(self, code, ctype, data, cut, headers):
+                """A body that breaks off: shorter than its Content-Length said."""
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data[:cut])
+                self.close_connection = True
+
+            def _send_text(self, code, text):
+                b = text.encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
 
             def do_POST(self):
                 path = urlsplit(self.path).path.rstrip("/")
@@ -427,6 +542,8 @@ class MockConnect:
                     return
                 if path == "/mcp":
                     return self._mcp(body)
+                if path == "/v1/chat/completions":
+                    return self._completion(body)
                 if path == "/tokens" and mock.scoped:  # served only with the scoped_tokens switch
                     try:
                         with mock.lock:
@@ -1007,3 +1124,128 @@ class MockConnect:
 
     def t_mech_result(self, a):
         raise ToolError("no pending request with that id")
+
+    # ---- POST /v1/chat/completions, GET /v1/models ------------------------
+    def chat_models(self) -> dict:
+        """model id -> the chat mech it pays: `chat@<chain>` for the mock's chain."""
+        return {f"chat@{self.s.chain}": next(m for m, v in self.s.mechs.items() if "chat" in v["tools"])}
+
+    def list_models(self) -> dict:
+        data = [{"id": m, "object": "model", "created": 0, "owned_by": "olas-mech"} for m in self.chat_models()]
+        return {"object": "list", "data": data}
+
+    def _resolve_model(self, name: str) -> tuple[str, str] | None:
+        wanted = str(name or "").strip().lower()
+        models = self.chat_models()
+        if wanted in ("", "chat"):
+            return next(iter(models.items()))
+        key = wanted.removeprefix("chat@")
+        return next(((i, m) for i, m in models.items() if key in (i.removeprefix("chat@"), m.lower())), None)
+
+    def _check_completion(self, body) -> tuple[str, str, str]:
+        """(model id, mech, prompt), or a refusal before anything is paid, as Connect checks them."""
+        if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
+            raise CompletionError(400, "invalid_request_error", "invalid-body", "messages: a non-empty list")
+        if body.get("n") not in (None, 1):
+            raise CompletionError(400, "invalid_request_error", "n-unsupported", "only one choice is served")
+        if body.get("tools") or body.get("functions"):
+            raise CompletionError(400, "invalid_request_error", "tools-unsupported", "tool calling is not supported")
+        model = self._resolve_model(body.get("model", ""))
+        if model is None:
+            served = ", ".join(self.chat_models())
+            raise CompletionError(404, "invalid_request_error", "model_not_found", f"not served (served: {served})")
+        for i, m in enumerate(body["messages"]):
+            content = m.get("content") if isinstance(m, dict) else None
+            if not isinstance(m, dict) or m.get("role") not in CHAT_ROLES or m.get("tool_calls"):
+                problem = f"role must be one of {', '.join(CHAT_ROLES)} (no tool calls)"
+            elif not (content is None or isinstance(content, str)):
+                problem = "content must be a string"
+            else:
+                continue
+            raise CompletionError(400, "invalid_request_error", "invalid-message", f"messages[{i}]: {problem}")
+        prompt = json.dumps(body["messages"])
+        if (n := len(prompt.encode())) > CHAT_PROMPT_LIMIT:
+            raise CompletionError(
+                400,
+                "invalid_request_error",
+                "context_length_exceeded",
+                f"the prompt is {n} bytes, over the chat mech's {CHAT_PROMPT_LIMIT}-byte limit: not sent, nothing paid",
+            )
+        return model[0], model[1], prompt
+
+    def restart(self):
+        """Connect restarted: its per-key memory (merge, grace, replay) is gone, and its boot id is new."""
+        self.s.completion_keys.clear()
+        self.s.boot_id = secrets.token_hex(8)
+
+    def chat_completion(self, token: str, body, key: str | None) -> dict:
+        """One completion paid through the mech_request flow; the same Idempotency-Key and request replays the
+        answer (paying nothing), a different request under it is refused."""
+        self.s.completion_requests.append({"key": key, "body": body})
+        model, mech, prompt = self._check_completion(body)
+        merged = hashlib.sha256(json.dumps([model, prompt]).encode()).hexdigest()
+        if key is not None and (token, key) in self.s.completion_keys:
+            seen, answer = self.s.completion_keys[(token, key)]
+            if seen != merged:
+                raise CompletionError(400, NOT_CHARGED, "idempotency-key-reused", "this key was used for another")
+            if isinstance(answer, CompletionError):  # the outcome it ended in, answered again: nothing paid twice
+                raise answer
+            return answer
+        faults = self.s.completion_faults
+        fault = faults.pop(0) if faults and faults[0] not in TRANSPORT_FAULTS else None
+        if fault is not None and COMPLETION_FAULTS[fault][1] == NOT_CHARGED:
+            raise CompletionError(*COMPLETION_FAULTS[fault])
+        args = {"prompt": prompt, "tool": "chat", "priority_mech": mech, "max_payment": self.s.profile.mech_amount(1)}
+        try:
+            self.authorize(token, "mech_request", args)
+        except GrantRefused as e:
+            kind = "authentication_error" if e.status == 401 else "permission_error"
+            raise CompletionError(e.status, kind, e.rule, str(e)) from None
+        self.caller = token
+        try:
+            out = self.t_mech_request(args)
+        except ToolError as e:
+            raise CompletionError(502, NOT_CHARGED, "mech-refused", str(e)) from None
+        if fault is not None:  # paid, and then the answer was lost: kept under the key, as Connect's ledger does
+            lost = CompletionError(*COMPLETION_FAULTS[fault])
+            if key is not None:
+                self.s.completion_keys[(token, key)] = (merged, lost)
+            raise lost
+        text = out["delivery_results"][out["request_ids"][0]]["response"]["result"]
+        usage = {"prompt_tokens": len(prompt) // 4, "completion_tokens": len(text) // 4}
+        usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+        # the charge in USD, as OpenRouter reports it: USDC, or Gnosis's xDAI at $1; null where Connect can't price it
+        usage["cost"] = out["payment"] / 10**self.s.profile.mech_dec if self.s.completion_cost else None
+        answer = {
+            "id": f"chatcmpl-{key or secrets.token_hex(8)}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+            "usage": usage,
+            "connect": {
+                "chain": self.s.chain,
+                "mech": mech,
+                "request_ids": out["request_ids"],
+                "payment": out["payment"],
+            },
+        }
+        if key is not None:
+            self.s.completion_keys[(token, key)] = (merged, answer)
+        return answer
+
+
+def completion_chunks(answer: dict, include_usage: bool) -> list[dict]:
+    """A completion as Connect streams it: one content chunk, a stop chunk, and the usage chunk if asked for."""
+    base = {k: answer[k] for k in ("id", "created", "model")} | {"object": "chat.completion.chunk"}
+    text = answer["choices"][0]["message"]["content"]
+    content = {"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}
+    stop = {"index": 0, "delta": {}, "finish_reason": "stop"}
+    usage = {"usage": None} if include_usage else {}  # as OpenAI streams: null until the usage chunk
+    chunks = [
+        {**base, "choices": [content], **usage},
+        {**base, "choices": [stop], **usage, "connect": answer["connect"]},  # Connect's block rides the stop chunk
+    ]
+    if include_usage:
+        chunks.append({**base, "choices": [], "usage": answer["usage"]})
+    return chunks

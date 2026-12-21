@@ -215,6 +215,8 @@ def model_spend(rt) -> str:
             left = max(0, rt.model_budget - m.spent)
             out += f", of a {fmt_amount(rt.model_budget, d, sym)} model budget ({fmt_amount(left, d, sym)} left)"
         return out
+    if getattr(m, "connect", False) and m.budget is not None:  # the chat mech through Connect's endpoint, in USD
+        return f"{_of(m.spent, m.budget)} (model budget), {_of(a.cost, a.config.cost_limit)} (session cost limit)"
     return f"{_of(a.cost, a.config.cost_limit)} (session cost limit)"
 
 
@@ -279,6 +281,11 @@ def _amount(v: str) -> float:
     if math.isnan(x) or x < 0:
         raise argparse.ArgumentTypeError(f"expected a number >= 0 (or inf), got {v!r}")
     return x
+
+
+def _budget(v: str) -> float:
+    """--model-budget: USD >= 0; 'inf' or 'none' mean no budget."""
+    return math.inf if v.strip().lower() == "none" else _amount(v)
 
 
 def _count(v: str) -> int:
@@ -550,8 +557,10 @@ def main(argv=None) -> int:
     ap.add_argument(
         "--model",
         default="mech:chat",
-        help="mech:<tool>[@mech] | litellm:<model> (default: %(default)s, the chat mech of the safe's chain; "
-        "litellm: needs the [litellm] extra). A litellm model takes options after '?', joined by '&': tools=1, "
+        help="mech:<tool>[@mech] | connect:chat[@<chain or mech>] | litellm:<model> (default: %(default)s, the chat "
+        "mech of the safe's chain; connect: the chat mech through Connect's OpenAI-compatible endpoint, for a "
+        "Connect that serves /v1/chat/completions, spending --model-budget; connect: and litellm: need "
+        "the [litellm] extra). A litellm model takes options after '?', joined by '&': tools=1, "
         "provider=<openrouter provider>, reasoning_effort=none|minimal|low|medium|high|xhigh|max "
         "(litellm only; unset: the provider's default)",
     )
@@ -638,7 +647,7 @@ def main(argv=None) -> int:
         "--cost-limit",
         type=_amount,
         default=AgentConfig().cost_limit,
-        help="USD per session for litellm models; the turn stops once it is reached",
+        help="USD per session for litellm and connect models; the turn stops once it is reached",
     )
     ap.add_argument(
         "--native-usd",
@@ -649,9 +658,10 @@ def main(argv=None) -> int:
     )
     ap.add_argument(
         "--model-budget",
-        type=_amount,
+        type=_budget,
         default=0.05,
-        help="USD that marketplace model calls may consume this session (converted to the mech's payment asset; "
+        help="USD that marketplace model calls (mech: and connect:) may consume this session, or inf/none for no "
+        "budget (a mech: model's is converted to the mech's payment asset; "
         "default: %(default)s)",
     )
     ap.add_argument("--resume", help="session id, or 'last' (--list-sessions shows them)")

@@ -118,6 +118,59 @@ and the observation says so.
   so a mech model keeps the history under 90,000 bytes of serialized prompt and cuts each output to 12,000; other
   backends use 75% of 400,000 bytes and 40,000. A request over the limit is refused before it is sent.
 - **`LitellmModel`:** bring-your-own-key, with token streaming. **`ScriptedModel`:** tests and oracle runs.
+- **`connect:chat@<x>`, the chat mech through Connect's endpoint:** `LitellmModel.for_connect` sends LiteLLM
+  `openai/chat@<x>` to Connect's OpenAI-compatible `POST /v1/chat/completions` (`api_base` = Connect's base URL +
+  `/v1`, `api_key` = the token `MechModel` would use: the minted model token with caps on, else the workspace's).
+  Connect runs the same `mech_request` flow behind it. The differences from other LiteLLM models:
+  - **Retries:** none by LiteLLM or the OpenAI client (`num_retries=0`, `max_retries=0`). Each logical call sends
+    one `Idempotency-Key`, and the agent retries it (3 times at most, 2/4/8 s apart, the same key) on a
+    `connect_not_charged` refusal a retry may clear (`mech-not-sent`, `completions-busy`, `request-in-flight`) or
+    an `x-should-retry: true`, and on a failure with no answer from Connect (a dropped connection, a timeout, a
+    body cut short, a plain-text 5xx). The list holds whatever the header says, since an older Connect sends
+    `x-should-retry: false` on every not-charged refusal. Connect answers a repeated key from the request it has
+    (merged while it runs, settled for 60 s, then from its mech ledger), so a resent call after a lost answer gets
+    that answer and its real cost, and the mech is paid once. A key is never replaced. A `connect_charged` or
+    `connect_possibly_charged` answer is never resent; it is reported as a call that may have been paid, cost
+    unknown, counted as below. Connect keeps that per-key memory in its process, so a restarted Connect would pay
+    a resent call again. Once an attempt may have reached Connect, two signs of a restart stop the call, counted as
+    unknown: a refused connection (Connect went away; a refusal on the first attempt still means nothing was sent),
+    and a response whose `x-connect-boot-id` (a random id fixed per Connect process) differs from the first one the
+    call saw, whatever that response says. A plain answer from the restarted Connect is kept, its cost counted as
+    unknown (the earlier attempt may have been paid as well). An older Connect sends no boot id: the
+    refused-connection rule alone applies.
+  - **Not streamed:** Connect streams only once it holds the whole answer, so `stream=False` loses nothing, and
+    LiteLLM keeps Connect's `connect` block (`chain`, `mech`, `request_ids`, `payment`) on a plain answer (it drops
+    it from a stream).
+  - **Stop:** the chat mech ignores `stop`, so none is sent and the reply is cut at `<returncode>` here, as `stop`
+    would have cut it. The reply arrives as one chunk.
+  - **Cost and budget:** the same `--model-budget` as `MechModel` (USD, default $0.05; `none` or `inf`: no budget,
+    nothing counted against it), spent by Connect's `usage.cost` (USD, for a stablecoin- or xDAI-paid mech), the
+    billed cost; without it (absent or null), by `connect.payment` priced through the payment asset of the chain and
+    mech the `connect` block names, as `MechModel`'s budget is (cost source `priced`; without both names, unknown);
+    calls stop once it is spent, and the spend is saved in the session for `--resume`. A charge still unknown
+    (unpriced, or a possibly paid failure) counts as the rest of the budget, as `MechModel` counts a charge it can't
+    read as its whole cap, with the cost source `unknown`; the agent counts that call in its calls, cost and cost
+    sources, so the session totals and the budget agree (as it counts a billed call whose reply handling fails). A
+    possibly paid failure is any failure without proof that nothing was paid: a `connect_charged` or
+    `connect_possibly_charged` answer, an error type outside Connect's not-charged and OpenAI's pre-work refusals,
+    failures with no answer from Connect once the retries run out, and a `request-in-flight` the retries ran out
+    on, or any failure after one (that earlier attempt may still settle), and a Ctrl-C while Connect works, or
+    between attempts after one that may have reached it (as for `MechModel` once `mech_request` is out; the session
+    is saved on the way out). Only a connection Connect refused (the first `openai.APIConnectionError` raised
+    directly from an `httpx.ConnectError`), with no earlier attempt pending, is known to have sent nothing.
+    `x-should-retry: true` never resends what may have been paid. The cost is counted as soon as the answer
+    arrives, before the reply is handled. The session saves the spend's unit (`model_unit`: USD for
+    `connect:`; for `mech:`, base units of the payment asset, with its symbol, decimals and chain), and `--resume`
+    with a model that counts another unit is refused before anything is minted (a spend of 0 never is). A session
+    resumed with a `litellm:` model in between keeps the earlier model's spend for a later resume.
+    Connect signs its own per-request cap, so the last call may go past the budget by one call's price. The cost
+    also counts toward the session's cost limit.
+  - **Limits:** the chat mech's 100,000-byte request limit and the 90,000 / 12,000 history budget, as `MechModel`.
+  - **Refusals:** Connect's error codes map to the agent's explanations (a `token-*` rule through `caps.explain`, a
+    `context_length_exceeded` as a context that doesn't fit, busy, funds, invalid-message and in-flight hints).
+
+  `mech:chat` and `MechModel` stay the default, since Pearl's current Connect (0.1.27) has no such endpoint; the
+  agent doesn't switch on its own. Once Connect ships it, `connect:` becomes the default and `MechModel` goes.
 
 ## Connect access (`broker.py`, `pearl_cli.py`, `workspace.py`)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -71,12 +72,18 @@ _NO_CONNECT = (
 )
 NEEDS_CONNECT = {  # the model kinds Connect pays for, and what to say without it
     "mech": f"a mech model needs {_NO_CONNECT}",
+    "connect": f"a connect model needs {_NO_CONNECT}",
 }
 
 
-def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | None = None):
-    """spec: 'mech:<tool>[@<mech address>]' | 'litellm:<model>' | a model instance. model_budget is in base units of
-    the payment asset (build() converts from USD)."""
+def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | None = None, price_payment=None):
+    """spec: 'mech:<tool>[@<mech address>]' | 'connect:chat[@<chain or mech address>]' | 'litellm:<model>' | a model
+    instance. model_budget is in base units of the payment asset for a mech: model (build() converts from USD), in
+    USD for a connect: model (Connect bills it in USD). price_payment: a connect: model's `connect.payment` (base
+    units) in USD, for an answer without `usage.cost`.
+
+    connect: is the chat mech through Connect's OpenAI-compatible endpoint (POST /v1/chat/completions), with the
+    token the mech path uses: Connect's model id goes to LiteLLM as `openai/<id>`, at Connect's base URL + /v1."""
     if not isinstance(spec, str):
         return spec
     check_spec(spec)
@@ -86,15 +93,23 @@ def make_model(spec: str, upstream: ConnectClient | None, model_budget: int | No
     if kind == "mech":
         tool, _, mech = rest.partition("@")
         return MechModel(upstream, tool=tool, priority_mech=mech or None, budget=model_budget)
+    if kind == "connect":
+        return LitellmModel.for_connect(rest, upstream.base_url, upstream.token, model_budget, price_payment)
     return LitellmModel.from_spec(rest)  # litellm:<model>[?tools=1&provider=<provider>&reasoning_effort=<level>]
 
 
 def check_spec(spec) -> None:
-    """Refuse a model spec that can't run: an unknown kind, reasoning_effort on a mech model, a bad litellm option, or
-    litellm not installed. build() runs it before anything is minted (Connect can't revoke a token)."""
+    """Refuse a model spec that can't run: an unknown kind, reasoning_effort on a mech model, a bad litellm option, a
+    connect: model other than the chat mech's or with options, or litellm not installed. build() runs it before
+    anything is minted (Connect can't revoke a token)."""
     if not isinstance(spec, str):
         return
     kind, _, rest = spec.partition(":")
+    if kind == "connect":
+        if rest.partition("@")[0] != "chat" or "?" in rest or rest.endswith("@"):
+            raise ValueError(f"a connect model is connect:chat or connect:chat@<chain or mech address>, not {spec!r}")
+        import_litellm()  # it runs on LiteLLM's OpenAI client
+        return
     if kind in NEEDS_CONNECT:
         if "reasoning_effort" in parse_spec(rest)[1]:
             raise ValueError(f"reasoning_effort is for a litellm: model; a {kind} model can't set it")
@@ -129,6 +144,8 @@ def build(
     marketplace backends, which report no USD
     cost. allow_brief_edits: in a plain directory, let the agent write AGENTS.md and CLAUDE.md (read-only by default;
     a Connect workspace's brief is always read-only)."""
+    if model_budget is not None and math.isinf(model_budget):  # no budget: nothing to convert or count against
+        model_budget = None
     ws = Workspace.open(
         Path(root), agent_subdir=agent_subdir, trusted_skills=trusted_skills, allow_brief_edits=allow_brief_edits
     )  # skills beyond these are unverified
@@ -162,7 +179,7 @@ def build(
     agent_dir, real_sdir = ws.agent_dir.resolve(), sdir.resolve()
     if agent_dir.is_relative_to(real_sdir) or real_sdir.is_relative_to(agent_dir):
         raise ValueError(f"the sessions dir {sdir} must be outside the agent's working directory {ws.agent_dir}")
-    path = None
+    path, saved = None, {}
     if resume:
         path = (
             sdir / f"{resume}.jsonl"
@@ -173,7 +190,7 @@ def build(
             what = "no saved session to resume" if resume == "last" else f"no session {resume!r}"
             raise SessionNotFound(f"{what} for {ws.root}", sdir)
         try:  # a session file that can't be replayed stops the start before anything is minted
-            Session(path).replay()
+            _, saved = Session(path).replay()
         except (ValueError, KeyError, TypeError) as e:
             raise ValueError(f"the session file {path} can't be replayed ({type(e).__name__}: {e})") from None
     broker = upstream = shell = tokens = None
@@ -205,6 +222,8 @@ def build(
                     f"be converted: name the mech (mech:<tool>@<address>, paid in native or a USD stablecoin){why}"
                 )
             budget = int(model_budget / asset[1] * 10 ** asset[0])  # USD -> base units
+        # a resumed model spend in another unit (USD, another asset's base units) stops the start before the mint
+        check_spend_unit(saved, spend_unit(kind, policy.default_chain, asset))
         # read-only tools as Connect declares them; best effort: the fallback list until it does
         with contextlib.suppress(Exception):
             policy.read_only = read_only_from(setup.list_tools()) or policy.read_only
@@ -240,7 +259,10 @@ def build(
             shell.hold, shell.max_hold = broker.busy, CALL_DEADLINE_S
             shell.on_kill = broker.command_killed  # its calls not yet sent are refused
         system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
-        m = make_model(model, upstream, budget)
+        if kind == "connect":  # bills in USD; an unbilled payment is priced as a mech: model's is
+            m = make_model(model, upstream, model_budget, connect_pricer(policy))
+        else:
+            m = make_model(model, upstream, budget)
         ledger = SpendLedger(policy, m, asset)
         if path is not None:
             agent = Agent.resume(Session(path), m, shell, system, config, ledger=ledger)
@@ -318,22 +340,76 @@ class SpendLedger:
 
     MODEL = ("spent",)
 
+    CARRIED = ("model_spent", "model_unit", "model_usd")  # kept through a model that counts no spend of its own
+
     def __init__(self, policy: Policy, model, asset: tuple | None = None):
         self.policy, self.model, self.asset = policy, model, asset
+        self.carried: dict = {}
 
     def snapshot(self) -> dict:
         # the approved (request_id, arguments hash) pairs, so a retry after --resume isn't asked about again
         out = {"approved": sorted(map(list, self.policy.approved.copy()))}  # copy: the broker thread may add one
+        if not hasattr(self.model, "spent"):  # a litellm: model: an earlier model's spend, kept for a later resume
+            return out | self.carried
         out.update({f"model_{k}": getattr(self.model, k) for k in self.MODEL if hasattr(self.model, k)})
-        if self.asset is not None and hasattr(self.model, "spent"):  # the marketplace model's spend in USD (listings)
+        connect = getattr(self.model, "connect", False)
+        # its unit, so --resume never reads USD as base units, nor one asset's base units as another's
+        out["model_unit"] = spend_unit("connect" if connect else "mech", self.policy.default_chain, self.asset)
+        if connect:  # Connect bills it in USD
+            out["model_usd"] = self.model.spent
+        elif self.asset is not None:  # the mech model's spend in USD (listings)
             out["model_usd"] = self.model.spent / 10 ** self.asset[0] * self.asset[1]
         return out
 
     def restore(self, state: dict) -> None:
         self.policy.approved = {tuple(x) for x in state.get("approved") or []}
+        if not hasattr(self.model, "spent"):
+            self.carried = {k: state[k] for k in self.CARRIED if k in state}
         for k in self.MODEL:
             if f"model_{k}" in state and hasattr(self.model, k):
                 setattr(self.model, k, state[f"model_{k}"])
+
+
+def connect_pricer(policy: Policy):
+    """A connect: model's `connect.payment` (base units) -> USD, on the chain and mech Connect's answer names,
+    through the mech's payment asset as a mech: model's budget reads it; None where it isn't known."""
+
+    def price(units: int, chain: str, mech: str) -> float | None:
+        lookup = getattr(policy, "mech_asset_lookup", None)
+        asset = lookup(chain, mech) if lookup else None
+        return None if asset is None or asset[1] is None else units / 10 ** asset[0] * asset[1]
+
+    return price
+
+
+USD, BASE_UNITS = "USD", "base units"  # what a connect: and a mech: model's saved `model_spent` count
+
+
+def spend_unit(kind: str, chain: str | None = None, asset: tuple | None = None) -> str | None:
+    """The unit a model kind's spend counts: USD for connect:; for mech:, base units of its payment asset, named
+    (symbol, decimals, chain) when known. None for a kind that counts no spend of its own."""
+    if kind == "connect":
+        return USD
+    if kind != "mech":
+        return None
+    return BASE_UNITS if asset is None else f"{BASE_UNITS} of {asset[2]} ({asset[0]} decimals) on {chain}"
+
+
+def check_spend_unit(state: dict, unit: str | None) -> None:
+    """Refuse to resume a session whose saved model spend is in another unit than this model counts: USD against base
+    units, or one asset's base units against another's. Nothing spent, or a model that counts no spend, is never
+    refused. A session saved before units were recorded counted base units of an unnamed asset (only mech models
+    saved a spend), which matches any mech model's."""
+    if unit is None or not state.get("model_spent"):
+        return
+    saved = state.get("model_unit") or BASE_UNITS
+    family = saved.split(" ")[0] == unit.split(" ")[0]
+    named = BASE_UNITS not in (saved, unit)
+    if not family or (named and saved != unit):
+        raise ValueError(
+            f"the session's model spend is in {saved}, and this model counts {unit}: resume it with the same model "
+            "(the same payment asset), or start a new session"
+        )
 
 
 def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict):
