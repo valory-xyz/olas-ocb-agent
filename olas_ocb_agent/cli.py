@@ -283,6 +283,11 @@ def _amount(v: str) -> float:
     return x
 
 
+def _budget(v: str) -> float:
+    """--model-budget: USD >= 0; 'inf' or 'none' mean no budget."""
+    return math.inf if v.strip().lower() == "none" else _amount(v)
+
+
 def _count(v: str) -> int:
     n = int(v)
     if n < 0:
@@ -653,10 +658,10 @@ def main(argv=None) -> int:
     )
     ap.add_argument(
         "--model-budget",
-        type=_amount,
+        type=_budget,
         default=0.05,
-        help="USD that marketplace model calls (mech: and connect:) may consume this session (a mech: model's is "
-        "converted to the mech's payment asset; "
+        help="USD that marketplace model calls (mech: and connect:) may consume this session, or inf/none for no "
+        "budget (a mech: model's is converted to the mech's payment asset; "
         "default: %(default)s)",
     )
     ap.add_argument("--resume", help="session id, or 'last' (--list-sessions shows them)")

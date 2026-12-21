@@ -425,8 +425,8 @@ class Agent:
         try:
             reply = self.model.query(messages, on_token=token)
         except BaseException as e:  # Ctrl-C too: a call interrupted after it went out may have been paid
-            if (cost := getattr(e, "model_cost", None)) is not None:  # a failed call the model counted as unknown
-                self._count({"cost": cost, "cost_source": "unknown"})
+            if (cost := getattr(e, "model_cost", None)) is not None:  # a failed call the model counted all the same
+                self._count({"cost": cost, "cost_source": getattr(e, "model_cost_source", "unknown")})
             self._save_state()
             raise
         timing = {"dur_s": _secs(time.monotonic() - start)}

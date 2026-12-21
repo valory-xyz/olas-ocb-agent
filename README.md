@@ -99,15 +99,18 @@ ocb-agent --version
   the `[litellm]` extra, and calls Connect at its own base URL + `/v1` with the token the mech path uses (with caps
   on, the session's model token). It spends the same `--model-budget` as `mech:chat` (USD, default $0.05 a session;
   `none` or `inf` for no budget): what Connect bills in `usage.cost` (USD, for a stablecoin- or xDAI-paid mech),
-  or else Connect's `connect.payment` priced as `mech:chat` prices its asset. A call whose charge is still unknown
-  (unpriced, or a failure that may have been paid) counts as the rest of the budget, never as $0, and is listed in
+  or else Connect's `connect.payment` priced as `mech:chat` prices its asset, on the chain and mech the answer
+  names. A call whose charge is still unknown (unpriced, or a failure that may have been paid) counts as the rest of
+  the budget, never as $0, and is listed in
   the session's calls and cost with the source `unknown`. A session can't be resumed with a `mech:` model after a
   `connect:` one, or the other way round, since they count spend in different units. Connect signs its own cap per
   request, so the last call may go past the budget by one call's price. Each call carries one `Idempotency-Key`,
   and every retry reuses it, so Connect answers a resent call from the one it has and pays once: a refusal Connect
   says sent nothing (the mech not reached, every slot busy, the same key still running) and a failure with no
   answer from Connect (a dropped connection, a timeout, a cut-off answer, a plain-text 5xx) are retried, 3 times at
-  most; a charged or possibly-charged answer is never resent.
+  most; a charged or possibly-charged answer is never resent. Connect remembers a key in memory only, so once an
+  attempt may have reached it, a sign that Connect restarted (a refused connection, or a changed
+  `x-connect-boot-id`) stops the call, counted as unknown, since a resend there could pay again.
 - **LiteLLM model options** go after `?`, joined by `&`: `tools=1` (native tool calling), `provider=<slug>` (pin one
   OpenRouter provider) and `reasoning_effort=none|minimal|low|medium|high|xhigh|max`, sent as LiteLLM's
   `reasoning_effort` (e.g. `--model 'litellm:openai/<model>?reasoning_effort=high'`); which levels a model honours is

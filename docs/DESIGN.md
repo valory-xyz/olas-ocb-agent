@@ -131,7 +131,13 @@ and the observation says so.
     (merged while it runs, settled for 60 s, then from its mech ledger), so a resent call after a lost answer gets
     that answer and its real cost, and the mech is paid once. A key is never replaced. A `connect_charged` or
     `connect_possibly_charged` answer is never resent; it is reported as a call that may have been paid, cost
-    unknown, counted as below.
+    unknown, counted as below. Connect keeps that per-key memory in its process, so a restarted Connect would pay
+    a resent call again. Once an attempt may have reached Connect, two signs of a restart stop the call, counted as
+    unknown: a refused connection (Connect went away; a refusal on the first attempt still means nothing was sent),
+    and a response whose `x-connect-boot-id` (a random id fixed per Connect process) differs from the first one the
+    call saw, whatever that response says. A plain answer from the restarted Connect is kept, its cost counted as
+    unknown (the earlier attempt may have been paid as well). An older Connect sends no boot id: the
+    refused-connection rule alone applies.
   - **Not streamed:** Connect streams only once it holds the whole answer, so `stream=False` loses nothing, and
     LiteLLM keeps Connect's `connect` block (`chain`, `mech`, `request_ids`, `payment`) on a plain answer (it drops
     it from a stream).
@@ -139,11 +145,12 @@ and the observation says so.
     would have cut it. The reply arrives as one chunk.
   - **Cost and budget:** the same `--model-budget` as `MechModel` (USD, default $0.05; `none` or `inf`: no budget,
     nothing counted against it), spent by Connect's `usage.cost` (USD, for a stablecoin- or xDAI-paid mech), the
-    billed cost; without it (absent or null), by `connect.payment` priced through the mech's payment asset as
-    `MechModel`'s budget is (cost source `priced`); calls stop once it is spent, and the spend is saved in the
-    session for `--resume`. A charge still unknown (unpriced, or a possibly paid failure) counts as the rest of the
-    budget, as `MechModel` counts a charge it can't read as its whole cap, with the cost source `unknown`; the
-    agent counts that call in its calls, cost and cost sources, so the session totals and the budget agree. A
+    billed cost; without it (absent or null), by `connect.payment` priced through the payment asset of the chain and
+    mech the `connect` block names, as `MechModel`'s budget is (cost source `priced`; without both names, unknown);
+    calls stop once it is spent, and the spend is saved in the session for `--resume`. A charge still unknown
+    (unpriced, or a possibly paid failure) counts as the rest of the budget, as `MechModel` counts a charge it can't
+    read as its whole cap, with the cost source `unknown`; the agent counts that call in its calls, cost and cost
+    sources, so the session totals and the budget agree (as it counts a billed call whose reply handling fails). A
     possibly paid failure is any failure without proof that nothing was paid: a `connect_charged` or
     `connect_possibly_charged` answer, an error type outside Connect's not-charged and OpenAI's pre-work refusals,
     failures with no answer from Connect once the retries run out, and a `request-in-flight` the retries ran out

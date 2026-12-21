@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -143,6 +144,8 @@ def build(
     marketplace backends, which report no USD
     cost. allow_brief_edits: in a plain directory, let the agent write AGENTS.md and CLAUDE.md (read-only by default;
     a Connect workspace's brief is always read-only)."""
+    if model_budget is not None and math.isinf(model_budget):  # no budget: nothing to convert or count against
+        model_budget = None
     ws = Workspace.open(
         Path(root), agent_subdir=agent_subdir, trusted_skills=trusted_skills, allow_brief_edits=allow_brief_edits
     )  # skills beyond these are unverified
@@ -257,7 +260,7 @@ def build(
             shell.on_kill = broker.command_killed  # its calls not yet sent are refused
         system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
         if kind == "connect":  # bills in USD; an unbilled payment is priced as a mech: model's is
-            m = make_model(model, upstream, model_budget, connect_pricer(policy, model.partition("@")[2]))
+            m = make_model(model, upstream, model_budget, connect_pricer(policy))
         else:
             m = make_model(model, upstream, budget)
         ledger = SpendLedger(policy, m, asset)
@@ -367,15 +370,13 @@ class SpendLedger:
                 setattr(self.model, k, state[f"model_{k}"])
 
 
-def connect_pricer(policy: Policy, target: str):
-    """A connect: model's `connect.payment` (base units) -> USD, through the mech's payment asset as a mech: model's
-    budget reads it; None where the asset or its price isn't known. `target`: the spec's chain or mech address."""
-    chain = target if target and not target.startswith("0x") else policy.default_chain
-    mech = target if target.startswith("0x") else CHAT_MECHS.get(chain)
+def connect_pricer(policy: Policy):
+    """A connect: model's `connect.payment` (base units) -> USD, on the chain and mech Connect's answer names,
+    through the mech's payment asset as a mech: model's budget reads it; None where it isn't known."""
 
-    def price(units: int) -> float | None:
+    def price(units: int, chain: str, mech: str) -> float | None:
         lookup = getattr(policy, "mech_asset_lookup", None)
-        asset = lookup(chain, mech) if lookup and mech else None
+        asset = lookup(chain, mech) if lookup else None
         return None if asset is None or asset[1] is None else units / 10 ** asset[0] * asset[1]
 
     return price

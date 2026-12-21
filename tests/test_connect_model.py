@@ -15,7 +15,6 @@ from mock_connect.server import LLM_MECH, MockConnect, MockState
 from olas_ocb_agent import cli
 from olas_ocb_agent import model as model_mod
 from olas_ocb_agent.agent import Agent, Session
-from olas_ocb_agent.chains import CHAT_MECHS
 from olas_ocb_agent.connect_client import ConnectClient
 from olas_ocb_agent.model import (
     CONNECT_BACKOFF_S,
@@ -99,14 +98,29 @@ def test_connect_payment_is_priced_through_the_mechs_asset():
         seen.append((chain, mech))
         return {"0xknown": (18, 2.0), "0xunpriced": (18, None)}.get(mech, (18 if chain == "gnosis" else 6, 1.0))
 
-    policy = types.SimpleNamespace(default_chain="base", mech_asset_lookup=lookup)
-    assert connect_pricer(policy, "gnosis")(10**15) == 0.001  # chat@<chain>: that chain's chat mech
-    assert seen[-1] == ("gnosis", CHAT_MECHS["gnosis"])
-    assert connect_pricer(policy, "")(1_000) == 0.001 and seen[-1] == ("base", CHAT_MECHS["base"])
-    assert connect_pricer(policy, "0xknown")(10**15) == 0.002 and seen[-1] == ("base", "0xknown")
-    assert connect_pricer(policy, "0xunpriced")(1) is None
-    assert connect_pricer(policy, "nochatmech")(1) is None  # no chat mech there: nothing to look up
-    assert connect_pricer(types.SimpleNamespace(default_chain="base"), "")(1) is None  # no lookup
+    price = connect_pricer(types.SimpleNamespace(default_chain="base", mech_asset_lookup=lookup))
+    assert price(10**15, "gnosis", "0xm") == 0.001 and seen[-1] == ("gnosis", "0xm")  # the chain and mech it names
+    assert price(1_000, "base", "0xm") == 0.001
+    assert price(10**15, "base", "0xknown") == 0.002
+    assert price(1, "base", "0xunpriced") is None
+    assert connect_pricer(types.SimpleNamespace(default_chain="base"))(1, "base", "0xm") is None  # no lookup
+
+
+def test_the_payment_is_priced_on_the_chain_and_mech_connect_names(base_mock):
+    seen = []
+
+    def price(units, chain, mech):
+        seen.append((units, chain, mech))
+        return units / 10**6
+
+    model = make_model("connect:chat@base", ConnectClient(base_mock.url, base_mock.token), 0.05, price)
+    block = {"payment": 2_000, "chain": "gnosis", "mech": "0xother"}  # not the spec's chain or the agent's table
+    resp = types.SimpleNamespace(usage=None, connect=block)
+    assert model._connect_cost(resp) == (0.002, "priced") and seen == [(2_000, "gnosis", "0xother")]
+    for missing in ("chain", "mech"):  # without them: unknown, nothing guessed
+        resp = types.SimpleNamespace(usage=None, connect={k: v for k, v in block.items() if k != missing})
+        assert model._connect_cost(resp)[1] == "unknown"
+    assert len(seen) == 1
 
 
 def test_the_model_budget_stops_calls(base_mock):
@@ -145,14 +159,16 @@ def test_a_priced_call_then_an_unknown_one_spends_exactly_the_budget(base_mock):
 
 
 def test_usage_cost_null_or_absent_prices_the_payment(base_mock):
-    base_mock.s.completion_cost = False
+    base_mock.s.completion_cost = False  # "cost": null, as Connect sends a charge it can't price
     price = base_mock.s.mechs[LLM_MECH]["price"]
-    model = make_model("connect:chat@base", ConnectClient(base_mock.url, base_mock.token), 0.05, lambda n: n / 10**6)
+    client = ConnectClient(base_mock.url, base_mock.token)
+    model = make_model("connect:chat@base", client, 0.05, lambda n, chain, mech: n / 10**6)
     out = model.query(MSGS)
     assert out["cost_source"] == "priced" and out["cost"] == price / 10**6 and model.spent == price / 10**6
-    resp = types.SimpleNamespace(usage=types.SimpleNamespace(cost=None), connect={"payment": 2_000})
+    block = {"payment": 2_000, "chain": "base", "mech": LLM_MECH}
+    resp = types.SimpleNamespace(usage=types.SimpleNamespace(cost=None), connect=block)
     assert model._connect_cost(resp) == (0.002, "priced")  # a null `usage.cost` is no figure
-    unpriced = make_model("connect:chat@base", ConnectClient(base_mock.url, base_mock.token), 0.05, lambda n: None)
+    unpriced = make_model("connect:chat@base", client, 0.05, lambda n, chain, mech: None)
     assert unpriced._connect_cost(resp) == (0.05, "unknown")
     assert unpriced._connect_cost(types.SimpleNamespace(usage=None, connect="odd")) == (0.0, "unknown")
 
@@ -383,7 +399,7 @@ def test_a_refused_connection_is_not_counted():
     assert model.spent == 0.0
 
 
-def test_a_refused_connection_after_a_transport_failure_may_have_been_paid():
+def test_a_refused_connection_after_a_transport_failure_stops_counted_as_unknown():
     request = __import__("httpx").Request("POST", "http://127.0.0.1:9")
     calls = []
 
@@ -401,9 +417,44 @@ def test_a_refused_connection_after_a_transport_failure_may_have_been_paid():
 
     model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
     model.sleep = lambda s: None
-    with pytest.raises(ModelError, match="it may have been paid for"):
+    with pytest.raises(ModelError, match=r"Connect went away after an attempt that may have reached it.*counted"):
         model._connect_completion(types.SimpleNamespace(completion=completion), MSGS, {})
-    assert model.spent == 0.05 and len(set(calls)) == 1 and len(calls) == CONNECT_RETRIES + 1
+    assert model.spent == 0.05 and len(calls) == 2  # a restarted Connect would pay again: not resent
+
+
+def test_a_restarted_connect_stops_the_call_counted_as_unknown(base_mock):
+    # paid-or-running at the first Connect, then a restart: its refusal is no proof nothing was paid
+    base_mock.s.completion_faults += ["in-flight", "restart", "busy"]
+    model = connect_model(base_mock, budget=0.05)
+    with pytest.raises(ModelError, match=r"Connect restarted after an attempt that may have reached it.*\$0\.0500"):
+        model.query(MSGS)
+    assert model.spent == 0.05 and len(base_mock.s.completion_requests) == 2
+
+
+def test_an_answer_from_a_restarted_connect_is_kept_and_counted_as_unknown(base_mock):
+    base_mock.s.completion_faults += ["in-flight", "restart"]  # the earlier attempt may have been paid too
+    model = connect_model(base_mock, budget=0.05)
+    out = model.query(MSGS)
+    assert out["content"].startswith("THOUGHT") and out["cost_source"] == "unknown" and model.spent == 0.05
+
+
+def test_a_restart_before_anything_was_pending_or_without_boot_ids_is_retried(base_mock):
+    price = base_mock.s.mechs[LLM_MECH]["price"] / 10**6
+    base_mock.s.completion_faults += ["busy", "restart"]  # nothing pending: the new Connect pays the only payment
+    model = connect_model(base_mock, budget=0.05)
+    assert model.query(MSGS)["cost_source"] == "billed" and model.spent == price
+    base_mock.s.completion_boot_id = False  # an older Connect: no boot id, so the refused-connection rule alone
+    base_mock.s.completion_faults += ["in-flight", "restart", "busy"]
+    assert model.query(MSGS)["cost_source"] == "billed"
+
+
+def test_a_cut_possibly_charged_answer_is_resent_and_answered_the_same(base_mock):
+    base_mock.s.completion_faults += ["partial", "possibly"]  # paid, the answer lost, and its body cut short
+    model = connect_model(base_mock, budget=0.05)
+    with pytest.raises(ModelError, match="the answer was lost; it may have been paid for"):
+        model.query(MSGS)
+    assert model.spent == 0.05 and len(base_mock.s.completion_requests) == 2  # Connect answered the resend the same
+    assert [e["kind"] for e in base_mock.s.ledger].count("model_call") == 1
 
 
 def test_in_flight_retries_running_out_count_as_unknown(base_mock):
@@ -509,12 +560,17 @@ def test_a_billed_charge_is_counted_before_the_reply_is_handled(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "litellm", _fake_litellm(lambda **kw: _answer("hi", 0.002)))
     model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
-    with pytest.raises(RuntimeError, match="display broke"):
+    with pytest.raises(RuntimeError, match="display broke") as e:
         model.query(MSGS, on_token=broken)
-    assert model.spent == 0.002
+    assert model.spent == 0.002 and (e.value.model_cost, e.value.model_cost_source) == (0.002, "billed")
+    agent = Agent(model=model, shell=None, system_prompt="sys")
+    with pytest.raises(RuntimeError):
+        agent._query(MSGS, on_token=broken)
+    assert agent.n_calls == 1 and agent.cost == 0.002 and agent.cost_sources == {"billed": 1}  # in the totals
     empty = types.SimpleNamespace(choices=[], usage=types.SimpleNamespace(cost=0.001))
     monkeypatch.setitem(sys.modules, "litellm", _fake_litellm(lambda **kw: empty))
-    assert model.query(MSGS)["content"] == "" and model.spent == 0.003  # an answer without a choice: paid, empty
+    model.spent = 0.0
+    assert model.query(MSGS)["content"] == "" and model.spent == 0.001  # an answer without a choice: paid, empty
 
 
 def test_mech_not_sent_retries_running_out_say_nothing_was_paid(base_mock):
@@ -535,6 +591,27 @@ def test_an_unknown_call_is_in_the_session_totals(connect_ws, mock, tmp_path, ca
     out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert out["error"] == "model" and out["model_calls"] == 1
     assert out["cost_usd"] == 0.05 and out["cost_sources"] == {"unknown": 1}  # the totals agree with the budget
+
+
+@pytest.mark.parametrize("budget", ["none", "inf"])
+def test_model_budget_none_or_inf_is_no_budget_for_either_marketplace_model(connect_ws, mock, tmp_path, budget):
+    mock.s.llm_backend = lambda messages: "All done."
+    # no caps: a capped token would need a max_payment, which no budget can't give
+    common = [
+        "--dir",
+        str(connect_ws),
+        "--approval",
+        "auto",
+        "--sandbox",
+        "none",
+        "--model-budget",
+        budget,
+        "--no-caps",
+    ]
+    common += ["--sessions-dir", str(tmp_path / "sessions"), "--output", "json", "-p", "hi"]
+    assert cli._budget(budget) == float("inf")
+    for spec in ("connect:chat@gnosis", f"mech:chat@{LLM_MECH}"):  # a mech: model's inf used to overflow
+        assert cli.main(["--model", spec, *common]) == 0
 
 
 def test_never_sent_needs_a_connection_error_raised_from_a_refused_connection():

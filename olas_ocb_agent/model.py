@@ -31,6 +31,11 @@ class ContextTooLarge(ModelError):
     """A request, or a message, that doesn't fit the model's context: refused before it is sent (nothing paid)."""
 
 
+def boot_id(headers) -> str | None:
+    """Connect's `x-connect-boot-id` (fixed per process) from response headers; None when absent."""
+    return headers.get("x-connect-boot-id") if hasattr(headers, "get") else None
+
+
 def with_cost(e: BaseException, cost: float) -> BaseException:
     """`e`, carrying the USD a failed call was counted as (`model_cost`), so the agent counts the call too."""
     e.model_cost = cost
@@ -233,7 +238,7 @@ class LitellmModel:
         base_url: str,
         token: str,
         budget: float | None = None,
-        price_payment: Callable[[int], float | None] | None = None,
+        price_payment: Callable[[int, str, str], float | None] | None = None,
     ) -> LitellmModel:
         """The chat mech through Connect's OpenAI-compatible endpoint: `model` is Connect's model id (`chat@<chain>`
         or `chat@<mech address>`), `base_url` Connect's (its REST routes' root), `token` the bearer token the mech
@@ -243,10 +248,11 @@ class LitellmModel:
         holds here too.
 
         budget: the session's model budget in USD (--model-budget, as for mech:chat); None or inf: no budget. It is
-        spent by what Connect bills (`usage.cost`) or, without it, by `connect.payment` priced by `price_payment`
-        (base units -> USD, or None). A call whose charge is still unknown (unpriced, or a possibly paid failure)
-        counts as the rest of the budget, as MechModel counts a charge it can't read as the whole cap. Connect signs
-        its own cap per request, so the last call may go past the budget by one call's price."""
+        spent by what Connect bills (`usage.cost`) or, without it, by `connect.payment` priced by
+        `price_payment(units, chain, mech)` with the chain and mech the `connect` block names (USD, or None). A call
+        whose charge is still unknown (unpriced, or a possibly paid failure) counts as the rest of the budget, as
+        MechModel counts a charge it can't read as the whole cap. Connect signs its own cap per request, so the last
+        call may go past the budget by one call's price."""
         m = cls(f"openai/{model}", api_base=f"{base_url.rstrip('/')}/v1", api_key=token, num_retries=0, max_retries=0)
         finite = budget is not None and not math.isinf(budget)
         m.connect, m.budget, m.spent, m.price_payment = True, budget if finite else None, 0.0, price_payment
@@ -267,17 +273,34 @@ class LitellmModel:
         request it already has (while it runs, settled, or from its mech ledger) without paying again. Retried, at
         most CONNECT_RETRIES times: a not-charged refusal a retry may clear (or `x-should-retry: true`), and a
         failure with no Connect answer (a dropped connection, a timeout, a cut body, a plain-text 5xx). Never
-        retried: Connect's charged and possibly-charged answers, and other refusals."""
+        retried: Connect's charged and possibly-charged answers, and other refusals.
+
+        Connect keeps what a key settled in memory, so a restart forgets it and a resend there would pay again. Once
+        an attempt may have reached Connect, two signs of a restart stop the call, counted as unknown: a refused
+        connection (Connect went away), and an answer whose `x-connect-boot-id` differs from the call's first. A
+        plain answer from a restarted Connect is kept, its cost counted as unknown (the earlier attempt may have
+        been paid as well)."""
         kwargs["extra_headers"] = {**kwargs.get("extra_headers", {}), "Idempotency-Key": uuid.uuid4().hex}
         pending = False  # an earlier attempt may have reached Connect and may yet be paid
+        boot = None  # the first x-connect-boot-id the call saw (an older Connect sends none)
         for attempt in range(CONNECT_RETRIES + 1):
             try:
-                return litellm.completion(model=self.name, messages=messages, stream=False, **kwargs)
+                resp = litellm.completion(model=self.name, messages=messages, stream=False, **kwargs)
+                seen = boot_id(getattr(resp, "_response_headers", None))
+                resp.connect_restarted = pending and boot is not None and seen is not None and seen != boot
+                return resp
             except Exception as e:
+                seen = boot_id(getattr(getattr(e, "response", None), "headers", None))
+                if pending and boot is not None and seen is not None and seen != boot:
+                    raise self._maybe_paid(e, " (Connect restarted after an attempt that may have reached it)") from e
+                boot = boot or seen
                 refusal = ConnectRefusal.of(e)
                 if refusal is None:  # no Connect answer: a dropped connection, a timeout, a proxy's 500
                     if never_sent(e) and not pending:
                         raise ModelError(f"Connect isn't reachable ({e}): nothing was sent, nothing paid") from e
+                    if never_sent(e):  # refused after an attempt that may have reached it: Connect went away
+                        went = " (Connect went away after an attempt that may have reached it)"
+                        raise self._maybe_paid(e, went) from e
                     pending = True
                     if attempt == CONNECT_RETRIES:
                         raise self._maybe_paid(e, f" after {attempt} retries under its Idempotency-Key") from e
@@ -321,17 +344,23 @@ class LitellmModel:
 
     def _connect_cost(self, resp) -> tuple[float, str]:
         """What a Connect answer cost, counted into `spent`: `usage.cost` (billed), else `connect.payment` priced in
-        USD (priced), else the rest of the budget (unknown). A null `usage.cost` is no figure."""
+        USD (priced) on the chain and mech the block names, else the rest of the budget (unknown). A null
+        `usage.cost` is no figure. An answer from a restarted Connect counts as unknown: an earlier attempt may
+        have been paid too."""
+        if getattr(resp, "connect_restarted", False):
+            return self._count_unknown()[0], "unknown"
         usage = getattr(resp, "usage", None)
         cost = getattr(usage, "cost", None) if usage is not None else None
         if cost is not None:
             self.spent += float(cost)
             return float(cost), "billed"
         block = getattr(resp, "connect", None)
-        payment = block.get("payment") if isinstance(block, dict) else None
+        block = block if isinstance(block, dict) else {}
+        payment, chain, mech = block.get("payment"), block.get("chain"), block.get("mech")
         priced = None
-        if self.price_payment and isinstance(payment, int) and not isinstance(payment, bool):
-            priced = self.price_payment(payment)
+        named = isinstance(chain, str) and isinstance(mech, str) and chain and mech
+        if self.price_payment and named and isinstance(payment, int) and not isinstance(payment, bool):
+            priced = self.price_payment(payment, chain, mech)
         if priced is not None:
             self.spent += priced
             return priced, "priced"
@@ -342,11 +371,15 @@ class LitellmModel:
             raise ModelError(f"model budget exhausted (${self.spent:.4f} of ${self.budget:.4f} spent)")
         resp = self._connect_completion(litellm, messages, dict(self.kwargs))  # no `stop`: the chat mech ignores it
         cost, source = self._connect_cost(resp)  # counted first: nothing below may lose a paid call's charge
-        message = resp.choices[0].message if resp.choices else None
-        # what `stop` would have done: the reply ends before the observation it wrote itself
-        text = (getattr(message, "content", None) or "").split(STOP, 1)[0]
-        if on_token and text:
-            on_token(text)  # one chunk, as the chat mech answers
+        try:
+            message = resp.choices[0].message if resp.choices else None
+            # what `stop` would have done: the reply ends before the observation it wrote itself
+            text = (getattr(message, "content", None) or "").split(STOP, 1)[0]
+            if on_token and text:
+                on_token(text)  # one chunk, as the chat mech answers
+        except BaseException as e:  # the call was paid all the same: the agent counts it
+            e.model_cost, e.model_cost_source = cost, source
+            raise
         usage = getattr(resp, "usage", None)
         return {
             "content": text,
