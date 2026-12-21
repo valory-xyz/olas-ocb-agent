@@ -258,6 +258,76 @@ class BadGrant(Exception):
     """Not a valid POST /tokens body (Connect answers 422)."""
 
 
+# Connect's NATIVE_ERC20_FACES (Celo's CELO: booked as native) and the symbols the mock wallet knows
+NATIVE_FACES = {"0x471ece3750da237f93b8e339c536989b8978a438"}
+SYMBOLS = {"USDC": USDC}
+MAX_UINT256 = 2**256 - 1
+
+
+def parse_amount(value, rule: str, where: str) -> int:
+    """An amount in base units as Connect's parse_amount reads it (decimal or 0x-hex, 0 to 2^256 - 1); anything
+    else is refused under `rule` (bad-value, bad-intent)."""
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise GrantRefused(rule, f"{where}: an amount must be a whole number of base units (got {value!r})")
+    if isinstance(value, (int, float)) or (isinstance(value, str) and value.isdigit()):
+        n = int(value)
+    elif (
+        isinstance(value, str)
+        and value[:2].lower() == "0x"
+        and value[2:]
+        and all(c in "0123456789abcdefABCDEF" for c in value[2:])
+    ):
+        n = int(value, 16)
+    else:
+        raise GrantRefused(rule, f"{where}: an amount must be a decimal or 0x-hex string of digits (got {value!r})")
+    if not 0 <= n <= MAX_UINT256:
+        raise GrantRefused(rule, f"{where}: an amount must be between 0 and 2^256 - 1 (got {value!r})")
+    return n
+
+
+def token_key(key, where: str = "intent") -> str:
+    """A token as Connect keys it: "native", an address (lower-case; a native ERC-20 face is "native"), or a symbol
+    the wallet knows, resolved to its address; anything else is a bad intent."""
+    k = str(key).strip()
+    low = k.lower()
+    if low == "native":
+        return "native"
+    if low.startswith("0x") and len(low) == 42:
+        return "native" if low in NATIVE_FACES else low
+    if k.upper() in SYMBOLS:
+        return SYMBOLS[k.upper()]
+    raise GrantRefused("bad-intent", f"{where}: {key!r} is not a token this wallet knows")
+
+
+def parse_intent(a: dict) -> dict | None:
+    """A call's intent as Connect reads it: a JSON string decoded, None for no intent; tokens keyed by address
+    (symbols resolved), amounts parsed (bad ones refused as bad-intent)."""
+    raw = a.get("intent")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raise GrantRefused("bad-intent", "intent: not JSON") from None
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise GrantRefused("bad-intent", "intent: must be an object")
+    spend = {}
+    for k, v in (raw.get("spend") or {}).items():
+        spend[token_key(k, "intent spend")] = parse_amount(v, "bad-intent", f"intent spend {k}")
+    approvals = [
+        {
+            "token": token_key(g.get("token"), "intent approvals"),
+            "spender": str(g.get("spender") or "").lower(),
+            "amount": parse_amount(g.get("amount"), "bad-intent", "intent approvals amount"),
+        }
+        for g in raw.get("approvals") or []
+    ]
+    return {"spend": spend, "approvals": approvals, "recipients": [str(r).lower() for r in raw.get("recipients") or []]}
+
+
 def _cap_keys(caps):
     if caps is None:
         return None
@@ -268,6 +338,7 @@ def _cap_keys(caps):
         key = str(token).lower()
         if key != "native" and not (key.startswith("0x") and len(key) == 42):
             raise BadGrant(f"not a token: {token!r}")
+        key = "native" if key in NATIVE_FACES else key  # Connect keys a cap as the gate keys balances
         if isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
             raise BadGrant(f"cap for {token} must be an integer >= 0")
         if key in out:
@@ -358,7 +429,7 @@ class MockConnect:
                 self.end_headers()
                 self.wfile.write(b)
 
-            def _auth(self):
+            def _auth(self, mcp: dict | None = None):
                 presented = self.headers.get("Authorization", "").removeprefix("Bearer ")
                 with mock.lock:
                     grant = mock.grants.get(presented)
@@ -366,7 +437,12 @@ class MockConnect:
                     self._send(401, {"detail": "unauthorized"})
                     return False
                 if mock.scoped and grant["expires_at"] is not None and time.time() >= grant["expires_at"]:
-                    self._send(401, {"detail": "rule 'token-expired': this token has expired"})
+                    expired = "rule 'token-expired': this token has expired"
+                    if mcp is not None:  # Connect's MCP mount: 200, with the refusal as a JSON-RPC error
+                        err = {"code": -32001, "message": expired}
+                        self._send(200, {"jsonrpc": "2.0", "id": mcp.get("id"), "error": err})
+                    else:
+                        self._send(401, {"detail": expired})
                     return False
                 self.tok = presented
                 return True
@@ -440,7 +516,7 @@ class MockConnect:
                     except BAD_INPUT as e:
                         err = {"code": -32600, "message": mock.bad_input("rpc", e)}
                         return self._send(200, {"jsonrpc": "2.0", "id": None, "error": err})
-                if not self._auth():
+                if not self._auth(body if path == "/mcp" and isinstance(body, dict) else None):
                     return
                 if path == "/mcp":
                     return self._mcp(body)
@@ -622,7 +698,7 @@ class MockConnect:
         token = secrets.token_urlsafe(24)
         self.grants[token], self.parents[token] = g, parent
         self.minted.append(dict(body))
-        return {"token": token, "grant": {**body}}
+        return {"token": token, "grant": {**g, "scopes": list(g["scopes"])}}  # Connect's normalised grant, every field
 
     def _lineage(self, token: str) -> list:
         chain = [token]
@@ -649,7 +725,7 @@ class MockConnect:
             )
         if action == "mech_request":
             raw = a.get("max_payment")
-            asked = None if raw is None else int(raw)
+            asked = None if raw is None else parse_amount(raw, "bad-value", "max_payment")
             cap = g["max_mech_payment"]
             if cap is not None and (asked is None or asked > cap):
                 raise GrantRefused(
@@ -697,23 +773,14 @@ class MockConnect:
     def declared(a: dict) -> tuple[dict, dict]:
         """(spend, approvals) a call declares, as Connect draws them: its intent's `spend` and `approvals`, and its
         native `value`. The calldata is not read here: what it actually moves is the intent gate's (see `gate`)."""
-        intent = MockConnect.intent_of(a) or {}
-        spend = {str(k).lower(): int(v) for k, v in (intent.get("spend") or {}).items()}
-        raw = a.get("value", 0)
-        value = int(str(raw), 16) if str(raw).startswith("0x") else int(raw or 0)
-        if value < 0:
-            raise GrantRefused("bad-value", f"value: must be >= 0 (got {raw!r})", 400)
+        intent = parse_intent(a) or {}
+        spend = dict(intent.get("spend") or {})
+        value = parse_amount(a.get("value", 0), "bad-value", "value")
         spend["native"] = max(spend.get("native", 0), value)
         approvals: dict = {}
         for g in intent.get("approvals") or []:
-            token = str(g["token"]).lower()
-            approvals[token] = approvals.get(token, 0) + int(g["amount"])
+            approvals[g["token"]] = approvals.get(g["token"], 0) + g["amount"]
         return spend, approvals
-
-    @staticmethod
-    def intent_of(a: dict) -> dict | None:
-        intent = a.get("intent")
-        return json.loads(intent) if isinstance(intent, str) else intent
 
     def gate(self, a: dict, to: str, value: int, data: str) -> None:
         """Connect's intent gate, on the mock's few known calls (native sends, the mock USDC's transfer and approve,
@@ -722,13 +789,13 @@ class MockConnect:
         native value, to its own target), and no position may leave the sender. Without caps, a call without an
         intent is not checked here. An address is an EOA unless it is called with calldata or is the mock USDC."""
         capped = self.scoped and any(value_capped(self.grants[h]) for h in self._lineage(self.caller))
-        intent = self.intent_of(a)
+        intent = parse_intent(a)
         if intent is None and not capped:
             return
         if intent is None:  # only None is no intent: {} declares nothing, and is held to that
-            intent = {"spend": {"native": value} if value else {}, "recipients": [to]}
-        spend = {str(k).lower(): int(v) for k, v in (intent.get("spend") or {}).items()}
-        allowed = {str(r).lower() for r in intent.get("recipients") or []}
+            intent = {"spend": {"native": value} if value else {}, "recipients": [to], "approvals": []}
+        spend = intent["spend"]
+        allowed = set(intent["recipients"])
         problems = []
         if value > spend.get("native", 0):
             problems.append(("overspend", f"native: spends {value}, intent allows {spend.get('native', 0)}"))
@@ -742,7 +809,7 @@ class MockConnect:
                 paid.append("0x" + data[34:74])
                 if n > spend.get(USDC, 0):
                     problems.append(("overspend", f"USDC: spends {n}, intent allows {spend.get(USDC, 0)}"))
-            granted = {str(g["token"]).lower(): int(g["amount"]) for g in intent.get("approvals") or []}
+            granted = {g["token"]: g["amount"] for g in intent["approvals"]}
             if data[:10] == "0x095ea7b3" and n and n > granted.get(USDC, 0):
                 problems.append(("undeclared-approval", f"USDC to 0x{data[34:74]}: {n} not declared"))
         problems += [("undeclared-recipient", r) for r in paid if r != USDC and r not in allowed]
@@ -949,7 +1016,7 @@ class MockConnect:
         if mech not in self.s.mechs or tool not in self.s.mechs[mech]["tools"]:
             raise ToolError(f"no mech serves tool {tool!r}" + (f" at {mech}" if mech else ""))
         price = self.s.mechs[mech]["price"]
-        cap = int(a.get("max_payment", self.s.profile.mech_amount(10)))  # Connect's default: 0.1 of the asset
+        cap = parse_amount(a.get("max_payment", self.s.profile.mech_amount(10)), "bad-value", "max_payment")
         if price > cap:
             raise ToolError(f"refused before payment: mech price {price} exceeds max_payment {cap}")
         if self.s.prepaid < price:

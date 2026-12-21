@@ -243,7 +243,7 @@ def test_the_old_usd_flags_inf_still_mean_no_cap_with_a_warning(connect_ws, mock
     err = capsys.readouterr().err
     assert "--max-native-usd inf is deprecated: use --max-native-per-session inf" in err
     assert "--max-mech-usd inf is deprecated: use --max-mech-per-session inf" in err
-    assert "--max-value-calls is no longer counted" in err
+    assert "--max-value-calls none is deprecated (no longer counted)" in err
     c = seen["caps"]
     assert (c.native_per_session, c.mech_per_session, c.active()) == (None, None, False)
     assert c.enabled is None and not c.for_mode("ask").enabled  # an old 'inf' is no cap flag: ask stays caps-off

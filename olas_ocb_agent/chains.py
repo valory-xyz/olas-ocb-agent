@@ -53,6 +53,12 @@ CHAT_MECHS: dict[str, str] = {
     "ethereum": "0xE6Cd08295a2a99d63C983619a074BE80217C1429",
 }
 
+# ERC-20 addresses Connect books as a chain's native coin (as Connect's NATIVE_ERC20_FACES): a cap on one is the
+# "native" cap, so Connect refuses a grant that names both
+NATIVE_ERC20_FACES: dict[str, str] = {
+    "celo": "0x471ece3750da237f93b8e339c536989b8978a438",
+}
+
 # Tokens counted at $1 when a mech is paid in them (matched on the on-chain `symbol()`).
 STABLE_SYMBOLS = {"USDC", "USDC.E", "USDBC", "USDT", "USDT0", "DAI", "XDAI", "WXDAI", "USDG", "USDS"}
 

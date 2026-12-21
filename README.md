@@ -173,7 +173,11 @@ ocb-agent --version
   - `--max-native-usd inf` and `--max-mech-usd inf` still mean no cap, with a warning, and are not cap flags (in
     `ask` they turn nothing on);
   - a USD amount is an error that names the new flag;
-  - `--max-value-calls` is ignored with a warning (the per-session caps bound the total).
+  - `--max-value-calls none` is taken with a warning; a number (0 included) is an error, since value calls are no
+    longer counted (the per-session caps bound the total).
+
+  `--no-caps` with any `--max-*` cap flag is an error (the old `inf` forms aren't cap flags). A `--max-token-*` on an
+  address Connect books as a native coin (Celo's CELO) is refused: use `--max-native-*` for it.
 
   Raw digest signing is off unless `--allow-sign-message`, which can't be combined with value caps: Connect refuses
   raw digests to a value-capped token. A call the broker or Connect blocks is printed as `[blocked] ...`.

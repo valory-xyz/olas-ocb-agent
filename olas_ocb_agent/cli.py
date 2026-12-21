@@ -31,7 +31,7 @@ from pathlib import Path
 from . import __version__
 from .agent import UI, AgentConfig
 from .caps import AUTO, DEFAULT_MECH_PER_SESSION, SESSION_TOKEN_TTL_S, SessionCaps
-from .chains import fmt_amount, fmt_usd, parse_prices
+from .chains import NATIVE_ERC20_FACES, fmt_amount, fmt_usd, parse_prices
 from .model import ModelError, import_litellm
 from .policy import (
     APPROVAL_CANCELLED,
@@ -315,7 +315,22 @@ def _token_cap(v: str) -> tuple[str, int | None]:
     token = token.strip()
     if not sep or not re.fullmatch(r"0x[0-9a-fA-F]{40}", token):
         raise argparse.ArgumentTypeError(f"expected <ERC-20 address>=<base units>, got {v!r}")
+    for chain, face in NATIVE_ERC20_FACES.items():
+        if token.lower() == face:  # Connect books it as the native coin: a cap on it is the "native" cap
+            raise argparse.ArgumentTypeError(
+                f"{token} is {chain}'s native coin, which Connect caps as native: use --max-native-per-session or "
+                "--max-native-per-tx instead"
+            )
     return token.lower(), _units(amount)
+
+
+def _value_calls(v: str) -> int | None:
+    """--max-value-calls (deprecated): 'none' or 'inf' (no limit), or a whole number (refused at start)."""
+    if v.strip().lower() in ("none", "inf"):
+        return None
+    if not v.strip().isdigit():
+        raise argparse.ArgumentTypeError(f"expected a whole number, or none, got {v!r}")
+    return int(v)
 
 
 class _Unset:
@@ -333,6 +348,8 @@ def session_caps(a: argparse.Namespace, warn) -> SessionCaps:
     flags = (a.max_native_per_session, a.max_native_per_tx, a.max_mech_per_session, a.max_mech_payment)
     # a cap flag given: caps on even in 'ask'. The old USD flags' 'inf' (no cap) turns nothing on
     explicit = any(v is not UNSET for v in flags) or bool(a.max_token_per_session or a.max_token_per_tx)
+    if explicit and a.no_caps:
+        raise ValueError("--no-caps can't be combined with a --max-* cap flag: drop one of them")
 
     def given(v, default):
         return default if v is UNSET else v
@@ -355,8 +372,16 @@ def session_caps(a: argparse.Namespace, warn) -> SessionCaps:
             native_session = None
         if flag == "--max-mech-usd" and a.max_mech_per_session is UNSET:
             mech_session = None
-    if a.max_value_calls is not None:
-        warn("--max-value-calls is no longer counted: the per-session caps Connect enforces bound the total")
+    if a.max_value_calls is not UNSET and a.max_value_calls is not None:  # a limit set: refused, not dropped
+        raise ValueError(
+            f"--max-value-calls {a.max_value_calls} is gone: value calls are no longer counted; the per-session caps "
+            "Connect enforces bound the total (--max-native-per-session, --max-token-per-session; see --help)"
+        )
+    if a.max_value_calls is None:
+        warn(
+            "--max-value-calls none is deprecated (no longer counted): the per-session caps Connect enforces bound "
+            "the total"
+        )
     return SessionCaps(
         native_per_tx=given(a.max_native_per_tx, None),
         native_per_session=native_session,
@@ -602,7 +627,14 @@ def main(argv=None) -> int:
     )
     caps.add_argument("--max-native-usd", type=_amount, help="deprecated: only 'inf' is taken (no native cap)")
     caps.add_argument("--max-mech-usd", type=_amount, help="deprecated: only 'inf' is taken (no mech cap)")
-    caps.add_argument("--max-value-calls", metavar="N", help="deprecated and ignored (with a warning)")
+    caps.add_argument(
+        "--max-value-calls",
+        type=_value_calls,
+        default=UNSET,
+        metavar="N",
+        help="deprecated: only 'none' is taken (with a warning); a number is refused, since value calls are no longer "
+        "counted",
+    )
     ap.add_argument(
         "--step-limit", type=_count, default=AgentConfig().step_limit, help="model calls per user turn, at most"
     )
