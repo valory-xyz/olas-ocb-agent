@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import math
@@ -168,6 +169,16 @@ UNPAID_KINDS = (NOT_CHARGED, "invalid_request_error", "authentication_error", "p
 NEVER_SENT = (ConnectionRefusedError, socket.gaierror)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx stays an error status: urllib would resend the POST as a GET, with the bearer token, to any host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+NO_REDIRECTS = urllib.request.build_opener(_NoRedirect)
+
+
 def never_sent(e: BaseException | None) -> bool:
     """Whether a failed attempt never reached Connect: a refused connection or an unresolved host name, before
     anything was written. Anything else may have come after payment: a timeout, a reset, a connection dropped or an
@@ -199,6 +210,9 @@ class ConnectRefusal:
             err = json.loads(e.read())["error"]
         except Exception:  # noqa: BLE001 - cut short, not JSON, not OpenAI's error shape: not a Connect answer
             return None
+        finally:
+            with contextlib.suppress(Exception):
+                e.close()  # its connection: read once, never again
         if not isinstance(err, dict):
             return None
         headers = e.headers if hasattr(e.headers, "get") else {}
@@ -331,10 +345,8 @@ class ConnectModel:
         self.budget, self.spent, self.price_payment = budget if finite else None, 0.0, price_payment
         self.expires_at, self.boot = expires_at, boot
 
-    def _send(self, body: bytes, key: str):
-        """One attempt: (headers, body) of Connect's 2xx answer. urllib's failures as they come: an HTTPError for an
-        error status (its body unread), a URLError for a connection that couldn't be made or written to, and a
-        timeout, a reset or a cut body as raised while the answer is awaited or read."""
+    def _request(self, body: bytes, key: str) -> urllib.request.Request:
+        """The attempt's request; a ValueError (a URL urllib can't use) before anything is sent."""
         headers = {
             "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
@@ -342,8 +354,14 @@ class ConnectModel:
             "Idempotency-Key": key,
             "User-Agent": f"olas-ocb-agent/{__version__}",
         }
-        req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310 - Connect's own URL
+        return urllib.request.Request(self.url, data=body, headers=headers, method="POST")
+
+    def _send(self, req: urllib.request.Request):
+        """One attempt: (headers, body) of Connect's 2xx answer. urllib's failures as they come: an HTTPError for an
+        error status, a 3xx included (never followed: urllib would resend the POST as a GET and carry the token to
+        another host), a URLError for a connection that couldn't be made or written to, and a timeout, a reset or a
+        cut body as raised while the answer is awaited or read."""
+        with NO_REDIRECTS.open(req, timeout=self.timeout) as resp:  # nosec B310 - Connect's own URL
             return resp.headers, resp.read()
 
     def _completion(self, messages: list[dict]) -> tuple[dict, bool]:
@@ -368,6 +386,10 @@ class ConnectModel:
         endpoint."""
         key = uuid.uuid4().hex
         body = json.dumps({"model": self.model, "messages": messages}).encode()  # no `stop`: the chat mech ignores it
+        try:
+            req = self._request(body, key)
+        except ValueError as e:  # nothing sent: no attempt to count
+            raise ModelError(f"Connect's model call failed: {e} ({self.url}): nothing was sent, nothing paid") from e
         pending = False  # an earlier attempt may have reached Connect and may yet be paid
 
         def restarted(headers) -> bool:
@@ -380,7 +402,7 @@ class ConnectModel:
 
         for attempt in range(CONNECT_RETRIES + 1):
             try:
-                headers, raw = self._send(body, key)
+                headers, raw = self._send(req)
                 answer = _json_object(raw)  # a body that isn't one: no usable answer, and it may have been paid
                 return answer, restarted(headers)
             except Exception as e:

@@ -54,8 +54,8 @@ class Mech:
             return self.summary
         return self.reply(msgs) if callable(self.reply) else self.reply
 
-    def send(self, body: bytes, key: str):
-        msgs = json.loads(body)["messages"]
+    def send(self, req):
+        msgs = json.loads(req.data)["messages"]
         self.prompts.append(msgs)
         content = self.answer(msgs)
         return {}, json.dumps({"choices": [{"message": {"content": content}}], "usage": {"cost": PRICE}}).encode()

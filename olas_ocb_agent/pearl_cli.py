@@ -9,16 +9,21 @@
                                         (not a tool argument)
     pearl safe_transaction <args> --payload <id>
                                         send the call that preflight_transaction checked, with the payload_id it
-                                        answered: Connect refuses it if it differs from the checked call
+                                        printed: refused here unless this session's preflight printed that id and
+                                        the arguments match the checked call (which is what is sent); Connect,
+                                        where its payload ids are on, refuses a send that differs as well
 
 Finds the server through the nearest .mcp.json (cwd upwards), like signer_client.py.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -69,8 +74,55 @@ def pop_flag(argv: list[str], flag: str) -> tuple[list[str], str | None]:
 
 
 # arguments Connect takes but doesn't list: safe_transaction's payload_id binds the send to the call a permitted
-# preflight checked (Connect refuses a send that differs from it, before signing)
+# preflight checked (Connect refuses a send that differs from it, before signing, where its payload ids are on)
 UNLISTED = {"safe_transaction": ("payload_id",)}
+# what preflight_transaction checks and safe_transaction sends
+PAYLOAD_KEYS = ("chain", "target", "value", "data", "operation")
+PAYLOADS_ENV = "OCB_PAYLOADS"  # the harness's per-session directory of the payload ids its preflights printed
+
+
+def _payload_dir() -> Path:
+    """This session's record (the harness sets OCB_PAYLOADS); outside a session, the user's own cache, never a
+    shared temp dir."""
+    if os.environ.get(PAYLOADS_ENV):
+        return Path(os.environ[PAYLOADS_ENV])
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pearl-payloads"
+
+
+def _payload_file(pid: str) -> Path | None:
+    return _payload_dir() / f"{pid}.json" if re.fullmatch(r"[0-9A-Za-z_-]{1,128}", pid) else None  # an id, no path
+
+
+def save_payload(pid: str, args: dict) -> None:
+    """Keep the call a permitted preflight checked under the payload id Connect answered for it."""
+    path = _payload_file(pid)
+    if path is None:
+        raise ValueError(f"Connect answered an unusable payload_id {pid!r}")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.chmod(0o700)  # also when it already existed
+    path.write_text(json.dumps({k: args[k] for k in PAYLOAD_KEYS if k in args}))
+
+
+def load_payload(pid: str, args: dict) -> dict:
+    """args as the preflight `pid` checked them, refused here, before anything reaches Connect: an id no preflight of
+    this session printed, and an argument that differs from the checked call. Connect's own binding is the second
+    check, and the only one on a Connect whose payload ids are off."""
+    payload, path = None, _payload_file(str(pid))
+    if path is not None:
+        with contextlib.suppress(OSError, ValueError):
+            payload = json.loads(path.read_text())
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"no preflight of this session printed payload_id {pid!r}: not sent (run preflight_transaction on the call "
+            "and use the id it prints)"
+        )
+    differ = [k for k in PAYLOAD_KEYS if k in args and args[k] != payload.get(k)]
+    if differ:
+        raise ValueError(
+            f"{', '.join(differ)} differ from the call preflight {pid} checked: not sent (send it unchanged, or "
+            "preflight the call you mean to send)"
+        )
+    return {**args, **payload, "payload_id": pid}
 
 
 def check_args(tool: dict, args: dict) -> None:
@@ -126,6 +178,8 @@ def main(argv: list[str] | None = None) -> int:
             if cmd != "safe_transaction":
                 raise ValueError("--payload is for safe_transaction (the safe call preflight_transaction checked)")
             args["payload_id"] = payload
+        if cmd == "safe_transaction" and "payload_id" in args:  # `--payload` or `payload_id=`: checked here first
+            args = load_payload(args["payload_id"], args)
         check_args(tools[cmd], args)
         res = client.call_tool_raw(cmd, args, {"reason": reason} if reason else None)
         from olas_ocb_agent.connect_client import decode_tool_result
@@ -138,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         print(text)
         pid = value.get("payload_id") if isinstance(value, dict) and value.get("permitted") is True else None
         if cmd == "preflight_transaction" and isinstance(pid, str) and pid:  # Connect answers one for a safe call
+            save_payload(pid, args)
             print(
                 f"payload_id: {pid} (send the same call with it: pearl safe_transaction <the same arguments> "
                 f"--payload {pid})",

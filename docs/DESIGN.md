@@ -164,8 +164,12 @@ and the observation says so.
     between attempts after one that may have reached it (the session is saved on the way out). Only a connection
     refused or a host name that doesn't resolve (`urllib`'s `URLError` around a `ConnectionRefusedError` or a
     `socket.gaierror`, raised before a byte is written), with no earlier attempt pending, is known to have sent
-    nothing; a timeout, a reset, a dropped connection or a broken answer may follow a payment. An HTTP error
-    answer is read by its status, headers and body (`ConnectRefusal`).
+    nothing; a timeout, a reset, a dropped connection or a broken answer may follow a payment. urllib can't tell a
+    timeout while connecting from one while sending, so a connect timeout counts as possibly paid too. An HTTP error
+    answer is read by its status, headers and body (`ConnectRefusal`), then closed. Redirects are never followed
+    (urllib would resend the POST as a GET, with the token, to another host): a 3xx is an error status like a
+    proxy's 5xx. A URL urllib can't use fails while the request is built, before anything is sent, and counts
+    nothing.
     `x-should-retry: true` never resends what may have been paid. The cost is counted as soon as the answer
     arrives, before the reply is handled. The session saves the spend's unit (`model_unit`: USD), and `--resume`
     of a session that counted another unit (base units of a payment asset, as the `mech:` models of earlier
@@ -187,6 +191,12 @@ and the observation says so.
   `pearl <tool> '{json}'` or `key=value`). Tool descriptions come live from Connect, so new tools appear without a
   release. It accepts `--key=value` and refuses keys that aren't in the tool's schema, with a did-you-mean hint,
   because models write CLI flags and Connect silently ignores unknown parameters.
+- **Payload binding:** a permitted safe preflight prints Connect's `payload_id`, and `pearl` keeps it with the call
+  it checked (chain, target, value, data, operation) in a per-session directory the harness names (`OCB_PAYLOADS`,
+  under the agent's cache, mode 0700). `pearl safe_transaction ... --payload <id>` (or `payload_id=<id>`) is refused
+  here unless this session's preflight printed the id and every argument given matches the checked call, and it
+  sends the checked call with the id. Connect's own binding (its `payload_ids` switch) is the second check: with
+  the switch off, or on a Connect without it, Connect ignores the id, and this local check is the only one.
 - **The broker** speaks Connect's MCP and REST API. Reads pass; every value call (`safe_transaction`,
   `send_transaction`, `mech_request`, `sign_message` and their REST forms) passes the session policy first. A tool
   passes without asking only if Connect flags it read-only (MCP `readOnlyHint`); an unflagged tool needs approval,

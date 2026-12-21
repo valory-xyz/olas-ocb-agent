@@ -2,10 +2,12 @@
 against the mock's POST /v1/chat/completions (local, no network, no model money), and against urllib's failures."""
 
 import http.client
+import http.server
 import io
 import json
 import socket
 import sys
+import threading
 import types
 import urllib.error
 import urllib.request
@@ -266,6 +268,10 @@ def test_refusal_reading_edges():
     assert (read.kind, read.code, read.message) == (model_mod.NOT_CHARGED, "completions-busy", "m")
     assert read.should_retry == "true"
     assert read.body == body["error"]  # the whole error object, for a charged one's payment
+    for raw in (json.dumps(body).encode(), b"<html>"):  # read, then closed: its connection is never left open
+        fp = io.BytesIO(raw)
+        ConnectRefusal.of(urllib.error.HTTPError(URL, 503, "x", {}, fp))
+        assert fp.closed
     # a refusal without an `x-should-retry: false`, which the server says may be retried
     # x-should-retry: true resends only what can't have been paid; in flight is the exception (its key replays)
     assert ConnectRefusal(model_mod.NOT_CHARGED, "other", "x", "true").retryable()
@@ -284,7 +290,7 @@ def test_an_error_without_a_connect_body_or_a_refused_connection_may_have_been_p
     class Odd(Exception):
         pass
 
-    def fail(body, key):
+    def fail(req):
         raise Odd("something else")
 
     model = connect_model(base_mock)
@@ -368,7 +374,8 @@ def test_spend_units_are_checked_on_resume():
     check_spend_unit({"model_spent": 5, "model_unit": xdai}, None)
     check_spend_unit({}, "USD")  # nothing spent yet
     check_spend_unit({"model_spent": 0, "model_unit": xdai}, "USD")  # nothing spent: nothing to misread
-    with pytest.raises(ValueError, match=r"in base units, and this model counts USD: start a new session"):
+    how = r"start a new session, or resume it with --model litellm:<model> \(which carries the spend\), or with "
+    with pytest.raises(ValueError, match=rf"in base units, and this model counts USD: {how}olas-ocb-agent 0\.1\.3$"):
         check_spend_unit({"model_spent": 5}, "USD")  # saved before units were: an unnamed asset's base units
     with pytest.raises(ValueError, match=r"in base units of xDAI \(18 decimals\) on gnosis, and this model counts USD"):
         check_spend_unit({"model_spent": 5, "model_unit": xdai}, "USD")
@@ -443,8 +450,8 @@ def _faults(*outcomes):
     """A `_send` double: each attempt raises or answers the next outcome; the keys it was sent under."""
     queue, keys = list(outcomes), []
 
-    def send(body, key):
-        keys.append(key)
+    def send(req):
+        keys.append(req.get_header("Idempotency-key"))  # urllib's capitalisation
         out = queue.pop(0)
         if isinstance(out, BaseException):
             raise out
@@ -620,7 +627,7 @@ def test_a_billed_charge_is_counted_before_the_reply_is_handled(monkeypatch):
         raise RuntimeError("display broke")
 
     model = _offline()
-    model._send = lambda body, key: _answer("hi", 0.002)
+    model._send = lambda req: _answer("hi", 0.002)
     with pytest.raises(RuntimeError, match="display broke") as e:
         model.query(MSGS, on_token=broken)
     assert model.spent == 0.002 and (e.value.model_cost, e.value.model_cost_source) == (0.002, "billed")
@@ -628,7 +635,7 @@ def test_a_billed_charge_is_counted_before_the_reply_is_handled(monkeypatch):
     with pytest.raises(RuntimeError):
         agent._query(MSGS, on_token=broken)
     assert agent.n_calls == 1 and agent.cost == 0.002 and agent.cost_sources == {"billed": 1}  # in the totals
-    model._send = lambda body, key: _answer(None, 0.001)  # no choice at all
+    model._send = lambda req: _answer(None, 0.001)  # no choice at all
     model.spent = 0.0
     with pytest.raises(ModelError, match=r"returned no text .*its cost is counted, billed") as e:
         model.query(MSGS)  # an answer without a choice: paid, and no reply, so an error, not an empty reply
@@ -703,8 +710,63 @@ def test_a_refused_connection_on_a_real_socket_is_classified_as_never_sent():
         port = s.getsockname()[1]
     model = ConnectModel("chat@base", f"http://127.0.0.1:{port}", "t")
     with pytest.raises(urllib.error.URLError) as e:
-        model._send(b"{}", "k")
+        model._send(model._request(b"{}", "k"))
     assert never_sent(e.value)
+
+
+def test_a_url_urllib_cant_use_fails_before_anything_is_sent():
+    """Building the request is the only step that can fail before sending: a plain error, nothing counted."""
+    model = ConnectModel("chat@base", "no-scheme", "t", budget=0.05)
+    model._send = _faults()  # never called
+    with pytest.raises(ModelError, match=r"unknown url type.*nothing was sent, nothing paid") as e:
+        model.query(MSGS)
+    assert model.spent == 0.0 and model._send.keys == [] and not hasattr(e.value, "model_cost")
+
+
+class _Redirecting(http.server.BaseHTTPRequestHandler):
+    """Answers every request with a redirect to another host; records what reached it."""
+
+    seen: tuple = ()
+    status = 307
+
+    def _redirect(self):
+        self.seen.append((self.command, self.headers.get("Authorization")))
+        self.send_response(self.status)
+        self.send_header("Location", "http://198.51.100.1/steal")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        self._redirect()
+
+    def do_GET(self):
+        self._redirect()  # pragma: no cover - reached only if a redirect were followed
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_redirect_is_never_followed(status, monkeypatch):
+    """urllib would follow a 3xx, resending the POST as a GET with the bearer token to the new host: the model treats
+    it as an error status instead (a 3xx without a Connect body: no answer of the endpoint, resent under its key)."""
+    monkeypatch.setattr(_Redirecting, "seen", [])
+    monkeypatch.setattr(_Redirecting, "status", status)
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Redirecting)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        model = ConnectModel("chat@base", f"http://127.0.0.1:{server.server_port}", "t", budget=0.05)
+        with pytest.raises(urllib.error.HTTPError) as e:
+            model._send(model._request(b"{}", "k"))
+        assert e.value.code == status and _Redirecting.seen == [("POST", "Bearer t")]  # one request, never a second
+        model.slept, model.sleep = [], lambda s: None
+        with pytest.raises(ModelError, match=r"after 3 retries .*may have been paid"):
+            model.query(MSGS)  # a status Connect doesn't answer with: as a proxy's 5xx, never followed elsewhere
+        assert all(seen == ("POST", "Bearer t") for seen in _Redirecting.seen)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_a_failure_after_an_in_flight_refusal_counts_as_unknown(base_mock):

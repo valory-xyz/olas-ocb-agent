@@ -82,6 +82,7 @@ class MockState:
     by_request_id: dict = field(default_factory=dict)
     # payload id -> the request_id of the send that spent it (None: issued, unspent), as Connect's payload gate
     payloads: dict = field(default_factory=dict)
+    payload_ids: bool = True  # Connect's `payload_ids` switch: off, no id is issued and a sent one is ignored
     drop_first_response: set = field(default_factory=set)  # tool names whose first success "times out"
     dropped: set = field(default_factory=set)
     llm_backend: object = None  # callable(messages or prompt) -> str, for the 'chat' mech
@@ -942,7 +943,7 @@ class MockConnect:
         try:
             self._guard(a.get("target") or a.get("to"), a.get("value", 0), a.get("data", "0x"), SAFE)
             out = {"permitted": True}
-            if a.get("via_safe", True) is not False:  # Connect's payload id: a safe call only
+            if self.s.payload_ids and a.get("via_safe", True) is not False:  # Connect's payload id: a safe call only
                 out["payload_id"] = self._payload_id(a)
                 self.s.payloads[out["payload_id"]] = None
         except ToolError as e:
@@ -1015,7 +1016,7 @@ class MockConnect:
 
     def t_safe_transaction(self, a):
         pid, rid = a.get("payload_id"), a.get("request_id")
-        if pid is not None:  # Connect's payload gate: before anything is signed
+        if pid is not None and self.s.payload_ids:  # Connect's payload gate: before anything is signed
             if pid not in self.s.payloads:
                 raise ToolError("rule 'payload-unknown': no permitted preflight issued it. Nothing was sent.")
             if self._payload_id(a) != pid:

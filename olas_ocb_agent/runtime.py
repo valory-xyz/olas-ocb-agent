@@ -10,6 +10,7 @@ import os
 import sys
 import time
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +22,7 @@ from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
 from .model import ConnectModel, LitellmModel, ModelError, import_litellm, probe_connect
+from .pearl_cli import PAYLOADS_ENV
 from .policy import CALL_DEADLINE_S, Policy, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
@@ -191,6 +193,8 @@ def build(
             raise ValueError(f"the session file {path} can't be replayed ({type(e).__name__}: {e})") from None
     broker = upstream = shell = tokens = expires_at = boot = None
     env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
+    # the payload ids this session's preflights print, and the calls they checked: `pearl` sends no other
+    env[PAYLOADS_ENV] = str(Path(env["XDG_CACHE_HOME"]) / "pearl-payloads" / uuid.uuid4().hex)
     if ws.connect:
         url, root = ws.upstream_mcp()
         setup = ConnectClient(url, root)
@@ -382,7 +386,10 @@ def check_spend_unit(state: dict, unit: str | None) -> None:
         return
     saved = state.get("model_unit") or BASE_UNITS
     if saved != unit:
-        raise ValueError(f"the session's model spend is in {saved}, and this model counts {unit}: start a new session")
+        raise ValueError(
+            f"the session's model spend is in {saved}, and this model counts {unit}: start a new session, or resume "
+            "it with --model litellm:<model> (which carries the spend), or with olas-ocb-agent 0.1.3"
+        )
 
 
 def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict):

@@ -512,26 +512,43 @@ def test_pearl_cli_json_args_hints_and_unknown_tool(connect_ws, mock, monkeypatc
     assert pearl_cli.main(["no_such_tool"]) == 2
 
 
-def test_pearl_passes_connects_payload_id_with_the_send(connect_ws, mock, monkeypatch, capsys):
-    """Connect binds a safe send to the call a permitted preflight checked: `pearl` shows the id Connect answered and
-    passes it (`--payload`, or `payload_id=`, an argument Connect takes but doesn't list); Connect refuses the rest."""
-    from mock_connect.server import EOA, SAFE
+USDC_GNOSIS = "0x2a22f9c3b484c3629090feed35f17ff8f88f76f0"
+
+
+def _transfer_call():
+    from mock_connect.server import EOA
+
+    data = "0xa9059cbb" + EOA[2:].rjust(64, "0") + hex(5)[2:].rjust(64, "0")
+    return data, ["chain=gnosis", f"target={USDC_GNOSIS}", f"data={data}"]
+
+
+def test_pearl_passes_connects_payload_id_with_the_send(connect_ws, mock, monkeypatch, capsys, tmp_path):
+    """Connect binds a safe send to the call a permitted preflight checked: `pearl` shows the id Connect answered,
+    keeps it with the checked call for this session, and passes it (`--payload`, or `payload_id=`, an argument Connect
+    takes but doesn't list). An id this session's preflight didn't print, or a differing call, is refused here; Connect
+    refuses the rest (a spent id)."""
+    from mock_connect.server import SAFE
 
     from olas_ocb_agent import pearl_cli
 
     monkeypatch.chdir(connect_ws)
-    data = "0xa9059cbb" + EOA[2:].rjust(64, "0") + hex(5)[2:].rjust(64, "0")
-    usdc = "0x2a22f9c3b484c3629090feed35f17ff8f88f76f0"
-    call = ["chain=gnosis", f"target={usdc}", f"data={data}"]
+    record = tmp_path / "cache" / "pearl-payloads" / "session1"
+    monkeypatch.setenv(pearl_cli.PAYLOADS_ENV, str(record))
+    usdc = USDC_GNOSIS
+    data, call = _transfer_call()
     assert pearl_cli.main(["preflight_transaction", *call]) == 0
     out, err = capsys.readouterr()
     pid = err.split("payload_id: ")[1].split()[0]
     assert json.loads(out)["payload_id"] == pid and "<the same arguments> --payload" in err
+    assert json.loads((record / f"{pid}.json").read_text()) == {"chain": "gnosis", "target": usdc, "data": data}
+    assert record.stat().st_mode & 0o777 == 0o700  # the agent's own, as the old local store was
     sent = lambda: [e for e in mock.s.ledger if e.get("kind") == "tx"]  # noqa: E731
     assert pearl_cli.main(["safe_transaction", "chain=gnosis", f"target={usdc}", "data=0x00", "--payload", pid]) == 1
-    assert "payload-mismatch" in capsys.readouterr().err and sent() == []  # Connect's refusal, before signing
+    assert "data differ from the call preflight" in capsys.readouterr().err and sent() == []  # refused here
     assert pearl_cli.main(["safe_transaction", *call, "--payload", "0" * 64]) == 1
-    assert "payload-unknown" in capsys.readouterr().err and sent() == []
+    assert "no preflight of this session printed" in capsys.readouterr().err and sent() == []
+    assert pearl_cli.main(["safe_transaction", *call, "--payload", "../x"]) == 1  # an id, never a path
+    assert "no preflight of this session printed" in capsys.readouterr().err and sent() == []
     assert pearl_cli.main(["send_transaction", "--payload", pid]) == 1  # only for the safe call it checked
     assert "--payload is for safe_transaction" in capsys.readouterr().err
     assert pearl_cli.main(["safe_transaction", *call, "request_id=r1", "--payload", pid]) == 0
@@ -549,6 +566,52 @@ def test_pearl_passes_connects_payload_id_with_the_send(connect_ws, mock, monkey
 
     prompt = build_system_prompt(Workspace.open(connect_ws), "x", 1)
     assert "pearl safe_transaction <the same arguments> --payload <payload_id>" in prompt
+    assert "refused before it reaches Connect" in prompt and "Connect, where its payload ids are on" in prompt
+
+
+def test_pearl_binds_the_send_itself_when_connects_payload_ids_are_off(connect_ws, mock, monkeypatch, capsys, tmp_path):
+    """A Connect with its payload ids off (or without them) ignores a sent payload_id: `pearl` still refuses an id this
+    session's preflight didn't print and a call that differs from the checked one, and sends exactly the checked call."""
+    from olas_ocb_agent import pearl_cli
+
+    monkeypatch.chdir(connect_ws)
+    monkeypatch.setenv(pearl_cli.PAYLOADS_ENV, str(tmp_path / "session"))
+    usdc = USDC_GNOSIS
+    data, call = _transfer_call()
+    sent = lambda: [e for e in mock.s.ledger if e.get("kind") == "tx"]  # noqa: E731
+    assert pearl_cli.main(["preflight_transaction", *call]) == 0
+    pid = capsys.readouterr().err.split("payload_id: ")[1].split()[0]
+    mock.s.payload_ids = False  # from here on Connect binds nothing
+    assert pearl_cli.main(["safe_transaction", "chain=gnosis", f"target={usdc}", "data=0x00", "--payload", pid]) == 1
+    assert "data differ from the call preflight" in capsys.readouterr().err and sent() == []  # refused locally
+    assert pearl_cli.main(["safe_transaction", *call, "--payload", "made-up"]) == 1
+    assert "no preflight of this session printed payload_id 'made-up'" in capsys.readouterr().err and sent() == []
+    assert pearl_cli.main(["preflight_transaction", *call]) == 0  # no id from Connect: nothing to send with
+    assert "payload_id" not in capsys.readouterr().err
+    monkeypatch.setenv(pearl_cli.PAYLOADS_ENV, str(tmp_path / "another-session"))
+    assert pearl_cli.main(["safe_transaction", *call, "--payload", pid]) == 1  # another session's id
+    assert "no preflight of this session printed" in capsys.readouterr().err and sent() == []
+    monkeypatch.setenv(pearl_cli.PAYLOADS_ENV, str(tmp_path / "session"))
+    assert pearl_cli.main(["safe_transaction", "--payload", pid, "request_id=r1"]) == 0  # the checked call, filled in
+    assert [(e["to"], e["data"]) for e in sent()] == [(usdc, data)]
+    with pytest.raises(ValueError, match="unusable payload_id"):
+        pearl_cli.save_payload("../x", {})
+    monkeypatch.delenv(pearl_cli.PAYLOADS_ENV)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))  # outside a session: the user's own cache
+    assert pearl_cli._payload_dir() == tmp_path / "cache" / "pearl-payloads"
+
+
+def test_each_session_gets_its_own_payload_record(connect_ws, mock):
+    from olas_ocb_agent.pearl_cli import PAYLOADS_ENV
+
+    dirs = []
+    for _ in range(2):
+        rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+        try:
+            dirs.append(rt.shell.env[PAYLOADS_ENV])
+        finally:
+            rt.close()
+    assert dirs[0] != dirs[1] and all("/.ocb-agent/" in d and d.split("/")[-2] == "pearl-payloads" for d in dirs)
 
 
 def test_broker_get_requires_token(connect_ws, mock):
