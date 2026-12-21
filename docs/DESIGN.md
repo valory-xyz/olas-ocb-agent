@@ -138,9 +138,14 @@ and the observation says so.
     `connect_charged` or `connect_possibly_charged` answer, an error type outside Connect's not-charged and OpenAI's
     pre-work refusals, an answer without Connect's JSON body (a dropped connection, a plain-text 500, a timeout),
     a stream that breaks off (Connect streams only once the mech is paid), and a `request-in-flight` the retries ran
-    out on (that earlier attempt may still settle). Only a connection Connect refused (`httpx.ConnectError`) is
-    known to have sent nothing. The session saves the spend's unit (`model_unit`: USD for `connect:`, base units
-    for `mech:`), and `--resume` with a model that counts the other unit is refused before anything is minted.
+    out on, or any failure after one (that earlier attempt may still settle), and a Ctrl-C while Connect works or
+    streams (as for `MechModel` once `mech_request` is out; the session is saved on the way out). Only a connection
+    Connect refused (the first `openai.APIConnectionError` raised directly from an `httpx.ConnectError`) is known to
+    have sent nothing. `x-should-retry: true` never resends what may have been paid. The billed cost is counted as
+    soon as the stream ends, before the reply is built. The session saves the spend's unit (`model_unit`: USD for
+    `connect:`; for `mech:`, base units of the payment asset, with its symbol, decimals and chain), and `--resume`
+    with a model that counts another unit is refused before anything is minted (a spend of 0 never is). A session
+    resumed with a `litellm:` model in between keeps the earlier model's spend for a later resume.
     LiteLLM drops Connect's `connect.payment` from a streamed answer, so there is no base-unit figure to fall back
     on. Connect signs its own per-request cap, so the last call may go past the budget by one call's price. The cost
     also counts toward the session's cost limit.

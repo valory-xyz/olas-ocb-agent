@@ -103,13 +103,19 @@ CONNECT_HINTS = {
 UNPAID_KINDS = (NOT_CHARGED, "invalid_request_error", "authentication_error", "permission_error", "rate_limit_error")
 
 
+def _is(e: BaseException | None, name: str, module: str) -> bool:
+    return e is not None and any(c.__name__ == name and c.__module__.startswith(module) for c in type(e).__mro__)
+
+
 def never_sent(e: BaseException | None) -> bool:
-    """Whether a failure is a connection Connect refused (httpx.ConnectError in its causes): nothing reached it."""
+    """Whether a failure is a connection Connect refused: the first openai.APIConnectionError in its chain, raised
+    directly from an httpx.ConnectError. Any other link (a timeout, an error raised while handling an unrelated
+    ConnectError) may have come after payment."""
     seen = set()
     while e is not None and id(e) not in seen:
         seen.add(id(e))
-        if type(e).__name__ == "ConnectError" and type(e).__module__.startswith("httpx"):
-            return True
+        if _is(e, "APIConnectionError", "openai"):
+            return _is(e.__cause__, "ConnectError", "httpx")
         e = e.__cause__ or e.__context__
     return False
 
@@ -121,6 +127,7 @@ class ConnectRefusal:
     def __init__(self, kind: str, code: str, message: str, should_retry: str | None):
         self.kind, self.code, self.message, self.should_retry = kind, code, message, should_retry
         self.counted = "not counted"  # how a possibly paid call was counted against the model budget
+        self.after_in_flight = False  # an earlier attempt of the call was refused as in flight: it may yet be paid
 
     @classmethod
     def of(cls, e: BaseException) -> ConnectRefusal | None:
@@ -139,21 +146,26 @@ class ConnectRefusal:
     def retryable(self) -> bool:
         """Never after a paid or possibly paid answer; a not-charged refusal a retry may clear (whatever the header
         says: an older Connect sends `x-should-retry: false` on every one), or the server's `x-should-retry: true`."""
-        if self.kind in (CHARGED, POSSIBLY_CHARGED):
+        if self.maybe_paid() and self.code != "request-in-flight":  # in-flight: the same key replays, never repays
             return False
         return (self.kind == NOT_CHARGED and self.code in CONNECT_RETRYABLE) or self.should_retry == "true"
 
     def maybe_paid(self) -> bool:
         """Whether this answer leaves open that the mech was paid: anything but a proven not-charged refusal, and a
-        `request-in-flight` the retries ran out on (that earlier attempt may still settle, paid)."""
+        `request-in-flight` (that earlier attempt may still settle, paid)."""
         return self.kind not in UNPAID_KINDS or self.code == "request-in-flight"
+
+    def counts_unknown(self) -> bool:
+        """Whether this answer, ending the call, counts it as unknown: it may have been paid, or an earlier attempt
+        of the call was in flight (and may yet settle, paid)."""
+        return self.maybe_paid() or self.after_in_flight
 
     def error(self) -> ModelError:
         """The refusal as the agent tells the user: what it means, and what to do."""
         if self.code == "context_length_exceeded":
             return ContextTooLarge(f"{self.message}; /compact, or start a new session")
         hint = CONNECT_HINTS.get(self.code)
-        if self.maybe_paid():
+        if self.counts_unknown():
             return ModelError(
                 f"Connect's model call failed: {self.message} ({hint + '; ' if hint else ''}it may have been paid "
                 f"for: not resent; its cost is unknown, {self.counted})"
@@ -237,20 +249,26 @@ class LitellmModel:
         """One logical call to Connect: its retries reuse one Idempotency-Key, so a retry never pays twice, and only
         a refusal that sent nothing (or `x-should-retry: true`) is retried; anything else stops here."""
         kwargs["extra_headers"] = {**kwargs.get("extra_headers", {}), "Idempotency-Key": uuid.uuid4().hex}
+        saw_in_flight = False
         for attempt in range(CONNECT_RETRIES + 1):
             try:
                 return self._completion(litellm, messages, kwargs)
             except Exception as e:
                 refusal = ConnectRefusal.of(e)
                 if refusal is None:  # no Connect answer: a dropped connection, a timeout, a proxy's 500
-                    if never_sent(e):
+                    if never_sent(e) and not saw_in_flight:
                         raise ModelError(f"Connect isn't reachable ({e}): nothing was sent, nothing paid") from e
                     raise self._maybe_paid(e) from e
+                refusal.after_in_flight = saw_in_flight
+                saw_in_flight = saw_in_flight or refusal.code == "request-in-flight"
                 if attempt == CONNECT_RETRIES or not refusal.retryable():
-                    if refusal.maybe_paid():
+                    if refusal.counts_unknown():
                         refusal.counted = self._count_unknown()
                     raise refusal.error() from e
-                self.sleep(CONNECT_BACKOFF_S * 2**attempt)
+            except BaseException:  # Ctrl-C while Connect works: it still pays the mech after the client hangs up
+                self._count_unknown()
+                raise
+            self.sleep(CONNECT_BACKOFF_S * 2**attempt)
         raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
 
     def _maybe_paid(self, e: BaseException, when: str = "") -> ModelError:
@@ -299,20 +317,24 @@ class LitellmModel:
             if not self.connect:
                 raise
             raise self._maybe_paid(e, " mid-answer") from e  # Connect streams only once the mech is paid
+        except BaseException:  # Ctrl-C mid-answer: paid all the same
+            if self.connect:
+                self._count_unknown()
+            raise
+        cost, source = billed_cost(chunks), "billed"
+        if self.connect and cost is not None:  # counted first: nothing below may lose a paid call's charge
+            self.spent += cost
+        elif self.connect:  # no `usage.cost`: a charge Connect didn't price in USD
+            before = self.spent
+            self._count_unknown()
+            cost, source = self.spent - before, "unknown"
         text = "".join(parts)
         if self.connect:  # what `stop` would have done: the reply ends before the observation it wrote itself
             text = text.split(STOP, 1)[0]
             if on_token and text:
                 on_token(text)  # one chunk, as the chat mech answers
         full = litellm.stream_chunk_builder(chunks, messages=messages)
-        cost, source = billed_cost(chunks), "billed"
-        if self.connect and cost is not None:
-            self.spent += cost
-        elif self.connect:  # no `usage.cost`: a charge Connect didn't price in USD
-            before = self.spent
-            self._count_unknown()
-            cost, source = self.spent - before, "unknown"
-        elif cost is None:  # no provider charge in the stream: estimate from tokens and the registered price
+        if cost is None:  # no provider charge in the stream: estimate from tokens and the registered price
             source = "estimate"
             try:
                 cost = float(litellm.completion_cost(completion_response=full))
@@ -415,6 +437,9 @@ class MechModel:
                     f"{self.budget - self.spent} base units left ({e})"
                 ) from e
             raise ModelError(f"mech model call failed: {explain(str(e))}") from e  # e.g. the token's expiry
+        except BaseException:  # Ctrl-C once mech_request went out: Connect pays all the same; unread, the whole cap
+            self.spent += (cap or 0) if paid is None else paid
+            raise
         self.spent += paid  # counted before parsing: a paid call is spent even if unreadable
         text = extract_mech_answer(res)
         if on_token:

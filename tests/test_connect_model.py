@@ -14,6 +14,7 @@ from mock_connect.server import LLM_MECH, MockConnect, MockState
 
 from olas_ocb_agent import cli
 from olas_ocb_agent import model as model_mod
+from olas_ocb_agent.agent import Agent, Session
 from olas_ocb_agent.connect_client import ConnectClient
 from olas_ocb_agent.model import (
     CONNECT_BACKOFF_S,
@@ -23,8 +24,9 @@ from olas_ocb_agent.model import (
     LitellmModel,
     MechModel,
     ModelError,
+    never_sent,
 )
-from olas_ocb_agent.runtime import build, check_spec, check_spend_unit, make_model
+from olas_ocb_agent.runtime import build, check_spec, check_spend_unit, make_model, spend_unit
 
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")  # LiteLLM's bundled price map: no fetch at import
 
@@ -180,8 +182,11 @@ def test_refusal_reading_edges():
     odd = types.SimpleNamespace(response=types.SimpleNamespace(json=lambda: {"error": "text"}, headers={}))
     assert ConnectRefusal.of(odd) is None
     # a refusal without an `x-should-retry: false`, which the server says may be retried
-    assert ConnectRefusal("server_error", "", "x", "true").retryable()
+    # x-should-retry: true resends only what can't have been paid; in flight is the exception (its key replays)
+    assert ConnectRefusal(model_mod.NOT_CHARGED, "other", "x", "true").retryable()
+    assert not ConnectRefusal("server_error", "", "x", "true").retryable()
     assert not ConnectRefusal(model_mod.POSSIBLY_CHARGED, "", "x", "true").retryable()
+    assert ConnectRefusal(model_mod.NOT_CHARGED, "request-in-flight", "x", "false").retryable()
     assert not ConnectRefusal(model_mod.NOT_CHARGED, "insufficient-funds", "x", "false").retryable()
     assert ConnectRefusal(model_mod.NOT_CHARGED, "completions-busy", "x", "false").retryable()  # an older Connect
     # a token rule Connect names in the code only is still explained
@@ -253,7 +258,7 @@ def test_build_uses_the_model_token_with_caps_and_the_root_token_without(connect
     finally:
         rt.close()
     # the session's spend is in USD: a mech: model, counting base units, may not resume it
-    with pytest.raises(ValueError, match=r"model spend is in USD \(a connect: model's\), and a mech: model counts"):
+    with pytest.raises(ValueError, match=r"model spend is in USD, and this model counts base units of xDAI"):
         build(connect_ws, model=f"mech:chat@{LLM_MECH}", approval="auto", sandbox="none", resume="last")
     rt = build(connect_ws, model="connect:chat@gnosis", approval="ask", sandbox="none")
     try:
@@ -263,12 +268,35 @@ def test_build_uses_the_model_token_with_caps_and_the_root_token_without(connect
 
 
 def test_spend_units_are_checked_on_resume():
-    check_spend_unit({"model_spent": 5, "model_unit": "base units"}, "mech")
-    check_spend_unit({"model_spent": 0.01, "model_unit": "USD"}, "connect")
-    check_spend_unit({"model_spent": 0.01, "model_unit": "USD"}, "litellm")  # counts no model spend
-    check_spend_unit({}, "connect")  # nothing spent yet
-    with pytest.raises(ValueError, match=r"in base units \(a mech: model's\), and a connect: model counts USD"):
-        check_spend_unit({"model_spent": 5}, "connect")  # saved before units were: a mech model's base units
+    xdai = spend_unit("mech", "gnosis", (18, 1.0, "xDAI"))
+    usdc = spend_unit("mech", "base", (6, 1.0, "USDC"))
+    assert xdai == "base units of xDAI (18 decimals) on gnosis" and spend_unit("litellm") is None
+    check_spend_unit({"model_spent": 5, "model_unit": xdai}, xdai)
+    check_spend_unit({"model_spent": 5}, xdai)  # saved before units were: an unnamed asset's base units
+    check_spend_unit({"model_spent": 5, "model_unit": xdai}, spend_unit("mech"))  # this model's asset unknown
+    check_spend_unit({"model_spent": 0.01, "model_unit": "USD"}, "USD")
+    check_spend_unit({"model_spent": 0.01, "model_unit": "USD"}, None)  # a model that counts no spend
+    check_spend_unit({}, "USD")  # nothing spent yet
+    check_spend_unit({"model_spent": 0, "model_unit": xdai}, "USD")  # nothing spent: nothing to misread
+    with pytest.raises(ValueError, match=r"in base units, and this model counts USD"):
+        check_spend_unit({"model_spent": 5}, "USD")
+    with pytest.raises(
+        ValueError, match=r"in base units of xDAI \(18 decimals\) on gnosis, and this model counts .*USDC"
+    ):
+        check_spend_unit({"model_spent": 5, "model_unit": xdai}, usdc)  # another chain's payment asset
+
+
+def test_a_litellm_session_in_between_keeps_the_model_spend(connect_ws, mock):
+    from olas_ocb_agent.runtime import SpendLedger
+
+    policy = types.SimpleNamespace(approved=set(), default_chain="gnosis")
+    saved = {"approved": [], "model_spent": 7, "model_unit": "base units", "model_usd": 0.5}
+    middle = SpendLedger(policy, LitellmModel("openai/x"))
+    middle.restore(saved)
+    assert middle.snapshot() == saved  # carried through, so a later mech: resume still counts it
+    later = SpendLedger(policy, MechModel(None, "chat"))
+    later.restore(middle.snapshot())
+    assert later.model.spent == 7
 
 
 def test_a_failure_without_a_connect_body_counts_as_unknown(base_mock):
@@ -322,3 +350,106 @@ def test_a_stream_error_of_another_litellm_model_is_raised_as_is(monkeypatch):
     monkeypatch.setitem(sys.modules, "litellm", fake)
     with pytest.raises(OSError, match="reset"):
         LitellmModel("openai/x").query(MSGS)
+
+
+def _usage_chunk(cost):
+    return types.SimpleNamespace(choices=[], usage=types.SimpleNamespace(cost=cost))
+
+
+def _fake_litellm(completion, builder=None):
+    return types.SimpleNamespace(
+        completion=completion,
+        stream_chunk_builder=builder or (lambda chunks, messages: None),
+        exceptions=types.SimpleNamespace(BadRequestError=ValueError),
+    )
+
+
+def test_ctrl_c_during_a_connect_call_counts_as_unknown(monkeypatch):
+    def interrupted(**kw):
+        raise KeyboardInterrupt
+
+    def interrupted_mid_answer(**kw):
+        yield _usage_chunk(None)
+        raise KeyboardInterrupt
+
+    for completion in (interrupted, interrupted_mid_answer):
+        monkeypatch.setitem(sys.modules, "litellm", _fake_litellm(completion))
+        model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
+        with pytest.raises(KeyboardInterrupt):
+            model.query(MSGS)
+        assert model.spent == 0.05  # Connect pays the mech after the client hangs up
+
+
+def test_ctrl_c_during_a_mech_call_counts_the_cap():
+    class Client:
+        def call_tool(self, name, args):
+            raise KeyboardInterrupt
+
+    model = MechModel(Client(), "chat", budget=100)
+    with pytest.raises(KeyboardInterrupt):
+        model.query(MSGS)
+    assert model.spent == 100
+
+
+def test_ctrl_c_during_a_model_call_saves_the_session(tmp_path):
+    class Interrupted:
+        spent = 0
+
+        def query(self, messages, on_token=None):
+            self.spent = 3
+            raise KeyboardInterrupt
+
+    sess = Session.new(tmp_path / "s")
+    agent = Agent(model=Interrupted(), shell=None, system_prompt="sys", session=sess)
+    with pytest.raises(KeyboardInterrupt):
+        agent._query([{"role": "user", "content": "hi"}])
+    _, state = sess.replay()
+    assert "n_calls" in state  # saved on the way out
+
+
+def test_a_billed_charge_is_counted_before_the_reply_is_built(monkeypatch):
+    def builder(chunks, messages):
+        raise RuntimeError("builder broke")
+
+    monkeypatch.setitem(sys.modules, "litellm", _fake_litellm(lambda **kw: iter([_usage_chunk(0.002)]), builder))
+    model = LitellmModel.for_connect("chat@base", "http://127.0.0.1:9", "t", budget=0.05)
+    with pytest.raises(RuntimeError, match="builder broke"):
+        model.query(MSGS)
+    assert model.spent == 0.002
+
+
+def test_never_sent_needs_a_connection_error_raised_from_a_refused_connection():
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "http://127.0.0.1:9/v1/chat/completions")
+    try:
+        try:
+            raise httpx.ConnectError("refused", request=request)
+        except httpx.ConnectError as refused:
+            raise openai.APIConnectionError(request=request) from refused
+    except openai.APIConnectionError as e:
+        assert never_sent(e)
+    try:  # a probe that met an unrelated ConnectError, then failed after payment: the ConnectError is only context
+        try:
+            raise httpx.ConnectError("an unrelated probe", request=request)
+        except httpx.ConnectError:
+            raise RuntimeError("paid, then lost") from None
+    except RuntimeError as e:
+        e.__suppress_context__ = False
+        assert e.__context__ is not None and not never_sent(e)
+    try:  # a timeout is an APIConnectionError too, but not a refused connection
+        try:
+            raise httpx.ReadTimeout("slow", request=request)
+        except httpx.ReadTimeout as slow:
+            raise openai.APITimeoutError(request=request) from slow
+    except openai.APITimeoutError as e:
+        assert not never_sent(e)
+
+
+def test_a_failure_after_an_in_flight_refusal_counts_as_unknown(base_mock):
+    base_mock.s.completion_faults += ["in-flight", "funds"]
+    model = connect_model(base_mock, budget=0.05)
+    with pytest.raises(ModelError, match="it may have been paid for: not resent"):
+        model.query(MSGS)
+    assert model.spent == 0.05 and len(base_mock.s.completion_requests) == 2

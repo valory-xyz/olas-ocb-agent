@@ -175,7 +175,7 @@ def build(
     agent_dir, real_sdir = ws.agent_dir.resolve(), sdir.resolve()
     if agent_dir.is_relative_to(real_sdir) or real_sdir.is_relative_to(agent_dir):
         raise ValueError(f"the sessions dir {sdir} must be outside the agent's working directory {ws.agent_dir}")
-    path = None
+    path, saved = None, {}
     if resume:
         path = (
             sdir / f"{resume}.jsonl"
@@ -189,7 +189,6 @@ def build(
             _, saved = Session(path).replay()
         except (ValueError, KeyError, TypeError) as e:
             raise ValueError(f"the session file {path} can't be replayed ({type(e).__name__}: {e})") from None
-        check_spend_unit(saved, kind)  # so does a model spend in another unit
     broker = upstream = shell = tokens = None
     budget = asset = None
     env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
@@ -218,6 +217,8 @@ def build(
                     "be converted: name the mech (mech:<tool>@<address>, paid in native or a USD stablecoin)"
                 )
             budget = int(model_budget / asset[1] * 10 ** asset[0])  # USD -> base units
+        # a resumed model spend in another unit (USD, another asset's base units) stops the start before the mint
+        check_spend_unit(saved, spend_unit(kind, policy.default_chain, asset))
         # read-only tools as Connect declares them; best effort: the fallback list until it does
         with contextlib.suppress(Exception):
             policy.read_only = read_only_from(setup.list_tools()) or policy.read_only
@@ -331,47 +332,63 @@ class SpendLedger:
 
     MODEL = ("spent",)
 
+    CARRIED = ("model_spent", "model_unit", "model_usd")  # kept through a model that counts no spend of its own
+
     def __init__(self, policy: Policy, model, asset: tuple | None = None):
         self.policy, self.model, self.asset = policy, model, asset
+        self.carried: dict = {}
 
     def snapshot(self) -> dict:
         # the approved (request_id, arguments hash) pairs, so a retry after --resume isn't asked about again
         out = {"approved": sorted(map(list, self.policy.approved.copy()))}  # copy: the broker thread may add one
+        if not hasattr(self.model, "spent"):  # a litellm: model: an earlier model's spend, kept for a later resume
+            return out | self.carried
         out.update({f"model_{k}": getattr(self.model, k) for k in self.MODEL if hasattr(self.model, k)})
-        if hasattr(self.model, "spent"):  # its unit, so --resume never reads USD as base units or back
-            out["model_unit"] = spend_unit(self.model)
-        if getattr(self.model, "connect", False):  # Connect bills it in USD
+        connect = getattr(self.model, "connect", False)
+        # its unit, so --resume never reads USD as base units, nor one asset's base units as another's
+        out["model_unit"] = spend_unit("connect" if connect else "mech", self.policy.default_chain, self.asset)
+        if connect:  # Connect bills it in USD
             out["model_usd"] = self.model.spent
-        elif self.asset is not None and hasattr(self.model, "spent"):  # the mech model's spend in USD (listings)
+        elif self.asset is not None:  # the mech model's spend in USD (listings)
             out["model_usd"] = self.model.spent / 10 ** self.asset[0] * self.asset[1]
         return out
 
     def restore(self, state: dict) -> None:
         self.policy.approved = {tuple(x) for x in state.get("approved") or []}
+        if not hasattr(self.model, "spent"):
+            self.carried = {k: state[k] for k in self.CARRIED if k in state}
         for k in self.MODEL:
             if f"model_{k}" in state and hasattr(self.model, k):
                 setattr(self.model, k, state[f"model_{k}"])
 
 
-SPEND_UNITS = {"mech": "base units", "connect": "USD"}  # what a model kind's saved `model_spent` counts
+USD, BASE_UNITS = "USD", "base units"  # what a connect: and a mech: model's saved `model_spent` count
 
 
-def spend_unit(model) -> str:
-    """The unit a model's `spent` counts: USD for a connect: model, base units of the payment asset for a mech:."""
-    return SPEND_UNITS["connect" if getattr(model, "connect", False) else "mech"]
+def spend_unit(kind: str, chain: str | None = None, asset: tuple | None = None) -> str | None:
+    """The unit a model kind's spend counts: USD for connect:; for mech:, base units of its payment asset, named
+    (symbol, decimals, chain) when known. None for a kind that counts no spend of its own."""
+    if kind == "connect":
+        return USD
+    if kind != "mech":
+        return None
+    return BASE_UNITS if asset is None else f"{BASE_UNITS} of {asset[2]} ({asset[0]} decimals) on {chain}"
 
 
-def check_spend_unit(state: dict, kind: str) -> None:
-    """Refuse to resume a session whose saved model spend is in another unit than this model counts (a session saved
-    before units were recorded counted base units: only mech models saved a spend)."""
-    unit = SPEND_UNITS.get(kind)
-    if unit is None or "model_spent" not in state:
+def check_spend_unit(state: dict, unit: str | None) -> None:
+    """Refuse to resume a session whose saved model spend is in another unit than this model counts: USD against base
+    units, or one asset's base units against another's. Nothing spent, or a model that counts no spend, is never
+    refused. A session saved before units were recorded counted base units of an unnamed asset (only mech models
+    saved a spend), which matches any mech model's."""
+    if unit is None or not state.get("model_spent"):
         return
-    saved = state.get("model_unit") or SPEND_UNITS["mech"]
-    if saved != unit:
+    saved = state.get("model_unit") or BASE_UNITS
+    family = saved.split(" ")[0] == unit.split(" ")[0]
+    named = BASE_UNITS not in (saved, unit)
+    if not family or (named and saved != unit):
         raise ValueError(
-            f"the session's model spend is in {saved} (a {'connect' if saved == 'USD' else 'mech'}: model's), and a "
-            f"{kind}: model counts {unit}: resume it with the same kind of model, or start a new session"
+            f"the session's model spend is in {saved}, and this model counts {unit}: resume it with the same model "
+            "(the same payment asset), or start a new session"
         )
 
 

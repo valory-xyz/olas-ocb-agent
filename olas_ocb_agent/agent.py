@@ -424,7 +424,7 @@ class Agent:
 
         try:
             reply = self.model.query(messages, on_token=token)
-        except Exception:
+        except BaseException:  # Ctrl-C too: a call interrupted after it went out may have been paid
             self._save_state()
             raise
         timing = {"dur_s": _secs(time.monotonic() - start)}
