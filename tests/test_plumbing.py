@@ -3,6 +3,7 @@
 import json
 import os
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -541,7 +542,8 @@ def test_pearl_passes_connects_payload_id_with_the_send(connect_ws, mock, monkey
     pid = err.split("payload_id: ")[1].split()[0]
     assert json.loads(out)["payload_id"] == pid and "<the same arguments> --payload" in err
     assert json.loads((record / f"{pid}.json").read_text()) == {"chain": "gnosis", "target": usdc, "data": data}
-    assert record.stat().st_mode & 0o777 == 0o700  # the agent's own, as the old local store was
+    if os.name != "nt":  # Windows has no POSIX modes
+        assert record.stat().st_mode & 0o777 == 0o700  # the agent's own, as the old local store was
     sent = lambda: [e for e in mock.s.ledger if e.get("kind") == "tx"]  # noqa: E731
     assert pearl_cli.main(["safe_transaction", "chain=gnosis", f"target={usdc}", "data=0x00", "--payload", pid]) == 1
     assert "data differ from the call preflight" in capsys.readouterr().err and sent() == []  # refused here
@@ -611,7 +613,8 @@ def test_each_session_gets_its_own_payload_record(connect_ws, mock):
             dirs.append(rt.shell.env[PAYLOADS_ENV])
         finally:
             rt.close()
-    assert dirs[0] != dirs[1] and all("/.ocb-agent/" in d and d.split("/")[-2] == "pearl-payloads" for d in dirs)
+    parts = [Path(d).parts for d in dirs]
+    assert dirs[0] != dirs[1] and all(".ocb-agent" in p and p[-2] == "pearl-payloads" for p in parts)
 
 
 def test_broker_get_requires_token(connect_ws, mock):
