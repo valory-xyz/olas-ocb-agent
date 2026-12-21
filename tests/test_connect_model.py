@@ -395,6 +395,10 @@ def test_a_refused_connection_is_not_counted():
         port = s.getsockname()[1]  # closed once the block ends: nothing listens there
     model = LitellmModel.for_connect("chat@base", f"http://127.0.0.1:{port}", "t", budget=0.05)
     with pytest.raises(ModelError, match=r"Connect isn't reachable .*nothing was sent, nothing paid"):
+        model.query(MSGS)  # refused at the boot-id read, before any completion
+    assert model.spent == 0.0 and not model.probed
+    model.probed = True  # Connect went away after the read: the completion itself is refused
+    with pytest.raises(ModelError, match=r"Connect isn't reachable .*nothing was sent, nothing paid"):
         model.query(MSGS)
     assert model.spent == 0.0
 
