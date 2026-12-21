@@ -39,7 +39,7 @@ ocb-agent = "olas_ocb_agent.cli:main"
 pearl = "olas_ocb_agent.pearl_cli:main"
 
 [tool.setuptools]
-packages = ["olas_ocb_agent", "olas_ocb_agent.interim"]
+packages = ["olas_ocb_agent"]
 
 [tool.setuptools.package-data]
 olas_ocb_agent = ["trusted_skills.json"]

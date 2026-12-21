@@ -50,6 +50,8 @@ CANCELLED = object()  # _read_line's answer when the prompt was cancelled
 
 
 APPROVAL_TIMEOUT_S = CALL_DEADLINE_S  # an unanswered approval is refused after 10 minutes
+# --model's default, which Pearl's install (no model extra) must be able to start
+DEFAULT_MODEL = "mech:chat"
 
 
 def palette(on: bool) -> tuple[str, str, str, str, str]:
@@ -558,7 +560,7 @@ def main(argv=None) -> int:
     ap.add_argument("--dir", type=Path, help="workspace (default: the Pearl Connect workspace)")
     ap.add_argument(
         "--model",
-        default="mech:chat",
+        default=DEFAULT_MODEL,
         help="mech:<tool>[@mech] | connect:chat[@<chain or mech>] | litellm:<model> (default: %(default)s, the chat "
         "mech of the safe's chain; connect: the chat mech through Connect's OpenAI-compatible endpoint, for a "
         "Connect that serves /v1/chat/completions, spending --model-budget; connect: and litellm: need "

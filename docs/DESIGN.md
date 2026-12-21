@@ -8,12 +8,10 @@ the current design and the reasons for it.
 ## What it expects from Connect and the marketplace
 
 Some of the agent is a stopgap for features that belong in Pearl Connect or the Olas mech marketplace. Once they
-exist, the stopgap goes (the code is in `olas_ocb_agent/interim/`):
+exist, the stopgap goes:
 
 | Upstream change | What it replaces here |
 |---|---|
-| payload binding in Connect (send exactly the call a preflight checked) | `pearl safe_transaction --payload` |
-| transaction simulation, a structured intent check, and chain read/decode tools inside Connect | the fallback list of read-only tools |
 | skill docs that match Connect's real tool schemas | nothing; fewer calls with unknown parameters for the `pearl` CLI to refuse |
 | a supported-chains list published by Connect | the price table in `chains.py`, as anything but a fallback |
 
@@ -197,8 +195,8 @@ and the observation says so.
   because models write CLI flags and Connect silently ignores unknown parameters.
 - **The broker** speaks Connect's MCP and REST API. Reads pass; every value call (`safe_transaction`,
   `send_transaction`, `mech_request`, `sign_message` and their REST forms) passes the session policy first. A tool
-  passes without asking only if Connect flags it read-only (MCP `readOnlyHint`); until Connect sends flags, a
-  fallback list of its five read-only tools applies, and a new unflagged tool needs approval.
+  passes without asking only if Connect flags it read-only (MCP `readOnlyHint`); an unflagged tool needs approval,
+  and so does every call if Connect's tool list can't be read at the start.
 - **Session tokens** (`caps.py`). Whether caps are on follows the approval mode:
   - `ask` (the default, and Pearl's launch): off unless a cap flag is given with a bound (`inf`/`none` alone turns
     nothing on), since the user approves each value call;
@@ -340,7 +338,6 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 | Under value caps no NFT position may leave the safe (Connect's `intent.Capped`), so staking moves and LP transfers need caps off | the approval mode (`ask`, caps off by default, asks for each such call) | a per-position cap in Connect |
 | Connect can't revoke a token and keeps at most 64 live per parent | short expiries (a `-p` turn: its deadline plus 10 minutes); a short-lived first pair | a revoke in Connect |
 | The model's own mech calls carry no Connect mech cap (Connect draws `max_payment`, not the charge) | the model budget, enforced by the harness; a token without `tx` | a Connect cap drawn at the charge |
-| Connect flags no tool read-only | a fallback list of five read-only tools | `readOnlyHint` in Connect |
 | The guardrail ships as `unrestricted` | the broker's policy | the whitelist default, measured in OnchainBench |
 
 ## Threat model
@@ -358,8 +355,6 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 
 ## Size and dependencies
 
-About 3,770 lines (`wc -l $(find olas_ocb_agent -name '*.py')`), of which a few are interim: everything in
-`olas_ocb_agent/interim/` goes away once Connect or the mech marketplace does the job itself, and its README maps
-each module to the change that removes it and what replaces it. Standard library only, apart from the optional
+About 3,770 lines (`wc -l $(find olas_ocb_agent -name '*.py')`). Standard library only, apart from the optional
 `litellm` extra (bring-your-own-key). A Quint model of the
 policy, spend across crashes and the marketplace nonce is in [../quint/](../quint/README.md).

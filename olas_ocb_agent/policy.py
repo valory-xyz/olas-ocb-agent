@@ -20,7 +20,6 @@ from dataclasses import dataclass, field
 
 from .caps import SessionCaps
 from .chains import fmt_amount, native_symbol, native_usd
-from .interim.readonly_fallback import FALLBACK_READ_ONLY  # until Connect flags them; the runtime prefers its flags
 
 # One deadline for a broker call: an unanswered approval is refused when it passes; the agent's shell
 # command waits for the broker meanwhile (shell.py `hold`).
@@ -84,7 +83,8 @@ class Policy:
     # (chain, token address) -> (decimals, symbol, USD price or None) of an ERC-20, or None: only for the approval
     # prompt's amounts (set by the runtime)
     token_lookup: Callable | None = None
-    read_only: set = field(default_factory=lambda: set(FALLBACK_READ_ONLY))  # never includes VALUE_TOOLS
+    # the tools Connect flags read-only (set by the runtime from its tool list); never includes VALUE_TOOLS
+    read_only: set = field(default_factory=set)
     approved: set = field(default_factory=set)  # (request_id, hash of the arguments) of every approved call
     log: list = field(default_factory=list)
     on_record: Callable | None = None  # called after an approval is recorded, so it is saved at once (the runtime)
@@ -244,7 +244,7 @@ def summarize(
     return f"{tool}({args})"
 
 
-def read_only_from(tools: list[dict]) -> set | None:
-    """The tools Connect flags read-only (MCP `readOnlyHint`); None if it flags none (fall back)."""
+def read_only_from(tools: list[dict]) -> set:
+    """The tools Connect flags read-only (MCP `readOnlyHint`), never a value tool. An unflagged tool needs asking."""
     flagged = {t["name"] for t in tools if (t.get("annotations") or {}).get("readOnlyHint")}
-    return (flagged - VALUE_TOOLS) or None
+    return flagged - VALUE_TOOLS

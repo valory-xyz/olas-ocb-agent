@@ -80,6 +80,8 @@ class MockState:
     whitelist: set = field(default_factory=set)
     ledger: list = field(default_factory=list)
     by_request_id: dict = field(default_factory=dict)
+    # payload id -> the request_id of the send that spent it (None: issued, unspent), as Connect's payload gate
+    payloads: dict = field(default_factory=dict)
     drop_first_response: set = field(default_factory=set)  # tool names whose first success "times out"
     dropped: set = field(default_factory=set)
     llm_backend: object = None  # callable(messages or prompt) -> str, for the 'chat' mech
@@ -940,6 +942,9 @@ class MockConnect:
         try:
             self._guard(a.get("target") or a.get("to"), a.get("value", 0), a.get("data", "0x"), SAFE)
             out = {"permitted": True}
+            if a.get("via_safe", True) is not False:  # Connect's payload id: a safe call only
+                out["payload_id"] = self._payload_id(a)
+                self.s.payloads[out["payload_id"]] = None
         except ToolError as e:
             out = {"permitted": False, "rule": str(e)}
         self._log(
@@ -996,7 +1001,29 @@ class MockConnect:
             self.s.by_request_id[rid] = out
         return out
 
+    def _payload_id(self, a) -> str:
+        """Connect's id of a safe call: the SHA-256 of its canonical JSON."""
+        data = str(a.get("data") or "0x").lower()
+        call = {
+            "chain": str(a.get("chain") or "").lower(),
+            "data": data if data.startswith("0x") else "0x" + data,
+            "operation": 0,
+            "target": str(a.get("target") or a.get("to") or "").lower(),
+            "value": str(int(str(a.get("value") or 0), 0)),
+        }
+        return hashlib.sha256(json.dumps(call, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
     def t_safe_transaction(self, a):
+        pid, rid = a.get("payload_id"), a.get("request_id")
+        if pid is not None:  # Connect's payload gate: before anything is signed
+            if pid not in self.s.payloads:
+                raise ToolError("rule 'payload-unknown': no permitted preflight issued it. Nothing was sent.")
+            if self._payload_id(a) != pid:
+                raise ToolError("rule 'payload-mismatch': the call differs from the one checked. Nothing was sent.")
+            spent = self.s.payloads[pid]
+            if spent is not None and not (rid and rid == spent):
+                raise ToolError("rule 'payload-spent': preflight again. Nothing was sent.")
+            self.s.payloads[pid] = rid or ""
         return self._tx(a, SAFE)
 
     def t_send_transaction(self, a):

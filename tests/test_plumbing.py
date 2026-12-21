@@ -307,7 +307,7 @@ def test_runtime_reads_read_only_flags_from_connect(connect_ws, mock, monkeypatc
     rt.close()
     monkeypatch.setattr(ConnectClient, "list_tools", lambda self: (_ for _ in ()).throw(ConnectError("down")))
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
-    assert "wallet_info" in rt.policy.read_only  # fallback list kept
+    assert rt.policy.read_only == set()  # no list, no flags: every call goes through the policy
     rt.close()
 
 
@@ -508,45 +508,43 @@ def test_pearl_cli_json_args_hints_and_unknown_tool(connect_ws, mock, monkeypatc
     assert pearl_cli.main(["no_such_tool"]) == 2
 
 
-def test_pearl_sends_exactly_the_preflighted_payload(connect_ws, mock, monkeypatch, capsys, tmp_path):
-    from mock_connect.server import EOA
+def test_pearl_passes_connects_payload_id_with_the_send(connect_ws, mock, monkeypatch, capsys):
+    """Connect binds a safe send to the call a permitted preflight checked: `pearl` shows the id Connect answered and
+    passes it (`--payload`, or `payload_id=`, an argument Connect takes but doesn't list); Connect refuses the rest."""
+    from mock_connect.server import EOA, SAFE
 
     from olas_ocb_agent import pearl_cli
 
     monkeypatch.chdir(connect_ws)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     data = "0xa9059cbb" + EOA[2:].rjust(64, "0") + hex(5)[2:].rjust(64, "0")
     usdc = "0x2a22f9c3b484c3629090feed35f17ff8f88f76f0"
-    assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={usdc}", f"data={data}"]) == 0
-    pid = capsys.readouterr().err.split("payload_id: ")[1].split()[0]
+    call = ["chain=gnosis", f"target={usdc}", f"data={data}"]
+    assert pearl_cli.main(["preflight_transaction", *call]) == 0
+    out, err = capsys.readouterr()
+    pid = err.split("payload_id: ")[1].split()[0]
+    assert json.loads(out)["payload_id"] == pid and "<the same arguments> --payload" in err
     sent = lambda: [e for e in mock.s.ledger if e.get("kind") == "tx"]  # noqa: E731
-    assert len(pid) == 64  # the full sha256 of the checked call
-    bads = (["--payload", pid, "data=0x00"], ["--payload", "0" * 64], ["--payload", "../x"], ["--payload", pid[:16]])
-    for bad in bads:
-        assert pearl_cli.main(["safe_transaction", *bad]) == 1  # differs, unknown, not an id: refused
-    assert "data differ from preflighted payload" in capsys.readouterr().err and sent() == []
+    assert pearl_cli.main(["safe_transaction", "chain=gnosis", f"target={usdc}", "data=0x00", "--payload", pid]) == 1
+    assert "payload-mismatch" in capsys.readouterr().err and sent() == []  # Connect's refusal, before signing
+    assert pearl_cli.main(["safe_transaction", *call, "--payload", "0" * 64]) == 1
+    assert "payload-unknown" in capsys.readouterr().err and sent() == []
     assert pearl_cli.main(["send_transaction", "--payload", pid]) == 1  # only for the safe call it checked
-    stored = tmp_path / "cache" / "pearl-payloads" / f"{pid}.json"
-    if os.name != "nt":  # POSIX modes: the store is the user's alone
-        assert stored.parent.stat().st_mode & 0o777 == 0o700
-    good = stored.read_text()
-    stored.write_text(good.replace(EOA[2:], "1" * 40))  # changed since the preflight: no longer its id
-    assert pearl_cli.main(["safe_transaction", "--payload", pid]) == 1 and sent() == []
-    stored.write_text(good)
-    assert pearl_cli.main(["safe_transaction", "--payload", pid, "chain=gnosis", "request_id=r1"]) == 0
+    assert "--payload is for safe_transaction" in capsys.readouterr().err
+    assert pearl_cli.main(["safe_transaction", *call, "request_id=r1", "--payload", pid]) == 0
     assert [(e["to"], e["data"]) for e in sent()] == [(usdc, data)]  # exactly the bytes the preflight checked
+    assert pearl_cli.main(["safe_transaction", *call, "request_id=r2", f"payload_id={pid}"]) == 1  # one send each
+    assert "payload-spent" in capsys.readouterr().err and len(sent()) == 1
     assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={usdc}", "via_safe=false"]) == 0
     assert "payload_id" not in capsys.readouterr().err  # an EOA check: no safe payload to send
-    from mock_connect.server import SAFE
-
     assert pearl_cli.main(["preflight_transaction", "chain=gnosis", f"target={SAFE}"]) == 0  # a self-call: refused
     out, err = capsys.readouterr()
     assert '"permitted": false' in out and "payload_id" not in err  # nothing offered to send
-    monkeypatch.delenv("XDG_CACHE_HOME")  # outside a session: the user's own ~/.cache, not a shared temp dir
-    assert pearl_cli._payload_dir() == pearl_cli.Path.home() / ".cache" / "pearl-payloads"
+    assert pearl_cli.main(["send_transaction", "chain=gnosis", f"to={usdc}", f"payload_id={pid}"]) == 1
+    assert "does not take: payload_id" in capsys.readouterr().err  # unlisted for safe_transaction only
     from olas_ocb_agent.workspace import Workspace, build_system_prompt
 
-    assert "pearl safe_transaction --payload <payload_id>" in build_system_prompt(Workspace.open(connect_ws), "x", 1)
+    prompt = build_system_prompt(Workspace.open(connect_ws), "x", 1)
+    assert "pearl safe_transaction <the same arguments> --payload <payload_id>" in prompt
 
 
 def test_broker_get_requires_token(connect_ws, mock):

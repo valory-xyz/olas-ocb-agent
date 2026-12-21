@@ -66,8 +66,9 @@ one-line warning when bubblewrap (`bwrap`) is missing, and still installs.
 ### The `pearl` command
 
 The package also installs `pearl`, the agent's command for Connect's tools (`pearl tools`, `pearl <tool> ...`).
-`pearl preflight_transaction` prints a payload id, and `pearl safe_transaction --payload <id>` sends exactly the call
-it checked (an argument that differs is refused). It
+A permitted `pearl preflight_transaction` answers Connect's payload id, and `pearl safe_transaction <the same
+arguments> --payload <id>` sends the call with it: Connect refuses, before signing, a send that differs from the call
+it checked. It
 has nothing to do with the unrelated `pearl` package on PyPI. If another tool's `pearl` already sits in uv's bin
 directory, the install stops: install.sh's one error line names the file and says what to do. Uninstall the tool
 that owns it (`uv tool uninstall <its package>`) or remove the file, then rerun.
@@ -330,6 +331,3 @@ Report a vulnerability privately, never in an issue: see
   reasons: principles, architecture, the loop, models, Connect access, the sandbox, the policy, known gaps and the
   threat model.
 - [quint/](https://github.com/valory-xyz/olas-ocb-agent/blob/main/quint/README.md): the Quint model and its invariants.
-- [olas_ocb_agent/interim/](https://github.com/valory-xyz/olas-ocb-agent/blob/main/olas_ocb_agent/interim/README.md):
-  the stopgap code that goes away once Connect or the mech marketplace does the job itself, and what replaces each
-  module.

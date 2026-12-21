@@ -943,6 +943,22 @@ def test_a_start_that_fails_after_the_checks_mints_nothing(connect_ws, mock, tmp
         assert "can't be replayed (JSONDecodeError" in str(e.value)
 
 
+def test_the_default_model_starts_with_no_extras_installed(connect_ws, mock, monkeypatch):
+    """Pearl installs the package with no model extra: the default --model starts and answers without litellm."""
+    from mock_connect.server import LLM_MECH
+
+    import olas_ocb_agent.runtime as runtime
+
+    monkeypatch.setitem(sys.modules, "litellm", None)  # import litellm fails, as with no extra installed
+    monkeypatch.setitem(runtime.CHAT_MECHS, mock.s.chain, LLM_MECH)  # the safe chain's chat mech is the mock's
+    mock.s.llm_backend = lambda messages: "THOUGHT: done"
+    rt = build(connect_ws, model=cli.DEFAULT_MODEL, approval="auto", sandbox="none")
+    try:
+        assert rt.agent.model.query([{"role": "user", "content": "hi"}])["content"] == "THOUGHT: done"
+    finally:
+        rt.close()
+
+
 def test_litellm_not_installed_stops_the_start_before_the_mint(connect_ws, mock, monkeypatch):
     monkeypatch.setitem(sys.modules, "litellm", None)  # import litellm fails
     with pytest.raises(ModelError, match=r"olas-ocb-agent\[litellm\]"):

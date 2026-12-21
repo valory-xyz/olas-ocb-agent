@@ -233,9 +233,9 @@ def build(
             budget = int(model_budget / asset[1] * 10 ** asset[0])  # USD -> base units
         # a resumed model spend in another unit (USD, another asset's base units) stops the start before the mint
         check_spend_unit(saved, spend_unit(kind, policy.default_chain, asset))
-        # read-only tools as Connect declares them; best effort: the fallback list until it does
+        # read-only tools as Connect flags them (MCP readOnlyHint); best effort: without its list, every call asks
         with contextlib.suppress(Exception):
-            policy.read_only = read_only_from(setup.list_tools()) or policy.read_only
+            policy.read_only = read_only_from(setup.list_tools())
         if kind == "connect":  # Connect's boot id, and a Connect without the chat endpoint stops the start here
             try:
                 boot = probe_connect(setup.base_url, root)

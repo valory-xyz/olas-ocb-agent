@@ -423,7 +423,6 @@ def test_amounts_the_prompt_reads_and_summaries():
 
 
 def test_read_only_tools_come_from_connect():
-    from olas_ocb_agent.interim.readonly_fallback import FALLBACK_READ_ONLY
     from olas_ocb_agent.policy import read_only_from
 
     tools = [
@@ -432,12 +431,12 @@ def test_read_only_tools_come_from_connect():
         {"name": "new_view"},
     ]
     assert read_only_from(tools) == {"wallet_info"}
-    assert read_only_from([{"name": "wallet_info"}]) is None  # no flags at all: keep the fallback
+    assert read_only_from([{"name": "wallet_info"}]) == set()  # no flags at all: every call asks
     p = Policy(mode="auto", read_only={"wallet_info", "safe_transaction"})
     tx = {"target": "0x" + "ab" * 20, "value": 10**15, "chain": "gnosis"}
     assert p.check("safe_transaction", tx).allowed and p.log[-1]["tool"] == "safe_transaction"  # a value call
     assert "unknown tool" in p.check("mech_tools", {}).rule  # not flagged here: needs asking
-    assert Policy().read_only == FALLBACK_READ_ONLY
+    assert Policy().read_only == set()  # nothing passes unasked until Connect's flags are read
 
 
 @pytest.mark.skipif(
