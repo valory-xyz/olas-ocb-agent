@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -61,6 +62,9 @@ def lock_path(agent_dir: Path) -> Path:
     return STATE_DIR / "locks" / f"{hashlib.sha256(str(Path(agent_dir).resolve()).encode()).hexdigest()}.lock"
 
 
+HELD_ERRNOS = {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK}  # the lock is held by another process (flock, msvcrt)
+
+
 def lock_workspace(ws: Workspace) -> int:
     """Take the agent directory's lock for this session, or refuse to start: two sessions in one directory would
     share the shim, so one's `pearl` calls would go through the other's broker, token, caps and approvals. Returns
@@ -70,8 +74,10 @@ def lock_workspace(ws: Workspace) -> int:
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         _try_lock(fd)
-    except OSError:
+    except OSError as e:
         os.close(fd)
+        if e.errno not in HELD_ERRNOS:  # no flock on this filesystem, say: not another session; the real cause
+            raise
         hint = "start it with --agent-subdir <another name>" if ws.connect else "run it in another directory"
         raise WorkspaceBusy(
             f"another ocb-agent session is running in {ws.agent_dir}: end it first, or {hint}"

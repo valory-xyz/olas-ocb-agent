@@ -1045,6 +1045,21 @@ def test_a_plain_directory_session_is_locked_too(tmp_path):
         a.close()
 
 
+def test_a_lock_that_fails_for_another_reason_is_not_reported_as_a_busy_directory(tmp_path, monkeypatch):
+    """Only the "held" errnos mean another session; ENOLCK (a filesystem without flock, say) is raised as it is."""
+    import errno
+
+    from olas_ocb_agent import runtime
+
+    def no_flock(fd):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(runtime, "_try_lock", no_flock)
+    with pytest.raises(OSError, match="No locks available") as e:
+        build(tmp_path, model=ScriptedModel([]), sandbox="none")
+    assert not isinstance(e.value, runtime.WorkspaceBusy) and e.value.errno == errno.ENOLCK
+
+
 def test_a_start_that_fails_releases_the_lock(connect_ws, mock, monkeypatch):
     from olas_ocb_agent import runtime
 
