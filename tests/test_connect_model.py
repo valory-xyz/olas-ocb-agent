@@ -18,7 +18,7 @@ from mock_connect.server import LLM_MECH, MockConnect, MockState
 from olas_ocb_agent import cli
 from olas_ocb_agent import model as model_mod
 from olas_ocb_agent.agent import UI, Agent, Session
-from olas_ocb_agent.connect_client import ConnectClient
+from olas_ocb_agent.connect_client import ConnectClient, ConnectError
 from olas_ocb_agent.model import (
     CONNECT_BACKOFF_S,
     CONNECT_RETRIES,
@@ -593,6 +593,60 @@ def _refused(kind, code, status=503):
     return _http_error(status, json.dumps(body).encode())
 
 
+def test_ctrl_c_while_an_error_answer_is_read_or_priced_counts_as_unknown():
+    """Ctrl-C inside the failure handling (reading a 424's body, pricing its charge) or while a plain answer is
+    priced: the call may have been paid, so it counts as unknown, never uncounted."""
+
+    class Interrupted(io.BytesIO):
+        def read(self, *a):
+            raise KeyboardInterrupt
+
+    model = _offline()
+    model._send = _faults(urllib.error.HTTPError(URL, 424, "x", {}, Interrupted()))
+    with pytest.raises(KeyboardInterrupt) as e:
+        model.query(MSGS)
+    assert e.value.model_cost == 0.05 and model.spent == 0.05
+
+    def interrupt(units, chain, mech):
+        raise KeyboardInterrupt
+
+    charged = {"error": {"type": model_mod.CHARGED, "code": "x", "message": "m", "payment": 5,
+                         "connect": {"chain": "base", "mech": LLM_MECH}}}  # fmt: skip
+    model = _offline()
+    model.price_payment = interrupt
+    model._send = _faults(_http_error(424, json.dumps(charged).encode()))
+    with pytest.raises(KeyboardInterrupt) as e:
+        model.query(MSGS)
+    assert e.value.model_cost == 0.05 and model.spent == 0.05
+    model = _offline()
+    model.price_payment = interrupt
+    paid = {"choices": [{"message": {"content": "hi"}}], "connect": {"chain": "base", "mech": LLM_MECH, "payment": 5}}
+    model._send = _faults(({}, json.dumps(paid).encode()))
+    with pytest.raises(KeyboardInterrupt) as e:
+        model.query(MSGS)
+    assert e.value.model_cost == 0.05 and model.spent == 0.05
+
+
+def test_connect_failing_itself_is_told_apart_from_its_refusals():
+    """Unreachable, gone, restarted or out of retries with no answer: ConnectUnavailable (a provider failure). A
+    refusal Connect answered stays a plain ModelError."""
+    refused = urllib.error.URLError(ConnectionRefusedError(61, "refused"))
+    for outcomes in (
+        [refused],
+        [TimeoutError("slow"), refused],
+        [TimeoutError("slow")] * (CONNECT_RETRIES + 1),
+    ):
+        model = _offline()
+        model._send = _faults(*outcomes)
+        with pytest.raises(model_mod.ConnectUnavailable):
+            model.query(MSGS)
+    model = _offline()
+    model._send = _faults(_refused(model_mod.NOT_CHARGED, "insufficient-funds", 402))
+    with pytest.raises(ModelError) as e:
+        model.query(MSGS)
+    assert not isinstance(e.value, model_mod.ConnectUnavailable)
+
+
 def test_ctrl_c_between_attempts_counts_only_after_one_that_may_have_reached_connect():
     def interrupt(seconds):
         raise KeyboardInterrupt
@@ -741,7 +795,7 @@ class _Redirecting(http.server.BaseHTTPRequestHandler):
         self._redirect()
 
     def do_GET(self):
-        self._redirect()  # pragma: no cover - reached only if a redirect were followed
+        self._redirect()
 
     def log_message(self, *a):
         pass
@@ -765,6 +819,14 @@ def test_a_redirect_is_never_followed(status, monkeypatch):
         with pytest.raises(ModelError, match=r"after 3 retries .*may have been paid"):
             model.query(MSGS)  # a status Connect doesn't answer with: as a proxy's 5xx, never followed elsewhere
         assert all(seen == ("POST", "Bearer t") for seen in _Redirecting.seen)
+        # every other call to Connect too: the boot-id read and the MCP/REST client
+        base = f"http://127.0.0.1:{server.server_port}"
+        _Redirecting.seen.clear()
+        with pytest.raises(ModelError, match=rf"answered HTTP {status}"):
+            model_mod.probe_connect(base, "t", sleep=lambda s: None)
+        with pytest.raises(ConnectError, match=rf"HTTP {status}"):
+            ConnectClient(f"{base}/mcp/", "t").rest("POST", "/wallet", {})
+        assert _Redirecting.seen == [("GET", "Bearer t"), ("POST", "Bearer t")]  # one each, nothing followed
     finally:
         server.shutdown()
         server.server_close()
@@ -962,7 +1024,7 @@ def test_a_transient_models_failure_is_tried_once_more(monkeypatch):
                 raise a
             return a
 
-        monkeypatch.setattr(model_mod.urllib.request, "urlopen", urlopen)
+        monkeypatch.setattr(model_mod.NO_REDIRECTS, "open", urlopen)
         try:
             return model_mod.probe_connect("http://c", "t", sleep=waits.append), waits
         finally:

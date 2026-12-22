@@ -46,7 +46,9 @@ def test_http_error_with_non_json_body(monkeypatch):
     def boom(*a, **k):
         raise urllib.error.HTTPError("u", 500, "x", {}, __import__("io").BytesIO(b"<html>oops"))
 
-    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    from olas_ocb_agent import connect_client
+
+    monkeypatch.setattr(connect_client.NO_REDIRECTS, "open", boom)
     with pytest.raises(ConnectError, match="HTTP 500: <html>oops"):
         ConnectClient("http://127.0.0.1:1/mcp/", "t").rest("GET", "/wallet")
 
@@ -304,16 +306,41 @@ def test_discover_connect_workspace(tmp_path):
     assert discover_connect_workspace(home) == store
 
 
-def test_runtime_reads_read_only_flags_from_connect(connect_ws, mock, monkeypatch):
+def test_runtime_reads_read_only_flags_from_connect(connect_ws, mock, monkeypatch, capsys):
     from mock_connect.server import READ_ONLY
+
+    from olas_ocb_agent import runtime
 
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
     assert rt.policy.read_only == READ_ONLY  # taken from the mock's readOnlyHint flags
     rt.close()
-    monkeypatch.setattr(ConnectClient, "list_tools", lambda self: (_ for _ in ()).throw(ConnectError("down")))
+    assert "warning" not in capsys.readouterr().err
+    mock_tools = ConnectClient(mock.url, mock.token).list_tools()
+    real = runtime.read_only_tools
+    monkeypatch.setattr(runtime, "read_only_tools", lambda setup: real(setup, sleep=lambda s: None))  # no 1 s wait
+    calls = []
+
+    def down(self):
+        calls.append(1)
+        raise ConnectError("down")
+
+    monkeypatch.setattr(ConnectClient, "list_tools", down)
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
     assert rt.policy.read_only == set()  # no list, no flags: every call goes through the policy
     rt.close()
+    err = capsys.readouterr().err
+    assert len(calls) == 2 and "warning: Connect's tool list failed (ConnectError: down)" in err  # tried twice, said
+    flaky = iter([ConnectError("once")])
+
+    def once(self):
+        if (e := next(flaky, None)) is not None:
+            raise e
+        return mock_tools
+
+    monkeypatch.setattr(ConnectClient, "list_tools", once)
+    waits = []
+    assert real(ConnectClient(mock.url, mock.token), waits.append) == READ_ONLY
+    assert waits == [1.0] and "warning" not in capsys.readouterr().err  # the retry read it: nothing to say
 
 
 def test_a_broker_approval_is_saved_at_once_and_survives_a_crash(connect_ws, mock):
@@ -541,7 +568,9 @@ def test_pearl_passes_connects_payload_id_with_the_send(connect_ws, mock, monkey
     out, err = capsys.readouterr()
     pid = err.split("payload_id: ")[1].split()[0]
     assert json.loads(out)["payload_id"] == pid and "<the same arguments> --payload" in err
-    assert json.loads((record / f"{pid}.json").read_text()) == {"chain": "gnosis", "target": usdc, "data": data}
+    saved = json.loads((record / f"{pid}.json").read_text())
+    assert saved == {"call": {"chain": "gnosis", "target": usdc, "data": data}, "connect": True}
+    assert [p.name for p in record.iterdir()] == [f"{pid}.json"]  # written whole: no temporary file left
     if os.name != "nt":  # Windows has no POSIX modes
         assert record.stat().st_mode & 0o777 == 0o700  # the agent's own, as the old local store was
     sent = lambda: [e for e in mock.s.ledger if e.get("kind") == "tx"]  # noqa: E731
@@ -568,36 +597,59 @@ def test_pearl_passes_connects_payload_id_with_the_send(connect_ws, mock, monkey
 
     prompt = build_system_prompt(Workspace.open(connect_ws), "x", 1)
     assert "pearl safe_transaction <the same arguments> --payload <payload_id>" in prompt
-    assert "refused before it reaches Connect" in prompt and "Connect, where its payload ids are on" in prompt
+    flat = " ".join(prompt.split())
+    assert "a chain, target, value, data or operation that differs, is refused before it reaches Connect" in flat
+    assert "Connect, where its payload ids are on" in flat
 
 
 def test_pearl_binds_the_send_itself_when_connects_payload_ids_are_off(connect_ws, mock, monkeypatch, capsys, tmp_path):
-    """A Connect with its payload ids off (or without them) ignores a sent payload_id: `pearl` still refuses an id this
-    session's preflight didn't print and a call that differs from the checked one, and sends exactly the checked call."""
+    """A Connect with its payload ids off (or without them) issues no payload_id and ignores a sent one: `pearl` then
+    prints a local id for the checked call, refuses an id this session's preflight didn't print and a call that
+    differs from the checked one, and sends exactly the checked call, without the local id."""
     from olas_ocb_agent import pearl_cli
 
     monkeypatch.chdir(connect_ws)
-    monkeypatch.setenv(pearl_cli.PAYLOADS_ENV, str(tmp_path / "session"))
+    session = tmp_path / "session"
+    monkeypatch.setenv(pearl_cli.PAYLOADS_ENV, str(session))
     usdc = USDC_GNOSIS
     data, call = _transfer_call()
     sent = lambda: [e for e in mock.s.ledger if e.get("kind") == "tx"]  # noqa: E731
+    mock.s.payload_ids = False
     assert pearl_cli.main(["preflight_transaction", *call]) == 0
-    pid = capsys.readouterr().err.split("payload_id: ")[1].split()[0]
-    mock.s.payload_ids = False  # from here on Connect binds nothing
+    out, err = capsys.readouterr()
+    pid = err.split("payload_id: ")[1].split()[0]
+    assert "payload_id" not in json.loads(out) and pid == pearl_cli.local_payload_id(pearl_cli.parse_args(call))
+    assert pid.startswith("local-") and json.loads((session / f"{pid}.json").read_text())["connect"] is False
     assert pearl_cli.main(["safe_transaction", "chain=gnosis", f"target={usdc}", "data=0x00", "--payload", pid]) == 1
     assert "data differ from the call preflight" in capsys.readouterr().err and sent() == []  # refused locally
     assert pearl_cli.main(["safe_transaction", *call, "--payload", "made-up"]) == 1
     assert "no preflight of this session printed payload_id 'made-up'" in capsys.readouterr().err and sent() == []
-    assert pearl_cli.main(["preflight_transaction", *call]) == 0  # no id from Connect: nothing to send with
-    assert "payload_id" not in capsys.readouterr().err
     monkeypatch.setenv(pearl_cli.PAYLOADS_ENV, str(tmp_path / "another-session"))
     assert pearl_cli.main(["safe_transaction", *call, "--payload", pid]) == 1  # another session's id
     assert "no preflight of this session printed" in capsys.readouterr().err and sent() == []
-    monkeypatch.setenv(pearl_cli.PAYLOADS_ENV, str(tmp_path / "session"))
+    monkeypatch.setenv(pearl_cli.PAYLOADS_ENV, str(session))
+    mock.s.payload_ids = True  # a local id is never sent: a Connect checking ids would refuse it as unknown
     assert pearl_cli.main(["safe_transaction", "--payload", pid, "request_id=r1"]) == 0  # the checked call, filled in
     assert [(e["to"], e["data"]) for e in sent()] == [(usdc, data)]
     with pytest.raises(ValueError, match="unusable payload_id"):
         pearl_cli.save_payload("../x", {})
+
+
+def test_an_unreadable_payload_record_says_so(connect_ws, mock, monkeypatch, capsys, tmp_path):
+    """Only a missing record means no preflight printed the id; a broken or unreadable one is named as such."""
+    from olas_ocb_agent import pearl_cli
+
+    monkeypatch.chdir(connect_ws)
+    monkeypatch.setenv(pearl_cli.PAYLOADS_ENV, str(tmp_path))
+    _, call = _transfer_call()
+    for name, content in (("cut", '{"call": {"chain'), ("odd", '["not", "a", "record"]')):
+        (tmp_path / f"{name}.json").write_text(content)
+        assert pearl_cli.main(["safe_transaction", *call, "--payload", name]) == 1
+        assert f"the record of payload_id '{name}' can't be read" in capsys.readouterr().err
+    (tmp_path / "dir.json").mkdir()  # an OSError other than a missing file
+    assert pearl_cli.main(["safe_transaction", *call, "--payload", "dir"]) == 1
+    err = capsys.readouterr().err
+    assert "the record of payload_id 'dir' can't be read" in err and "no preflight" not in err
     monkeypatch.delenv(pearl_cli.PAYLOADS_ENV)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))  # outside a session: the user's own cache
     assert pearl_cli._payload_dir() == tmp_path / "cache" / "pearl-payloads"

@@ -191,12 +191,14 @@ and the observation says so.
   `pearl <tool> '{json}'` or `key=value`). Tool descriptions come live from Connect, so new tools appear without a
   release. It accepts `--key=value` and refuses keys that aren't in the tool's schema, with a did-you-mean hint,
   because models write CLI flags and Connect silently ignores unknown parameters.
-- **Payload binding:** a permitted safe preflight prints Connect's `payload_id`, and `pearl` keeps it with the call
-  it checked (chain, target, value, data, operation) in a per-session directory the harness names (`OCB_PAYLOADS`,
-  under the agent's cache, mode 0700). `pearl safe_transaction ... --payload <id>` (or `payload_id=<id>`) is refused
-  here unless this session's preflight printed the id and every argument given matches the checked call, and it
-  sends the checked call with the id. Connect's own binding (its `payload_ids` switch) is the second check: with
-  the switch off, or on a Connect without it, Connect ignores the id, and this local check is the only one.
+- **Payload binding:** a permitted safe preflight prints Connect's `payload_id` (or, when Connect issues none, with
+  its `payload_ids` switch off or on a Connect without it, a local `local-<sha256>` id of the call), and `pearl`
+  keeps it with the call it checked (chain, target, value, data, operation) in a per-session directory the harness
+  names (`OCB_PAYLOADS`, under the agent's cache, mode 0700, each record written whole). `pearl safe_transaction ...
+  --payload <id>` (or `payload_id=<id>`) is refused here unless this session's preflight printed the id and those
+  five fields, where given, match the checked call; other arguments (`request_id`, `intent`, ...) aren't compared.
+  It sends the checked call, with Connect's id only; Connect's own binding is then the second check. A missing
+  record means no preflight printed the id; a record that can't be read says so.
 - **The broker** speaks Connect's MCP and REST API. Reads pass; every value call (`safe_transaction`,
   `send_transaction`, `mech_request`, `sign_message` and their REST forms) passes the session policy first. A tool
   passes without asking only if Connect flags it read-only (MCP `readOnlyHint`); an unflagged tool needs approval,

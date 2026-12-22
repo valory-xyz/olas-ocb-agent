@@ -10,15 +10,15 @@
     pearl safe_transaction <args> --payload <id>
                                         send the call that preflight_transaction checked, with the payload_id it
                                         printed: refused here unless this session's preflight printed that id and
-                                        the arguments match the checked call (which is what is sent); Connect,
-                                        where its payload ids are on, refuses a send that differs as well
+                                        chain, target, value, data and operation match the checked call (which is
+                                        what is sent); Connect, where its payload ids are on, checks it as well
 
 Finds the server through the nearest .mcp.json (cwd upwards), like signer_client.py.
 """
 
 from __future__ import annotations
 
-import contextlib
+import hashlib
 import json
 import os
 import re
@@ -93,36 +93,53 @@ def _payload_file(pid: str) -> Path | None:
     return _payload_dir() / f"{pid}.json" if re.fullmatch(r"[0-9A-Za-z_-]{1,128}", pid) else None  # an id, no path
 
 
-def save_payload(pid: str, args: dict) -> None:
-    """Keep the call a permitted preflight checked under the payload id Connect answered for it."""
+def local_payload_id(args: dict) -> str:
+    """The id of a checked call when Connect answers none (its payload ids off, or an older Connect): local only,
+    never sent to Connect."""
+    call = {k: args[k] for k in PAYLOAD_KEYS if k in args}
+    return "local-" + hashlib.sha256(json.dumps(call, sort_keys=True).encode()).hexdigest()
+
+
+def save_payload(pid: str, args: dict, connect: bool = True) -> None:
+    """Keep the call a permitted preflight checked under its payload id (`connect`: the id is Connect's, sent with the
+    call; else a local one). Written whole or not at all."""
     path = _payload_file(pid)
     if path is None:
         raise ValueError(f"Connect answered an unusable payload_id {pid!r}")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.parent.chmod(0o700)  # also when it already existed
-    path.write_text(json.dumps({k: args[k] for k in PAYLOAD_KEYS if k in args}))
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"call": {k: args[k] for k in PAYLOAD_KEYS if k in args}, "connect": connect}))
+    os.replace(tmp, path)
 
 
 def load_payload(pid: str, args: dict) -> dict:
     """args as the preflight `pid` checked them, refused here, before anything reaches Connect: an id no preflight of
-    this session printed, and an argument that differs from the checked call. Connect's own binding is the second
-    check, and the only one on a Connect whose payload ids are off."""
-    payload, path = None, _payload_file(str(pid))
-    if path is not None:
-        with contextlib.suppress(OSError, ValueError):
-            payload = json.loads(path.read_text())
-    if not isinstance(payload, dict):
+    this session printed, and a call field (PAYLOAD_KEYS) that differs from the checked call. The id goes to Connect
+    only when Connect issued it; Connect's own binding is then the second check."""
+    path = _payload_file(str(pid))
+    try:
+        if path is None:
+            raise FileNotFoundError(pid)
+        record = json.loads(path.read_text())
+    except FileNotFoundError:
         raise ValueError(
             f"no preflight of this session printed payload_id {pid!r}: not sent (run preflight_transaction on the call "
             "and use the id it prints)"
-        )
-    differ = [k for k in PAYLOAD_KEYS if k in args and args[k] != payload.get(k)]
+        ) from None
+    except (OSError, ValueError) as e:
+        raise ValueError(f"the record of payload_id {pid!r} can't be read ({e}): not sent (preflight again)") from None
+    call = record.get("call") if isinstance(record, dict) else None
+    if not isinstance(call, dict):
+        raise ValueError(f"the record of payload_id {pid!r} can't be read (not a checked call): not sent")
+    differ = [k for k in PAYLOAD_KEYS if k in args and args[k] != call.get(k)]
     if differ:
         raise ValueError(
             f"{', '.join(differ)} differ from the call preflight {pid} checked: not sent (send it unchanged, or "
             "preflight the call you mean to send)"
         )
-    return {**args, **payload, "payload_id": pid}
+    sent = {k: v for k, v in args.items() if k != "payload_id"} | call
+    return sent | {"payload_id": pid} if record.get("connect") is not False else sent
 
 
 def check_args(tool: dict, args: dict) -> None:
@@ -190,9 +207,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {text}", file=sys.stderr)
             return 1
         print(text)
-        pid = value.get("payload_id") if isinstance(value, dict) and value.get("permitted") is True else None
-        if cmd == "preflight_transaction" and isinstance(pid, str) and pid:  # Connect answers one for a safe call
-            save_payload(pid, args)
+        permitted = isinstance(value, dict) and value.get("permitted") is True
+        if cmd == "preflight_transaction" and permitted and args.get("via_safe", True) is not False:  # a safe call
+            pid, connect = value.get("payload_id"), True
+            if not (isinstance(pid, str) and pid):  # Connect issued none (its payload ids off): the local check only
+                pid, connect = local_payload_id(args), False
+            save_payload(pid, args, connect)
             print(
                 f"payload_id: {pid} (send the same call with it: pearl safe_transaction <the same arguments> "
                 f"--payload {pid})",
