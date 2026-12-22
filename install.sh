@@ -29,7 +29,7 @@ DEFAULT_VERSION="0.1.4"  # keep in step with pyproject.toml (tests/test_install_
 EXCLUDE_NEWER="2026-12-22T09:00:00Z"
 # olas-ocb-agent itself resolves as PyPI stood just after DEFAULT_VERSION's upload: bump with DEFAULT_VERSION, set at
 # release to a time after the upload (release.yml refuses to upload once it has passed).
-RELEASE_TIME="2026-12-22T18:00:00Z"
+RELEASE_TIME="2026-12-22T17:35:00Z"
 UV_VERSION="0.13.8"
 UV_INSTALLER_SHA256="4d8fa56e00f16b66feecacbd943773c61d61ab768b13856de350d86fd8740e2f"  # astral.sh/uv/0.13.8/install.sh
 
