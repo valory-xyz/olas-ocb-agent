@@ -122,6 +122,16 @@ def _req(url, token, method="GET", body=None):
         return e.code, json.loads(e.read() or b"{}")
 
 
+def _idle(b, within: float = 5.0) -> bool:
+    """Whether the broker is idle within `within` s: the client has the answer before the handler's hold ends."""
+    import time
+
+    end = time.monotonic() + within
+    while b.busy() and time.monotonic() < end:
+        time.sleep(0.005)
+    return not b.busy()
+
+
 def test_broker_routes(connect_ws, mock):
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
     try:
@@ -547,7 +557,7 @@ def test_the_kill_note_lists_the_value_calls_the_command_already_sent():
         tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "data": "0x"}
         mcp("safe_transaction", {**tx, "request_id": "OLD"})
         b.command_started()  # a new command: the earlier one's sends are not its
-        assert b.held() > 0.04 and not b.busy()
+        assert _idle(b) and b.held() > 0.04
         mcp("safe_transaction", {**tx, "request_id": "A"})
         mcp("safe_transaction", {**tx, "request_id": "BAD"})  # Connect refused it: nothing sent
         mcp("mech_request", {"prompt": "hi", "tool": "x"})  # no request_id in the call, no tx hash
@@ -633,7 +643,7 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
         assert b.command_killed() == ""
         held = b.held()
         assert _req(base + "/wallet", b.token)[0] == 200
-        assert b.held() - held > 0.04 and not b.busy()
+        assert _idle(b) and b.held() - held > 0.04
     finally:
         b.stop()
     assert refused_by_connect(ConnectError("rule 'token-expired': the session token expired"))
