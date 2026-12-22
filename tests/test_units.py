@@ -545,14 +545,14 @@ def test_shell_deadline_waits_while_the_broker_holds(tmp_path):
 def test_a_long_approval_then_script_work_is_not_killed_early(tmp_path):
     """The hold time is added to the deadline, not a fresh 1 s: after a long approval the command keeps the rest of
     its own budget, and gets no new one."""
-    sh = PersistentShell(str(tmp_path), timeout=2)
-    sh.held = _Holds(0.2, 3.2)  # a 3 s approval early in the command
-    r = sh.run("sleep 4.5; echo worked")  # 4.5 s: 3 s held, 1.5 s of its own, under the 2 s budget
+    sh = PersistentShell(str(tmp_path), timeout=3)
+    sh.held = _Holds(1.0, 4.0)  # a 3 s approval, 1 s into the command
+    r = sh.run("sleep 5.5; echo worked")  # 3 s held, 2.5 s of its own: under the 3 s budget (a 1 s grace kills at 5)
     assert r["output"].strip() == "worked" and not r["timed_out"]
-    sh.held = _Holds(0.2, 3.2)
+    sh.held = _Holds(1.0, 4.0)
     t = time.monotonic()
-    r = sh.run("sleep 8; echo never")  # 3 s held + 2 s budget: killed at about 5 s, not 8, and not at 3.2 + 2
-    assert r["timed_out"] and 4.5 < time.monotonic() - t < 6.5
+    r = sh.run("sleep 9; echo never")  # killed at 3 + 3 = 6 s: not at 5 (1 s grace), nor 7 (a fresh budget)
+    assert r["timed_out"] and 5.5 < time.monotonic() - t < 6.8
     sh.close()
 
 

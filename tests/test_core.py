@@ -954,13 +954,14 @@ def test_an_approval_longer_than_the_timeout_then_script_work_is_not_killed(conn
     command, and the script's work after it still has its budget."""
 
     def slow_yes(summary):
-        time.sleep(2.5)
+        time.sleep(4)
         return True
 
-    rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=slow_yes, sandbox="none", timeout=2)
+    rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=slow_yes, sandbox="none", timeout=3)
     try:
         tx = f"pearl safe_transaction target=0x{'11' * 20} value=1 chain=gnosis"
-        r = rt.shell.run(f"{tx} && sleep 1 && echo after")  # 2.5 s held + ~1.5 s of its own, within 2 s
+        # a 4 s approval (over the 3 s timeout), then about 1.5 s of the command's own work: within its budget
+        r = rt.shell.run(f"{tx} && sleep 1 && echo after")
         assert not r["timed_out"] and r["output"].strip().endswith("after"), r["output"]
         assert len([e for e in mock.s.ledger if e["kind"] == "tx"]) == 1
     finally:
