@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import platform
 import re
+import shlex
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -91,6 +94,7 @@ class Workspace:
     # what the agent may not write even where it may write: the brief and the skills, read as instructions
     deny_write: list = field(default_factory=list)
     bin_dir: Path | None = None
+    _shim_text: str | None = field(default=None, init=False, repr=False)  # the shim this session wrote, if any
 
     @classmethod
     def open(
@@ -147,25 +151,57 @@ class Workspace:
 
         return find_mcp_config(self.root)
 
+    @property
+    def shim_path(self) -> Path:
+        return self.agent_dir / ".mcp.json"
+
     def install_shim(self, shim: dict) -> None:
-        write_file(self.agent_dir / ".mcp.json", json.dumps(shim, indent=2), 0o600)
+        self._shim_text = json.dumps(shim)  # one line: the same bytes on disk on every OS, for remove_shim
+        write_file(self.shim_path, self._shim_text, 0o600)
         gi = self.agent_dir / ".gitignore"
         if gi.is_symlink() or not gi.exists():
             write_file(gi, ".mcp.json\n.ocb-agent/\n", 0o644)
 
+    def remove_shim(self) -> None:
+        """Remove the shim at exit, only if it is still the one this session wrote (its broker URL and token): a
+        shim another session wrote since is left alone."""
+        if self._shim_text is None:
+            return
+        mine = self._shim_text.encode()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:  # not followed (a link), never blocking (a FIFO the agent planted), never read past our size
+            fd = os.open(self.shim_path, flags)
+        except OSError:
+            return
+        try:
+            st = os.fstat(fd)
+            same = stat.S_ISREG(st.st_mode) and st.st_size == len(mine) and os.read(fd, len(mine) + 1) == mine
+        except OSError:  # pragma: no cover - a file that can't be read once open
+            same = False
+        finally:
+            os.close(fd)
+        if same:
+            with contextlib.suppress(OSError):
+                self.shim_path.unlink()
+
     def install_bin(self) -> dict:
-        """Put `pearl` on the agent's PATH; return env additions for the shell."""
+        """Put `pearl` on the agent's PATH; return env additions for the shell. In a Connect workspace both the
+        shell and the `pearl` wrapper get $OCB_MCP_CONFIG, the shim's path, so `pearl` and the skills find it from
+        any cwd."""
+        from .connect_client import SHIM_ENV
+
         self.bin_dir = safe_dir(self.agent_dir, ".ocb-agent", "bin")
         cache = safe_dir(self.agent_dir, ".ocb-agent", "cache")
         gi = self.agent_dir / ".ocb-agent" / ".gitignore"  # the harness's files and caches: never the user's commits
         if gi.is_symlink() or not gi.exists():
             write_file(gi, "*\n", 0o644)
-        write_file(
-            self.bin_dir / "pearl",
-            f'#!/bin/sh\nPYTHONPATH="{PKG_PARENT}" exec "{sys.executable}" -m olas_ocb_agent.pearl_cli "$@"\n',
-            0o755,
-        )
+        shim = {SHIM_ENV: str(self.shim_path)} if self.connect else {}
+        q = shlex.quote  # a path with a quote, a $ or a backtick is still one word, never shell code
+        export = "".join(f"{k}={q(v)} " for k, v in shim.items())
+        run = f'exec {q(sys.executable)} -m olas_ocb_agent.pearl_cli "$@"'
+        write_file(self.bin_dir / "pearl", f"#!/bin/sh\n{export}PYTHONPATH={q(str(PKG_PARENT))} {run}\n", 0o755)
         return {
+            **shim,
             "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
             "PAGER": "cat",
             "GIT_PAGER": "cat",
@@ -224,9 +260,9 @@ starting with 'DONE:' followed by your report to the user.
 CONNECT_SECTION = """
 ## On-chain and marketplace: the `pearl` command
 The brief below talks about "MCP tools". In this harness each of them is a shell command:
-`pearl tools` lists them, `pearl help <tool>` shows a tool's parameters, and you call one as
+`pearl tools` lists them, `pearl help <tool> [<tool> ...]` shows tools' parameters, and you call one as
 `pearl <tool> '<json args>'` or `pearl <tool> key=value ...`. Output is JSON.
-Python scripts that use the skills' signer_client.py work as-is when run from {agent_dir}.
+{wallet_line}Python scripts that use the skills' signer_client.py work as-is when run from {agent_dir}.
 Never try to read the workspace's .mcp.json or .codex/config.toml: the sandbox blocks it, and you don't need them.
 Give every call that moves funds a short `--reason '<why>'` (one line): the user sees it when asked to approve.
 To send a call you checked with preflight_transaction, send the same arguments with the payload_id it printed:
@@ -246,7 +282,25 @@ approvals (a call without an intent may send only its own native value to its ow
 """
 
 
-def build_system_prompt(ws: Workspace, sandbox_desc: str, timeout: int, unattended: bool = False) -> str:
+def wallet_line(chains: dict) -> str:
+    """One prompt line from Connect's GET /wallet at start: the agent Safe's address on each actionable chain (no
+    balances, which change). "" when no chain is actionable or no Safe is named."""
+    by_safe: dict[str, list[str]] = {}
+    if not isinstance(chains, dict):  # a malformed /wallet answer: no line, never a failed start
+        return ""
+    for chain, entry in chains.items():
+        if isinstance(entry, dict) and entry.get("actionable") and isinstance(entry.get("safe"), str):
+            by_safe.setdefault(entry["safe"], []).append(chain)
+    if not by_safe:
+        return ""
+    where = "; ".join(f"{safe} on {', '.join(names)}" for safe, names in by_safe.items())
+    return f"Your agent Safe: {where} (its actionable chains, as Connect reported them at the session's start).\n"
+
+
+def build_system_prompt(
+    ws: Workspace, sandbox_desc: str, timeout: int, unattended: bool = False, chains: dict | None = None
+) -> str:
+    """chains: Connect's GET /wallet `chains` read at start, for the prompt's line on the agent Safe."""
     skills = ""
     good = [s for s in ws.skills if s.trusted]
     if good:
@@ -281,7 +335,9 @@ def build_system_prompt(ws: Workspace, sandbox_desc: str, timeout: int, unattend
         os=f"{platform.system()} {platform.machine()}",
         cwd=ws.agent_dir,
         sandbox=sandbox_desc,
-        connect_section=CONNECT_SECTION.format(agent_dir=ws.agent_dir) if ws.connect else "",
+        connect_section=CONNECT_SECTION.format(agent_dir=ws.agent_dir, wallet_line=wallet_line(chains))
+        if ws.connect
+        else "",
         skills_section=skills,
         brief_section=brief,
         unattended_section=UNATTENDED if unattended else "",

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -51,6 +53,59 @@ class SessionNotFound(FileNotFoundError):
         self.sessions_dir = sessions_dir
 
 
+class WorkspaceBusy(RuntimeError):
+    """Another session runs in the same agent directory."""
+
+
+def lock_path(agent_dir: Path) -> Path:
+    """The lock of one agent directory: in the state dir, named by its resolved path (as the sessions dirs are)."""
+    return STATE_DIR / "locks" / f"{hashlib.sha256(str(Path(agent_dir).resolve()).encode()).hexdigest()}.lock"
+
+
+HELD_ERRNOS = {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK}  # the lock is held by another process (flock, msvcrt)
+
+
+def lock_workspace(ws: Workspace) -> int:
+    """Take the agent directory's lock for this session, or refuse to start: two sessions in one directory would
+    share the shim, so one's `pearl` calls would go through the other's broker, token, caps and approvals. Returns
+    the descriptor that holds it (closing it releases the lock, also when the process dies)."""
+    path = lock_path(ws.agent_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        _try_lock(fd)
+    except OSError as e:
+        os.close(fd)
+        if e.errno not in HELD_ERRNOS:  # no flock on this filesystem, say: not another session; the real cause
+            raise
+        hint = "start it with --agent-subdir <another name>" if ws.connect else "run it in another directory"
+        raise WorkspaceBusy(
+            f"another ocb-agent session is running in {ws.agent_dir}: end it first, or {hint}"
+        ) from None
+    return fd
+
+
+if os.name == "nt":  # pragma: no cover - Windows: a byte-range lock on the file's first byte
+
+    def _try_lock(fd: int) -> None:
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+else:
+
+    def _try_lock(fd: int) -> None:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def unlock_workspace(fd: int | None) -> None:
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 @dataclass
 class Runtime:
     agent: Agent
@@ -59,11 +114,17 @@ class Runtime:
     broker: Broker | None
     policy: Policy
     sandbox_desc: str
+    lock_fd: int | None = None  # the agent directory's lock (lock_workspace), released at close
 
     def close(self):
-        self.shell.close()
-        if self.broker:
-            self.broker.stop()
+        try:
+            self.shell.close()
+            if self.broker:
+                self.broker.stop()
+                self.workspace.remove_shim()  # only if it is still this session's
+        finally:  # whatever failed above, the directory is free for the next session
+            unlock_workspace(self.lock_fd)
+            self.lock_fd = None
 
 
 _NO_CONNECT = (
@@ -191,43 +252,54 @@ def build(
         except (ValueError, KeyError, TypeError) as e:
             raise ValueError(f"the session file {path} can't be replayed ({type(e).__name__}: {e})") from None
     broker = upstream = shell = tokens = expires_at = boot = None
-    env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
-    # the payload ids this session's preflights print, and the calls they checked: `pearl` sends no other
-    env[PAYLOADS_ENV] = str(Path(env["XDG_CACHE_HOME"]) / "pearl-payloads" / uuid.uuid4().hex)
-    if ws.connect:
-        url, root = ws.upstream_mcp()
-        setup = ConnectClient(url, root)
-        chains, why = {}, ""
-        try:  # the chain that calls omitting `chain` act on, and the chains the default native cap covers
-            chains = setup.rest("GET", "/wallet").get("chains") or {}
-            policy.default_chain = next((c for c, e in chains.items() if e.get("actionable")), None)
-        except Exception as e:  # noqa: BLE001 - best effort; without a default chain, value calls need `chain`
-            policy.default_chain = None
-            why = f" (Connect's GET /wallet failed: {type(e).__name__}: {e})"  # for the errors that need the chain
-        policy.caps = policy.caps.resolved(chains, policy.native_prices)
-        policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
-        policy.token_lookup = token_lookup(chains)  # the approval prompt's ERC-20 amounts
-        if model == "connect:chat":  # no address: the safe chain's chat mech
-            if policy.default_chain not in CHAT_MECHS:
-                raise ValueError(f"no chat mech on {policy.default_chain}; pass --model connect:chat@<address>{why}")
-            model = f"connect:chat@{CHAT_MECHS[policy.default_chain]}"
-        # a resumed model spend in another unit stops the start before the mint
-        check_spend_unit(saved, spend_unit(kind))
-        policy.read_only = read_only_tools(setup)
-        if kind == "connect":  # Connect's boot id, and a Connect without the chat endpoint stops the start here
-            try:
-                boot = probe_connect(setup.base_url, root)
-            except ModelError as e:
-                raise ValueError(str(e)) from None
-        # caps on: the session's tokens, minted from the root token, which is dropped here. Every check that can stop
-        # the start runs before the mint (fail closed: a Connect that can't mint one stops the start before the
-        # broker or the shim exist; Connect can't revoke a token). Caps off: the root token.
-        tokens = session_tokens(setup, policy.caps, model_token=kind in NEEDS_CONNECT, ttl=token_ttl)
-        policy.token_capped = tokens is not None
-        agent_token, model_token = tokens or (root, root)
-        expires_at = tokens.expires_at if tokens else None  # past it, calls are refused here, not sent
-        setup.token, setup.expires_at = agent_token, expires_at  # the lookups above keep this client: the session's
-        del root
+    chains: dict = {}
+    # one session per agent directory, checked before anything is minted or written (released below on a failure)
+    lock_fd = lock_workspace(ws)
+    try:
+        env = ws.install_bin() | (shell_env or {})  # shell_env: e.g. a benchmark's per-trial web proxy
+        # the agent's own Python for Connect's skill bootstrap (not an old system python3), unless already chosen
+        env.setdefault("CONNECT_PYTHON", os.environ.get("CONNECT_PYTHON") or sys.executable)
+        # the payload ids this session's preflights print, and the calls they checked: `pearl` sends no other
+        env[PAYLOADS_ENV] = str(Path(env["XDG_CACHE_HOME"]) / "pearl-payloads" / uuid.uuid4().hex)
+        if ws.connect:
+            url, root = ws.upstream_mcp()
+            setup = ConnectClient(url, root)
+            why = ""
+            try:  # the chain that calls omitting `chain` act on, and the chains the default native cap covers
+                chains = setup.rest("GET", "/wallet").get("chains") or {}
+                policy.default_chain = next((c for c, e in chains.items() if e.get("actionable")), None)
+            except Exception as e:  # noqa: BLE001 - best effort; without a default chain, value calls need `chain`
+                policy.default_chain = None
+                why = f" (Connect's GET /wallet failed: {type(e).__name__}: {e})"  # for the errors that need it
+            policy.caps = policy.caps.resolved(chains, policy.native_prices)
+            policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
+            policy.token_lookup = token_lookup(chains)  # the approval prompt's ERC-20 amounts
+            if model == "connect:chat":  # no address: the safe chain's chat mech
+                if policy.default_chain not in CHAT_MECHS:
+                    raise ValueError(
+                        f"no chat mech on {policy.default_chain}; pass --model connect:chat@<address>{why}"
+                    )
+                model = f"connect:chat@{CHAT_MECHS[policy.default_chain]}"
+            # a resumed model spend in another unit stops the start before the mint
+            check_spend_unit(saved, spend_unit(kind))
+            policy.read_only = read_only_tools(setup)
+            if kind == "connect":  # Connect's boot id, and a Connect without the chat endpoint stops the start here
+                try:
+                    boot = probe_connect(setup.base_url, root)
+                except ModelError as e:
+                    raise ValueError(str(e)) from None
+            # caps on: the session's tokens, minted from the root token, which is dropped here. Every check that can
+            # stop the start runs before the mint (fail closed: a Connect that can't mint one stops the start before
+            # the broker or the shim exist; Connect can't revoke a token). Caps off: the root token.
+            tokens = session_tokens(setup, policy.caps, model_token=kind in NEEDS_CONNECT, ttl=token_ttl)
+            policy.token_capped = tokens is not None
+            agent_token, model_token = tokens or (root, root)
+            expires_at = tokens.expires_at if tokens else None  # past it, calls are refused here, not sent
+            setup.token, setup.expires_at = agent_token, expires_at  # the lookups above keep this client
+            del root
+    except BaseException:
+        unlock_workspace(lock_fd)
+        raise
     minted_at = time.time()
     try:  # what can still fail after the mint (binding the broker, writing the shim) stops cleanly and says so
         if ws.connect:
@@ -241,7 +313,7 @@ def build(
         # ~/.operate is denied as a whole (other services' keys and configs); the workspace inside it is read again
         wrapper, sandbox_desc = wrapper_for(
             ws.agent_dir,
-            deny_read=[*ws.deny_read, sdir, all_sessions],
+            deny_read=[*ws.deny_read, sdir, all_sessions, lock_path(ws.agent_dir).parent],
             deny_write=ws.deny_write,
             protect=[ws.root] if ws.connect else [],
             mode=sandbox,
@@ -249,9 +321,12 @@ def build(
         )
         shell = PersistentShell(str(ws.agent_dir), env=env, wrapper=wrapper, timeout=timeout)
         if broker is not None:
-            shell.hold, shell.max_hold = broker.busy, CALL_DEADLINE_S
-            shell.on_kill = broker.command_killed  # its calls not yet sent are refused
-        system = build_system_prompt(ws, sandbox_desc, timeout, unattended=bool(config and config.unattended))
+            shell.held, shell.max_hold = broker.held, CALL_DEADLINE_S  # the broker's holds don't count
+            shell.on_start = broker.command_started
+            shell.on_kill = broker.command_killed  # its calls not yet sent are refused; those it sent are named
+        system = build_system_prompt(
+            ws, sandbox_desc, timeout, unattended=bool(config and config.unattended), chains=chains
+        )
         # a connect: model bills in USD; a payment Connect doesn't bill is priced through the mech's payment asset
         m = make_model(model, upstream, model_budget, connect_pricer(policy), boot)
         ledger = SpendLedger(policy, m)
@@ -271,6 +346,8 @@ def build(
             shell.close()
         if broker is not None:
             broker.stop()
+            ws.remove_shim()
+        unlock_workspace(lock_fd)
         if tokens is not None:
             until = datetime.fromtimestamp(minted_at + token_ttl, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             print(
@@ -280,6 +357,7 @@ def build(
             )
         raise
     policy.on_record = agent._save_state  # a call the broker approved is saved at once
+    policy.on_decision = agent.log_approval  # and every decision on a call, in the session log
     return Runtime(
         agent=agent,
         workspace=ws,
@@ -287,6 +365,7 @@ def build(
         broker=broker,
         policy=policy,
         sandbox_desc=sandbox_desc,
+        lock_fd=lock_fd,
     )
 
 

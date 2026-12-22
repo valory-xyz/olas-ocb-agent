@@ -43,6 +43,8 @@ quint run quint/ocb_agent.qnt --main=save_after_command --invariant=inv1_caps --
 | `paid_uncounted` | **finding F7:** a paid model call whose follow-up fails isn't counted | `inv3_model` violated |
 | `no_hold` | **finding F8:** no hold, the shell times out under a pending approval | `inv6_noLateSend` violated |
 | `hold_uncapped` | **finding F9:** an uncapped hold lets broker calls keep a command alive | `inv6_cmdBounded` violated |
+| `hold_no_payback` | **finding F10:** the hold only waits; the deadline fires as soon as it ends (earlier code) | `inv6_fullBudget` violated |
+| `note_misses_sent` | **finding F11:** the kill note names only a call being sent at the kill (earlier code) | `inv6_noTimeoutThenSent` violated |
 | `negative_counted` | **finding F3:** a negative `value` or `max_payment` is counted, lowering the counters | `inv1_caps` violated |
 
 ## What is modelled
@@ -59,8 +61,10 @@ quint run quint/ocb_agent.qnt --main=save_after_command --invariant=inv1_caps --
   on-chain nonce (with one payer: Connect's own allocator), settlement in nonce order, pause on a used slot; the
   gate's floor, its waits and the floor drop after 2 failed waits; expired Connect requests.
 - **Deadlines:** a command, broker calls arriving during it, approvals, a call queued behind the upstream lock and
-  its send, the call deadline (4 ticks), the shell deadline (2 ticks) that fires on time unless a call holds it, the
-  capped hold, the kill.
+  its send, the call deadline (4 ticks), the shell deadline (2 ticks). The clock pauses while the broker holds a call
+  of the command: the held ticks are added back to the deadline (`Broker.held()`), up to the hard cap of the shell
+  deadline plus the call deadline. Then the kill, whose note names the calls the command already sent; each
+  command starts with its own list (`Broker.command_started`).
 - **Turn:** the step limit and nudges.
 
 **Abstractions:** cents, caps scaled down (native 10, mech 40, 4 value calls, model budget 12) so random runs reach
@@ -81,6 +85,9 @@ Connect tokens would), stablecoin symbol spoofing, other processes on the same s
 | `inv6_turn` | steps ≤ the limit, nudges ≤ 3 | yes |
 | `inv6_noLateSend` | no call is sent after its command was reported timed out | yes |
 | `inv6_cmdBounded` | a command runs at most the shell deadline plus the call deadline (+1 tick) | yes |
+| `inv6_hardCap` | the command's life never exceeds the hard cap (the shell deadline plus the call deadline), holds included | yes |
+| `inv6_noTimeoutThenSent` | the agent never sees a timeout for a call that is then sent: no send after the kill, and every send before it is in the kill note | yes |
+| `inv6_fullBudget` | a hold never shortens the command's own budget: below the hard cap, a kill comes only after the shell deadline's worth of the command's own work | yes |
 | `inv8_flows` | every money flow has one known source and one known destination | yes |
 
 ## Findings
@@ -126,6 +133,16 @@ Connect tokens would), stablecoin symbol spoofing, other processes on the same s
   call of the command. Regression module: `no_hold`.
 - **F9 (fixed): an uncapped hold let broker calls keep a command alive** indefinitely. **Fix:** the hold is capped
   at the broker call's deadline. Regression module: `hold_uncapped`.
+- **F10 (fixed): a long approval ate the command's own budget.** The hold only stopped the deadline firing while a
+  call was held, so it fired as soon as the hold ended, and the script's work after an approval was killed early.
+  **Fix:** the clock pauses: the time the broker held the command's calls is added to its deadline, under the hard
+  cap, and a hold never starts a fresh budget. Witness `wNeverPaidBack` (a held command works on past the shell
+  deadline) is reachable in `main` and not in the regression. Tests: `test_a_long_approval_then_script_work_is_not_killed_early`,
+  `test_an_approval_longer_than_the_timeout_then_script_work_is_not_killed`. Regression module: `hold_no_payback`.
+- **F11 (fixed): a killed command's completed sends were not named.** The kill note named only a call being sent at
+  the kill. **Fix:** the broker keeps the value calls each command sent (tool, request_id, tx hash) and the kill
+  note lists them. Test: `test_the_kill_note_lists_the_value_calls_the_command_already_sent`. Regression module:
+  `note_misses_sent`.
 - **A1 (open assumption): the gate's floor drop is safe only if the request has expired.** The gate drops the floor
   after 2 failed 300 s waits, assuming the agent's Connect request can no longer settle. If it can (Connect's
   off-chain request lives longer than about 10 minutes), the facilitator signs the same slot and pauses. To check

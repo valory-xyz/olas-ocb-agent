@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -19,7 +20,12 @@ from . import __version__
 
 
 class ConnectError(RuntimeError):
-    """A refusal or failure reported by the server (HTTP error or JSON-RPC/tool error)."""
+    """A refusal or failure reported by the server (HTTP error or JSON-RPC/tool error). `code` is the JSON-RPC error
+    code, for a JSON-RPC error."""
+
+    def __init__(self, *args, code=None):
+        super().__init__(*args)
+        self.code = code
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -33,20 +39,47 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 NO_REDIRECTS = urllib.request.build_opener(_NoRedirect)  # every call to Connect goes through it
 
 
-def find_mcp_config(start: str | os.PathLike | None = None, server: str = "pearl-connect") -> tuple[str, str]:
-    """Walk from `start` (default cwd) upwards to the first .mcp.json; return (url, token).
+# The path of this session's broker config (the shim .mcp.json), set in the agent's shell and by the `pearl`
+# wrapper: tools and skills should read it before walking up from the cwd. A stable interface: Connect's skill
+# scripts read it too.
+SHIM_ENV = "OCB_MCP_CONFIG"
 
-    Same discovery as Connect's signer_client.py, so a shim .mcp.json in the
-    agent's directory shadows the real one in the workspace root.
+
+def _entry(path: Path, server: str) -> tuple[str, str]:
+    entry = json.loads(path.read_text())["mcpServers"][server]
+    token = entry.get("headers", {}).get("Authorization", "").removeprefix("Bearer ")
+    return entry["url"], token
+
+
+def find_mcp_config(start: str | os.PathLike | None = None, server: str = "pearl-connect") -> tuple[str, str]:
+    """The (url, token) of the first .mcp.json from `start` upwards. Without a `start`, the file $OCB_MCP_CONFIG
+    names is the config (this session's shim, wherever the cwd is; missing, an error), else the walk from the cwd.
+
+    Same discovery as Connect's signer_client.py, so a shim .mcp.json in the agent's directory shadows the real one
+    in the workspace root. Without a `start` (`pearl` in the sandbox), a config the sandbox closes (the workspace
+    root's .mcp.json is denied) is passed over. With one (the harness reading the workspace's config), an unreadable
+    config is an error: never a parent's, which could be another Connect with another token.
     """
+    if start is None and (shim := os.environ.get(SHIM_ENV)):
+        try:  # set, it is the only config: never a walk to another one, with another token
+            return _entry(Path(shim), server)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"${SHIM_ENV} names {shim}, which is not there (did the session end?)") from None
     here = Path(start or os.getcwd()).resolve()
+    denied = []
     for candidate in [here, *here.parents]:
         path = candidate / ".mcp.json"
-        if path.is_file():
-            entry = json.loads(path.read_text())["mcpServers"][server]
-            token = entry.get("headers", {}).get("Authorization", "").removeprefix("Bearer ")
-            return entry["url"], token
-    raise FileNotFoundError(".mcp.json not found in cwd or parents")
+        try:  # stat, not is_file(): since Python 3.14 is_file() swallows a PermissionError
+            if stat.S_ISREG(path.stat().st_mode):
+                return _entry(path, server)
+        except FileNotFoundError:
+            continue
+        except PermissionError:  # closed to this process (the sandbox): keep looking, in the sandbox only
+            if start is not None:
+                raise
+            denied.append(str(path))
+    why = f" ({', '.join(denied)} not readable here)" if denied else ""
+    raise FileNotFoundError(f".mcp.json not found in cwd or parents{why}")
 
 
 def base_url_of(mcp_url: str) -> str:
@@ -146,7 +179,8 @@ class ConnectClient:
         if msg is None:
             raise ConnectError(f"empty response to {method}")
         if "error" in msg:
-            raise ConnectError(f"{method}: {msg['error'].get('message', msg['error'])}")
+            err = msg["error"]
+            raise ConnectError(f"{method}: {err.get('message', err)}", code=err.get("code"))
         return msg["result"]
 
     # ---- MCP -----------------------------------------------------------

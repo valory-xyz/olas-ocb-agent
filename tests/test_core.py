@@ -291,17 +291,19 @@ def test_the_harness_never_writes_through_a_link_the_agent_planted(connect_ws, t
     brief = (connect_ws / "AGENTS.md").read_text()
     build(connect_ws, model=ScriptedModel([]), sandbox="none").close()
     agent = connect_ws / "ocb-agent"
-    (agent / ".mcp.json").unlink()
+    assert not (agent / ".mcp.json").exists()  # the session removed its shim at close
     (agent / ".mcp.json").symlink_to("../AGENTS.md")
     (agent / ".ocb-agent" / "bin" / "pearl").unlink()
     (agent / ".ocb-agent" / "bin" / "pearl").symlink_to(outside)
     (agent / ".gitignore").unlink()
     (agent / ".gitignore").symlink_to(tmp_path / "dangling")
     rt = build(connect_ws, model=ScriptedModel([]), sandbox="none")  # a new session (or --resume, a crash)
-    rt.close()
+    try:
+        for name in (".mcp.json", ".ocb-agent/bin/pearl", ".gitignore"):
+            assert not (agent / name).is_symlink() and (agent / name).is_file(), name
+    finally:
+        rt.close()
     assert (connect_ws / "AGENTS.md").read_text() == brief and outside.read_text() == "untouched"
-    for name in (".mcp.json", ".ocb-agent/bin/pearl", ".gitignore"):
-        assert not (agent / name).is_symlink() and (agent / name).is_file(), name
     assert not (tmp_path / "dangling").exists() and os.access(agent / ".ocb-agent" / "bin" / "pearl", os.X_OK)
     shutil.rmtree(agent / ".ocb-agent")
     (agent / ".ocb-agent").symlink_to(tmp_path)
@@ -944,3 +946,245 @@ def test_an_unanswered_approval_is_refused_by_its_own_rule_not_declined():
     for answer in (False, "y", None):  # a no, or anything that isn't a yes
         assert Policy(mode="ask", approver=lambda s, a=answer: a).check("safe_transaction", tx).rule == DECLINED
     assert Policy(mode="ask").check("safe_transaction", tx).rule == UNANSWERED[NO_APPROVER]  # no approver at all
+
+
+# ---- one session per workspace, the shim, the shell's holds -------------------------------------------------------
+def test_an_approval_longer_than_the_timeout_then_script_work_is_not_killed(connect_ws, mock):
+    """The agent never sees a timeout for a call that is then sent: the approval's wait doesn't count against the
+    command, and the script's work after it still has its budget."""
+
+    def slow_yes(summary):
+        time.sleep(4)
+        return True
+
+    rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=slow_yes, sandbox="none", timeout=3)
+    try:
+        tx = f"pearl safe_transaction target=0x{'11' * 20} value=1 chain=gnosis"
+        # a 4 s approval (over the 3 s timeout), then about 1.5 s of the command's own work: within its budget
+        r = rt.shell.run(f"{tx} && sleep 1 && echo after")
+        assert not r["timed_out"] and r["output"].strip().endswith("after"), r["output"]
+        assert len([e for e in mock.s.ledger if e["kind"] == "tx"]) == 1
+    finally:
+        rt.close()
+
+
+def test_a_second_session_in_the_same_workspace_refuses_to_start(connect_ws, mock):
+    from olas_ocb_agent.runtime import WorkspaceBusy, lock_path
+
+    a = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    shim = a.workspace.shim_path
+    try:
+        with pytest.raises(WorkspaceBusy, match=r"another ocb-agent session is running in .*--agent-subdir"):
+            build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+        assert shim.exists()  # the refused start left the running session's shim alone
+        b = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", agent_subdir="other")
+        b.close()  # another agent directory: its own lock and shim
+        assert not b.workspace.shim_path.exists()
+    finally:
+        a.close()
+    assert not shim.exists()  # removed at close: it was still this session's
+    assert lock_path(a.workspace.agent_dir).exists()
+    c = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")  # free again once closed
+    c.workspace.shim_path.write_text('{"another": "session"}')  # another session's shim since
+    c.close()
+    assert c.workspace.shim_path.read_text() == '{"another": "session"}'  # left alone
+    c.close()  # closing twice is harmless
+    c.workspace.shim_path.unlink()
+    c.workspace.shim_path.symlink_to(connect_ws / "AGENTS.md")  # a link in its place is never followed or removed
+    c.workspace.remove_shim()
+    assert c.workspace.shim_path.is_symlink() and (connect_ws / "AGENTS.md").exists()
+
+
+def test_removing_the_shim_never_hangs_follows_or_reads_a_planted_file(connect_ws, mock):
+    """What the agent may leave at the shim's path by exit (a FIFO, a big file, a link) is left alone, at once."""
+    from olas_ocb_agent.workspace import Workspace
+
+    ws = Workspace.open(connect_ws)
+    ws.remove_shim()  # this session wrote none: nothing to remove
+    ws.install_shim({"mcpServers": {}})
+    shim = ws.shim_path
+    big = "x" * 10_000_000
+    planted = [("big", lambda: shim.write_text(big)), ("link", lambda: shim.symlink_to(connect_ws / "AGENTS.md"))]
+    if hasattr(os, "mkfifo"):
+        planted.append(("fifo", lambda: os.mkfifo(shim)))
+    for name, plant in planted:
+        shim.unlink()
+        plant()
+        t = time.monotonic()
+        ws.remove_shim()  # a FIFO opened for reading would block here without O_NONBLOCK
+        assert time.monotonic() - t < 2 and (shim.exists() or shim.is_symlink()), name
+    shim.unlink()
+    ws.remove_shim()  # gone already: nothing to do
+    ws.install_shim({"mcpServers": {}})
+    ws.remove_shim()
+    assert not shim.exists()  # still ours: removed
+
+
+def test_close_releases_the_lock_even_if_stopping_fails(connect_ws, mock):
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    real_stop = rt.broker.stop
+
+    def broken():
+        real_stop()
+        raise OSError("stop failed")
+
+    rt.broker.stop = broken
+    with pytest.raises(OSError, match="stop failed"):
+        rt.close()
+    build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none").close()  # not left locked
+
+
+def test_a_plain_directory_session_is_locked_too(tmp_path):
+    from olas_ocb_agent.runtime import WorkspaceBusy
+
+    a = build(tmp_path, model=ScriptedModel([]), sandbox="none")
+    try:
+        with pytest.raises(WorkspaceBusy, match="run it in another directory"):
+            build(tmp_path, model=ScriptedModel([]), sandbox="none")
+    finally:
+        a.close()
+
+
+def test_a_lock_that_fails_for_another_reason_is_not_reported_as_a_busy_directory(tmp_path, monkeypatch):
+    """Only the "held" errnos mean another session; ENOLCK (a filesystem without flock, say) is raised as it is."""
+    import errno
+
+    from olas_ocb_agent import runtime
+
+    def no_flock(fd):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(runtime, "_try_lock", no_flock)
+    with pytest.raises(OSError, match="No locks available") as e:
+        build(tmp_path, model=ScriptedModel([]), sandbox="none")
+    assert not isinstance(e.value, runtime.WorkspaceBusy) and e.value.errno == errno.ENOLCK
+
+
+def test_a_start_that_fails_releases_the_lock(connect_ws, mock, monkeypatch):
+    from olas_ocb_agent import runtime
+
+    monkeypatch.setattr(runtime, "session_tokens", lambda *a, **k: (_ for _ in ()).throw(ValueError("no mint")))
+    with pytest.raises(ValueError, match="no mint"):
+        build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    monkeypatch.undo()
+    monkeypatch.setattr(runtime, "PersistentShell", lambda *a, **k: (_ for _ in ()).throw(OSError("no shell")))
+    with pytest.raises(OSError, match="no shell"):
+        build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    assert not (connect_ws / "ocb-agent" / ".mcp.json").exists()  # the failed start's shim is gone
+    monkeypatch.undo()
+    build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none").close()  # not left locked
+
+
+def test_pearl_finds_its_shim_from_any_cwd_and_the_shell_env(connect_ws, mock, monkeypatch):
+    """$OCB_MCP_CONFIG names the session's shim in the shell and in the `pearl` wrapper; CONNECT_PYTHON is the
+    agent's own Python unless already set."""
+    import sys
+
+    monkeypatch.delenv("CONNECT_PYTHON", raising=False)
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    try:
+        out = rt.shell.run('echo "$OCB_MCP_CONFIG"; echo "$CONNECT_PYTHON"')["output"].splitlines()
+        assert out == [str(rt.workspace.shim_path), sys.executable]
+        outside = connect_ws.parent / "elsewhere"
+        outside.mkdir()
+        r = rt.shell.run(f"cd {json.dumps(str(outside))} && pearl wallet_info")  # no .mcp.json above this cwd
+        assert r["returncode"] == 0 and json.loads(r["output"])["chains"]["gnosis"]["safe"] == SAFE, r["output"]
+        r = rt.shell.run("unset OCB_MCP_CONFIG; pearl wallet_info")  # the wrapper sets it too
+        assert r["returncode"] == 0, r["output"]
+    finally:
+        rt.close()
+    monkeypatch.setenv("CONNECT_PYTHON", "/opt/py/bin/python3")
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    try:
+        assert rt.shell.run('echo "$CONNECT_PYTHON"')["output"].strip() == "/opt/py/bin/python3"
+    finally:
+        rt.close()
+    rt = build(connect_ws, model=ScriptedModel([]), sandbox="none", shell_env={"CONNECT_PYTHON": "/x/python"})
+    try:
+        assert rt.shell.run('echo "$CONNECT_PYTHON"')["output"].strip() == "/x/python"
+    finally:
+        rt.close()
+
+
+@sandboxed
+def test_pearl_works_from_the_workspace_root_whose_config_the_sandbox_denies(connect_ws, mock):
+    """The walk up from the workspace root meets the real .mcp.json, which the sandbox denies (EPERM under
+    Seatbelt): `pearl` still finds its shim, and the root config stays unreadable."""
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto")
+    try:
+        r = rt.shell.run("cd .. && pearl wallet_info")
+        assert r["returncode"] == 0 and json.loads(r["output"])["chains"]["gnosis"]["safe"] == SAFE, r["output"]
+        assert mock.token not in rt.shell.run("cat .mcp.json 2>&1")["output"]
+    finally:
+        rt.close()
+
+
+def test_every_decision_on_a_call_is_an_approval_event_in_the_session(connect_ws, mock):
+    """Approvals, declines, nobody answering, retries and calls without a request_id: each an `approval` event with
+    the tool, request_id, a short summary, what decided it and the wait. Read-only passes and secrets are not
+    logged, and resume replays around the events."""
+    from olas_ocb_agent.policy import NO_APPROVER
+
+    answers = [True, False, NO_APPROVER, True]
+    rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=lambda s: answers.pop(0), sandbox="none")
+    try:
+        cli = ConnectClient(rt.broker.url, rt.broker.token)
+        tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "data": "0x"}
+        cli.call_tool_raw("safe_transaction", {**tx, "request_id": "r1"}, {"reason": "pay the invoice"})
+        cli.call_tool_raw("safe_transaction", {**tx, "request_id": "r1"})  # retry: no prompt
+        cli.call_tool_raw("safe_transaction", {**tx, "request_id": "r2"})  # declined
+        cli.call_tool_raw("safe_transaction", {**tx, "request_id": "r3"})  # nobody to answer
+        cli.call_tool_raw("safe_transaction", tx)  # no request_id
+        cli.call_tool_raw("wallet_info", {})  # read-only: not logged
+        events = [e for e in rt.agent.session.events() if e["type"] == "approval"]
+        got = [(e["tool"], e["request_id"], e["allowed"], e["by"]) for e in events]
+        assert got == [
+            ("safe_transaction", "r1", True, "user"),
+            ("safe_transaction", "r1", True, "approved-before"),
+            ("safe_transaction", "r2", False, "declined"),
+            ("safe_transaction", "r3", False, NO_APPROVER),
+            ("safe_transaction", None, True, "user"),
+        ]
+        assert "0x" + "ab" * 20 in events[0]["summary"] and "gnosis" in events[0]["summary"]
+        assert all(isinstance(e["wait_s"], float) and "t" in e for e in events)
+        assert "declined" in events[2]["rule"] and "no-approver" in events[3]["rule"]
+        text = rt.agent.session.path.read_text()
+        assert rt.broker.token not in text and mock.token not in text and "pay the invoice" not in text
+        rt.agent.session.replay()  # unknown to replay: skipped
+    finally:
+        rt.close()
+    p = Policy(mode="deny")
+    seen = []
+    p.on_decision = seen.append
+    p.check("safe_transaction", {"chain": "gnosis", "data": "0xa9059cbb" + "zz" * 68})  # a summary that can't be built
+    assert seen[0]["summary"] == "safe_transaction" and seen[0]["by"] == "mode-deny"
+    p.on_decision = lambda e: 1 / 0  # a broken logger never changes the decision
+    assert not p.check("safe_transaction", {}).allowed
+
+
+def test_the_prompt_names_the_agent_safe_and_its_actionable_chains(connect_ws, mock):
+    from olas_ocb_agent.workspace import wallet_line
+
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    try:
+        system = rt.agent.messages[0]["content"]
+        assert f"Your agent Safe: {SAFE} on gnosis" in system and "balance" not in wallet_line(
+            mock.rest_wallet()["chains"]
+        )
+        # every permitted preflight prints a payload id now (a local one when Connect issues none): no other path
+        assert "without `--payload`" not in system and "--payload <payload_id>" in system
+    finally:
+        rt.close()
+    chains = {
+        "gnosis": {"safe": "0xA", "actionable": True},
+        "base": {"safe": "0xA", "actionable": True},
+        "celo": {"safe": "0xB", "actionable": True},
+        "mode": {"safe": "0xC", "actionable": False},
+        "bad": "not a dict",
+    }
+    assert wallet_line(chains) == (
+        "Your agent Safe: 0xA on gnosis, base; 0xB on celo (its actionable chains, as Connect reported them at the "
+        "session's start).\n"
+    )
+    assert wallet_line({}) == "" and wallet_line({"x": {"safe": "0xA"}}) == ""
+    assert wallet_line(["not", "a", "dict"]) == "" and wallet_line(None) == ""  # a malformed /wallet: no line

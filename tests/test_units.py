@@ -3,11 +3,21 @@
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
 
-from olas_ocb_agent.agent import Agent, AgentConfig, Session
+from olas_ocb_agent.agent import (
+    LAST_STEP,
+    NOT_RUN,
+    NOT_RUN_RECORD,
+    Agent,
+    AgentConfig,
+    Session,
+    count_turns,
+    is_request,
+)
 from olas_ocb_agent.model import ScriptedModel
 from olas_ocb_agent.policy import Policy, SessionCaps, _int, summarize
 from olas_ocb_agent.sandbox import BWRAP, SandboxUnavailable, wrapper_for
@@ -45,6 +55,74 @@ def test_step_limit_and_tool_call_session_state(tmp_path):
     a = Agent(model=Loop(), shell=sh, system_prompt="s", session=sess, config=AgentConfig(step_limit=2))
     assert "step limit" in a.send("go")
     assert '"type": "state"' in sess.path.read_text()
+    # the last call was told so; its tool call wasn't run, and is answered, so the history stays valid
+    assert a.messages[-4]["content"] == LAST_STEP and a.messages[-2]["content"] == "not run: step limit reached"
+    assert a.messages[-3]["tool_calls"][0]["id"] == "c" and a.messages[-1]["content"] == NOT_RUN_RECORD
+    sh.close()
+
+
+def test_the_last_allowed_call_answers_instead_of_running_a_command(tmp_path):
+    """On the turn's last allowed model call the model is told so and asked for its findings; a command it sends
+    anyway is shown and not run. No note before the last call."""
+    seen = []
+
+    def model(replies):
+        it = iter(replies)
+
+        def reply(messages):
+            seen.append([m["content"] for m in messages])
+            return next(it)
+
+        return ScriptedModel(reply)
+
+    marks = tmp_path / "ran.txt"
+    sh = PersistentShell(str(tmp_path), timeout=10)
+    cmd = f"```bash\necho x >> '{marks}'\n```"
+    a = Agent(model=model([cmd, "Found 2 pools; left: the swap."]), shell=sh, system_prompt="s")
+    a.config.step_limit = 2
+    assert a.send("go") == "Found 2 pools; left: the swap."
+    assert LAST_STEP not in seen[0] and seen[1][-1] == LAST_STEP and marks.read_text() == "x\n"
+    assert count_turns(a.messages) == 1 and [m for m in a.messages if is_request(m)][-1]["content"] == "go"
+    seen.clear()
+    sess = Session.new(tmp_path / "s")
+    a = Agent(model=model([cmd, "checking once more\n" + cmd]), shell=sh, system_prompt="s", session=sess)
+    a.config.step_limit = 2
+    out = a.send("go")
+    assert out.startswith("checking once more") and out.endswith(NOT_RUN.format(limit=2))
+    assert marks.read_text() == "x\nx\n"  # the second command did not run
+    # the history says so, for the next turn and after --resume; never counted as a request of the user's
+    assert a.messages[-1]["content"] == NOT_RUN_RECORD and not is_request(a.messages[-1])
+    resumed = Agent.resume(sess, model(["ok"]), sh, "s")
+    assert resumed.messages[-1]["content"] == NOT_RUN_RECORD and count_turns(resumed.messages) == 1
+    assert resumed.send("and now?") == "ok" and NOT_RUN_RECORD in seen[-1]
+    a = Agent(model=model([cmd]), shell=sh, system_prompt="s", config=AgentConfig(step_limit=1))  # first is last
+    assert a.send("go").endswith(NOT_RUN.format(limit=1)) and marks.read_text() == "x\nx\n"
+
+    class Silent:  # a tool call and no text
+        def query(self, messages, on_token=None):
+            return {"content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": "{}", "command": "ls"}]}
+
+    silent = Agent(model=Silent(), shell=sh, system_prompt="s", config=AgentConfig(step_limit=1))
+    assert silent.send("go") == NOT_RUN.format(limit=1)  # nothing to show but the note
+    unattended = AgentConfig(step_limit=1, unattended=True)
+    assert Agent(model=model(["found it"]), shell=sh, system_prompt="s", config=unattended).send("go") == "found it"
+    assert Agent(model=model(["DONE: ok"]), shell=sh, system_prompt="s", config=unattended).send("go") == "ok"
+    empty = Agent(model=model([""]), shell=sh, system_prompt="s", config=AgentConfig(step_limit=1))
+    assert empty.send("go") == "[ocb-agent] step limit 1 reached for this turn."
+    assert empty.messages[-1]["role"] == "assistant"  # no nudge left behind after the last reply
+    # the cost limit stops the turn before its last call: no last-step note is left behind either
+    capped = Agent(model=model([]), shell=sh, system_prompt="s", config=AgentConfig(step_limit=1, cost_limit=0.0))
+    assert "cost limit" in capped.send("go") and capped.messages[-1]["content"] == "go"
+    # Connect unavailable on the last call: the error goes up, and no stale last-step note stays in the history
+    from olas_ocb_agent.model import ConnectUnavailable
+
+    def down(messages):
+        raise ConnectUnavailable("Connect is unavailable")
+
+    failing = Agent(model=ScriptedModel(down), shell=sh, system_prompt="s", config=AgentConfig(step_limit=1))
+    with pytest.raises(ConnectUnavailable):
+        failing.send("go")
+    assert all(m["content"] != LAST_STEP for m in failing.messages)
     sh.close()
 
 
@@ -469,15 +547,41 @@ def test_seatbelt_denied_file_cant_be_renamed_and_read(tmp_path):
     assert r.stdout.strip() == "ok"  # normal writes in the workspace still work
 
 
+class _Holds:
+    """A broker's held() clock for the shell: held from `start` to `end` seconds after it is made."""
+
+    def __init__(self, start: float, end: float):
+        self.t0, self.start, self.end = time.monotonic(), start, end
+
+    def __call__(self) -> float:
+        now = time.monotonic() - self.t0
+        return max(0.0, min(now, self.end) - self.start)
+
+
 def test_shell_deadline_waits_while_the_broker_holds(tmp_path):
     sh = PersistentShell(str(tmp_path), timeout=1)
-    held = iter([True, True, False, False])
-    sh.hold = lambda: next(held, False)
-    r = sh.run("sleep 2.5; echo done")  # longer than the 1 s deadline, but the broker held it
+    sh.held = _Holds(0.0, 1.5)  # an approval waited 1.5 s
+    r = sh.run("sleep 2; echo done")  # 2 s in all, 0.5 s of it the command's own: within the 1 s deadline
     assert r["output"].strip() == "done" and not r["timed_out"]
+    sh.held = lambda: 0.0
     assert sh.run("sleep 3")["timed_out"]  # nothing held: the deadline applies
-    sh.hold, sh.max_hold = (lambda: True), 1.0  # held forever (a background loop of broker calls)
-    assert sh.run("sleep 5")["timed_out"]  # still ends: the hold is capped
+    sh.held, sh.max_hold = time.monotonic, 1.0  # held forever (a background loop of broker calls)
+    t = time.monotonic()
+    assert sh.run("sleep 5")["timed_out"] and time.monotonic() - t < 3  # still ends: the hold is capped
+    sh.close()
+
+
+def test_a_long_approval_then_script_work_is_not_killed_early(tmp_path):
+    """The hold time is added to the deadline, not a fresh 1 s: after a long approval the command keeps the rest of
+    its own budget, and gets no new one."""
+    sh = PersistentShell(str(tmp_path), timeout=3)
+    sh.held = _Holds(1.0, 4.0)  # a 3 s approval, 1 s into the command
+    r = sh.run("sleep 5.5; echo worked")  # 3 s held, 2.5 s of its own: under the 3 s budget (a 1 s grace kills at 5)
+    assert r["output"].strip() == "worked" and not r["timed_out"]
+    sh.held = _Holds(1.0, 4.0)
+    t = time.monotonic()
+    r = sh.run("sleep 9; echo never")  # killed at 3 + 3 = 6 s: not at 5 (1 s grace), nor 7 (a fresh budget)
+    assert r["timed_out"] and 5.5 < time.monotonic() - t < 6.8
     sh.close()
 
 

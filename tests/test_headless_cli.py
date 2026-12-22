@@ -167,7 +167,9 @@ def test_limits_stop_the_turn(connect_ws, mock, monkeypatch, tmp_path, capsys):
     monkeypatch.setitem(sys.modules, "litellm", mod)
     assert cli.main([*_args(connect_ws, tmp_path, "--output", "json", "--step-limit", "2"), "-p", "loop"]) == 0
     out, _ = _json(capsys)
-    assert out["reply"] == "[ocb-agent] step limit 2 reached for this turn." and out["done"] is False
+    # the last allowed reply still held a command: shown, not run, and the turn ends
+    note = "[ocb-agent] step limit 2 reached for this turn: the command in the last reply was not run."
+    assert out["reply"] == f"```bash\necho again\n```\n\n{note}" and out["done"] is False
     assert out["steps"] == 2
     assert cli.main([*_args(connect_ws, tmp_path, "--output", "json", "--cost-limit", "0"), "-p", "loop"]) == 0
     out, _ = _json(capsys)
@@ -196,16 +198,22 @@ def test_model_error_still_prints_json(connect_ws, mock, monkeypatch, tmp_path, 
     assert cli.main([*_args(connect_ws, tmp_path, "--output", "json"), "-p", "hi"]) == 1
     out, err = _json(capsys)
     assert out["reply"] == "[model] budget exhausted" and out["error"] == "model" and out["done"] is False
+    assert out["may_have_paid"] is False
     assert "[model] budget exhausted" in err
 
 
 @pytest.mark.parametrize("output", ["json", "text"])
-def test_a_connect_outage_is_a_provider_error(connect_ws, mock, monkeypatch, tmp_path, capsys, output):
-    """Connect unreachable, gone or out of retries is the provider failing, as a model API's outage is."""
-    from olas_ocb_agent.model import ConnectUnavailable
+@pytest.mark.parametrize("paid", [False, True])
+def test_a_connect_outage_is_a_provider_error(connect_ws, mock, monkeypatch, tmp_path, capsys, output, paid):
+    """Connect unreachable, gone or out of retries is the provider failing, as a model API's outage is.
+    `may_have_paid` tells a wrapper which it may retry: a call that never left (no `model_cost`) from one the model
+    counted as unknown (retries ran out, Connect restarted or went away)."""
+    from olas_ocb_agent.model import ConnectUnavailable, with_cost
 
     class Down:
         def query(self, messages, on_token=None):
+            if paid:
+                raise with_cost(ConnectUnavailable("Connect's model call failed after 3 retries: unknown cost"), 0.25)
             raise ConnectUnavailable("Connect isn't reachable (refused): nothing was sent, nothing paid")
 
     real = cli.build
@@ -213,10 +221,11 @@ def test_a_connect_outage_is_a_provider_error(connect_ws, mock, monkeypatch, tmp
     assert cli.main([*_args(connect_ws, tmp_path, "--output", output), "-p", "hi"]) == 1
     if output == "json":
         out, err = _json(capsys)
-        assert out["error"] == "provider" and out["reply"].startswith("[provider] Connect isn't reachable")
+        assert out["error"] == "provider" and out["reply"].startswith("[provider] Connect")
+        assert out["may_have_paid"] is paid
     else:
         text, err = capsys.readouterr()
-        assert "[provider] Connect isn't reachable" in text + err
+        assert "[provider] Connect" in text + err
 
 
 def _spy(monkeypatch):
@@ -437,6 +446,7 @@ def test_a_failed_start_still_prints_json(connect_ws, mock, tmp_path, capsys):
     assert cli.main([*_args(connect_ws, tmp_path, "--output", "json", "--resume", "nope"), "-p", "hi"]) == 1
     out, _ = _json(capsys)
     assert out["error"] == "harness" and out["session_id"] == "nope" and "nope" in out["error_detail"]
+    assert out["may_have_paid"] is False
     # text mode: one line (no traceback), and the sessions there are to resume
     assert cli.main([*_args(connect_ws, tmp_path, "--resume", "nope"), "-p", "hi"]) == 2
     err = capsys.readouterr().err
@@ -467,6 +477,7 @@ def test_turn_seconds_stops_the_turn_and_reports(connect_ws, mock, monkeypatch, 
     out, _ = _json(capsys)
     assert time.time() - t0 < 20
     assert out["error"] == "timeout" and out["reply"] == "[timeout] the turn passed 1.5 s" and out["done"] is False
+    assert out["may_have_paid"] is True  # abandoned: a model call may be in flight
     assert out["model_calls"] == 1 and out["steps"] == 1 and out["prompt_tokens"] == 10  # the partial totals
     if os.name == "posix":  # the command still running was killed with the shell's process group
         assert _gone(int(pidfile.read_text()))

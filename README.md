@@ -221,7 +221,9 @@ ocb-agent --version
    chat turns, compaction, a persistent shell, resumable sessions and streaming. Model backends: marketplace mechs
    through Connect (the default, the chat mech; no API key), or LiteLLM with your own key.
 2. **Connect access:** a broker that speaks Connect's MCP and REST API, a shim `.mcp.json`, and the `pearl` command.
-   Connect's skills and `signer_client.py` work unchanged.
+   Connect's skills and `signer_client.py` work unchanged. `OCB_MCP_CONFIG`, set in the agent's shell, is the path
+   of this session's broker config; tools and skills should read it before walking up from the cwd.
+   `CONNECT_PYTHON` points at the agent's own Python (unless already set), for the skills' bootstrap.
 3. **Safety:** an OS sandbox (Seatbelt on macOS, bubblewrap on Linux and WSL2) with keys and the real token
    unreadable (all of `~/.operate` but the Connect workspace) and writes confined to the agent's own directory
    (`<workspace>/ocb-agent/`; the workspace brief and skills can't be rewritten), plus session approval in the
@@ -270,6 +272,9 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
     not resend those as transient errors under a new key, or it may pay twice), `"harness"` (anything else, including
     a bad `--resume`),
     `"timeout"` (`--turn-seconds`) or `"terminated"` (SIGTERM). Any error exits non-zero.
+    `may_have_paid` (on every report) is true when the failed call may have been paid: the model counted it, at
+    its price or as unknown (and after a timeout or SIGTERM, which may leave a call in flight); false when nothing
+    was sent or nothing paid. A wrapper may retry a `"provider"` error only when `may_have_paid` is false.
   - session totals, restored across `--resume`: `model_calls`, `prompt_tokens`, `completion_tokens`, `cached_tokens`
     and `reasoning_tokens` (part of `completion_tokens`; both 0 where the provider doesn't report them), `cost_usd`
     (the agent's own figure: what OpenRouter billed, else tokens x price), `cost_sources`, `compactions`, `truncated`
@@ -288,7 +293,8 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
 
   The banner and progress go to stderr, without colour.
 - **Limits:**
-  - `--step-limit N` (model calls per turn, default 30) and `--cost-limit USD` (per session, default 2);
+  - `--step-limit N` (model calls per turn, default 30; the last one is asked for an answer, and a command in it is
+    not run) and `--cost-limit USD` (per session, default 2);
   - the session caps (`--max-native-*`, `--max-token-*`, `--max-mech-*`; `inf`: no cap) or `--no-caps` (see
     above). With `--approval auto` they're on by default, so a bench whose Connect runs without scoped tokens passes
     `--no-caps`, or every cap `inf`. Its token lives for `--turn-seconds` plus 10 minutes;
@@ -302,7 +308,8 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
   the provider reports no charge.
 - **Workspace and shell settings:**
   - `--sessions-dir`;
-  - `--agent-subdir`: the agent's directory in a Connect workspace, default `ocb-agent`;
+  - `--agent-subdir`: the agent's directory in a Connect workspace, default `ocb-agent`. One session runs per agent
+    directory: a second one refuses to start, so give it another subdir;
   - `--trusted-skill-hash SHA256`: a skill file trusted as instructions for this session only (64 hex characters,
     repeatable). This is how a launcher such as Pearl trusts the skills it ships;
   - `--shell-env KEY=VALUE`: a variable for the agent's shell only, e.g. a logging web proxy (repeatable; `PATH`,

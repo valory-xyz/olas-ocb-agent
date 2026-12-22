@@ -91,6 +91,17 @@ def test_pearl_cli_commands(connect_ws, mock, monkeypatch, capsys):
     assert pearl_cli.main(["tools"]) == 0 and "wallet_info" in capsys.readouterr().out
     assert pearl_cli.main(["help", "safe_transaction"]) == 0 and "parameters" in capsys.readouterr().out
     assert pearl_cli.main(["help", "nope"]) == 2
+    capsys.readouterr()
+    assert pearl_cli.main(["help", "safe_transaction", "wallet_info"]) == 0  # several tools in one call
+    out = capsys.readouterr().out
+    assert "== safe_transaction ==" in out and "\n== wallet_info ==" in out and out.count("parameters:") == 2
+    assert pearl_cli.main(["help", "wallet_info", "nope"]) == 2  # the known ones, and the unknown named
+    cap = capsys.readouterr()
+    assert "== wallet_info ==" in cap.out and "unknown tool 'nope'" in cap.err
+    assert pearl_cli.main(["help"]) == 2 and "name a tool" in capsys.readouterr().err
+    assert pearl_cli.main(["help", "wallet_info", "wallet_info"]) == 0  # a name given twice is shown once
+    out = capsys.readouterr().out
+    assert out.count("parameters:") == 1 and "==" not in out
     assert pearl_cli.main(["wallet_info"]) == 0 and '"eoa"' in capsys.readouterr().out
     assert pearl_cli.main(["mech_result", "request_id=x"]) == 1  # tool error
     assert pearl_cli.main(["safe_transaction", "--chain"]) == 1  # flag without a value

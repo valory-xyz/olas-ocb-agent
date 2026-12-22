@@ -32,6 +32,7 @@ from . import __version__
 from .agent import UI, AgentConfig
 from .caps import AUTO, DEFAULT_MECH_PER_SESSION, SESSION_TOKEN_TTL_S, SessionCaps
 from .chains import NATIVE_ERC20_FACES, fmt_usd, parse_prices
+from .connect_client import SHIM_ENV
 from .model import ConnectUnavailable, ModelError, import_litellm
 from .policy import (
     APPROVAL_CANCELLED,
@@ -412,7 +413,7 @@ def _sha256(v: str) -> str:
 # What --shell-env may not set: the harness's own shell setup (Workspace.install_bin's variables, PATH first, so
 # `pearl` stays the harness's), HOME, and what makes bash or the loader run other code.
 SHELL_ENV_RESERVED = {"PATH", "HOME", "BASH_ENV", "ENV", "PAGER", "GIT_PAGER", "PIP_NO_INPUT"}
-SHELL_ENV_RESERVED |= set(CACHE_VARS)
+SHELL_ENV_RESERVED |= set(CACHE_VARS) | {SHIM_ENV}
 
 
 def _shell_env(v: str) -> tuple[str, str]:
@@ -514,11 +515,18 @@ class TurnRecorder:
 
 
 def turn_report(
-    rt, rec: TurnRecorder, reply: str, calls_before: int, error: str | None = None, detail: str | None = None
+    rt,
+    rec: TurnRecorder,
+    reply: str,
+    calls_before: int,
+    error: str | None = None,
+    detail: str | None = None,
+    paid: bool = False,
 ) -> dict:
     """What --output json prints after a -p turn. Counts, tokens and cost are session totals (restored across
     --resume); `steps` is this turn's model calls. error: None, 'model' (a model budget or cap), 'provider',
-    'harness', 'timeout' (--turn-seconds) or 'terminated' (SIGTERM)."""
+    'harness', 'timeout' (--turn-seconds) or 'terminated' (SIGTERM). may_have_paid: the failed call may have been
+    paid (false: nothing was sent, or nothing paid)."""
     a = rt.agent
     last = a.messages[-1] if a.messages else {}
     done = not error and last.get("role") == "assistant"
@@ -529,6 +537,7 @@ def turn_report(
         "done": done,
         "error": error,
         "error_detail": detail,
+        "may_have_paid": paid,
         "model_calls": a.n_calls,
         "steps": a.n_calls - calls_before,
         "prompt_tokens": a.prompt_tokens,
@@ -772,17 +781,24 @@ def _raise_terminated(signum, frame):
     raise Terminated
 
 
-def _turn(rt, a: argparse.Namespace, ui: UI) -> tuple[str, str | None, str | None]:
-    """One -p turn: (reply, error kind or None, error detail or None). In JSON mode, or with --turn-seconds, the
-    turn runs in a worker thread so a timeout or SIGTERM still reports; the caller then closes the runtime, which
-    kills the shell's process group (and so the command still running)."""
+def may_have_paid(e: BaseException) -> bool:
+    """Whether the failed call may have been paid: the model counted it (`model_cost`, priced or unknown), as the
+    agent's cost totals do. Without one, nothing was sent or nothing was paid."""
+    return getattr(e, "model_cost", None) is not None
+
+
+def _turn(rt, a: argparse.Namespace, ui: UI) -> tuple[str, str | None, str | None, bool]:
+    """One -p turn: (reply, error kind or None, error detail or None, whether the failed call may have been paid).
+    In JSON mode, or with --turn-seconds, the turn runs in a worker thread so a timeout or SIGTERM still reports;
+    the caller then closes the runtime, which kills the shell's process group (and so the command still running).
+    An abandoned turn (timeout, SIGTERM) may have a model call in flight: it may have paid."""
     if a.output == "text" and not a.turn_seconds:
         try:
-            return rt.agent.send(a.prompt, ui), None, None
+            return rt.agent.send(a.prompt, ui), None, None, False
         except ConnectUnavailable as e:  # Connect itself failed: the provider, after its retries
-            return f"[provider] {e}", "provider", None
+            return f"[provider] {e}", "provider", None, may_have_paid(e)
         except ModelError as e:  # a budget or cap inside the model backend
-            return f"[model] {e}", "model", None
+            return f"[model] {e}", "model", None, may_have_paid(e)
         except Exception as e:  # noqa: BLE001 - a provider's error: one line, not a traceback (a bug re-raises)
             return _text_error(e)
     stopped = threading.Event()  # once the turn is abandoned, the worker prints nothing more
@@ -807,33 +823,34 @@ def _turn(rt, a: argparse.Namespace, ui: UI) -> tuple[str, str | None, str | Non
         worker.join(a.turn_seconds)
     except Terminated:
         stopped.set()
-        return "[terminated] the turn was stopped by SIGTERM", "terminated", "SIGTERM"
+        return "[terminated] the turn was stopped by SIGTERM", "terminated", "SIGTERM", True
     finally:
         if main:
             signal.signal(signal.SIGTERM, old)
     if worker.is_alive():
         stopped.set()
-        return f"[timeout] the turn passed {a.turn_seconds:g} s", "timeout", f"--turn-seconds {a.turn_seconds:g}"
+        timeout = f"--turn-seconds {a.turn_seconds:g}"
+        return f"[timeout] the turn passed {a.turn_seconds:g} s", "timeout", timeout, True
     e = box.get("exc")
     if e is None:
-        return box["reply"], None, None
+        return box["reply"], None, None, False
     if isinstance(e, ConnectUnavailable):
-        return f"[provider] {e}", "provider", error_detail(e)
+        return f"[provider] {e}", "provider", error_detail(e), may_have_paid(e)
     if isinstance(e, ModelError):
-        return f"[model] {e}", "model", error_detail(e)
+        return f"[model] {e}", "model", error_detail(e), may_have_paid(e)
     if a.output == "text":
         return _text_error(e)
     detail = error_detail(e)
-    return f"[error] {detail}", error_kind(e), detail
+    return f"[error] {detail}", error_kind(e), detail, may_have_paid(e)
 
 
-def _text_error(e: BaseException) -> tuple[str, str, str]:
+def _text_error(e: BaseException) -> tuple[str, str, str, bool]:
     """A -p text turn's failure: a model provider's (or the network's) error becomes one redacted
     `ocb-agent: error:` line; anything else is a bug in the harness and keeps its traceback."""
     if error_kind(e) != "provider":
         raise e
     detail = error_detail(e)
-    return f"ocb-agent: error: {detail}", "provider", detail
+    return f"ocb-agent: error: {detail}", "provider", detail, may_have_paid(e)
 
 
 PRINT_TOKEN_MARGIN_S = 600  # a -p turn's session token outlives --turn-seconds by this
@@ -886,7 +903,8 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
         detail = error_detail(e)
         print(f"[error] {detail}", file=sys.stderr)
         return 1, {"reply": f"[error] {detail}", "session_id": a.resume, "done": False, "error": "harness"} | {
-            "error_detail": detail
+            "error_detail": detail,
+            "may_have_paid": False,  # the session never started: nothing was sent
         }
     ui = console_ui(color)
     print(
@@ -898,9 +916,9 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
         if a.prompt:
             rec = None if text_mode else TurnRecorder(rt, resumed=bool(a.resume))
             before = rt.agent.n_calls
-            reply, error, detail = _turn(rt, a, ui)
+            reply, error, detail, paid = _turn(rt, a, ui)
             print(f"\n{err_red}{reply}{err_rst}" if error else "", file=sys.stderr if error else sys.stdout)
-            report = turn_report(rt, rec, reply, before, error, detail) if rec else None
+            report = turn_report(rt, rec, reply, before, error, detail, paid) if rec else None
             return (0 if reply and not error else 1), report
         while True:
             try:

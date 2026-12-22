@@ -15,6 +15,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -64,6 +65,9 @@ REST_READ_ROUTES = {"/wallet"}
 class Decision:
     allowed: bool
     rule: str = ""  # named rule when refused, Connect-style
+    # what decided it: 'read-only', 'approved-before' (a retry), 'auto', 'user' (the user's answer), or the refusal's
+    # own rule ('mode-deny', 'signing-off', 'unknown-tool', 'declined', or an unanswered rule such as 'no-approver')
+    by: str = ""
 
 
 @dataclass
@@ -88,41 +92,67 @@ class Policy:
     approved: set = field(default_factory=set)  # (request_id, hash of the arguments) of every approved call
     log: list = field(default_factory=list)
     on_record: Callable | None = None  # called after an approval is recorded, so it is saved at once (the runtime)
+    # called with an `approval` event for every call that isn't a read-only pass (the runtime logs it in the session)
+    on_decision: Callable | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def check(self, tool: str, args: dict, reason: str | None = None) -> Decision:
         """reason: the agent's one-line reason for the call, shown (sanitised) in the approval prompt."""
         with self._lock:
+            start = time.monotonic()
             d = self._check(tool, args, reason)
             self.log.append({"tool": tool, "args": args, "allowed": d.allowed, "rule": d.rule})
+            if d.by != "read-only" and self.on_decision is not None:
+                with contextlib.suppress(Exception):  # logging must never change the decision
+                    self.on_decision(self.event(tool, args, d, time.monotonic() - start))
             return d
+
+    def event(self, tool: str, args: dict, d: Decision, wait_s: float) -> dict:
+        """The session log's record of a decision: the tool, its request_id, a short summary (in base units: no
+        lookups, and never the agent's note), who or what decided, the refusal's rule, and the wait in seconds."""
+        chain = args.get("chain") or self.default_chain
+        try:
+            summary = summarize(tool, {**args, "chain": chain} if chain else args)
+        except Exception:  # noqa: BLE001 - arguments of an unexpected shape: the tool alone
+            summary = tool
+        rid = args.get("request_id")
+        return {
+            "tool": tool,
+            "request_id": rid if isinstance(rid, str | int) else None,
+            "summary": clean_reason(summary),
+            "allowed": d.allowed,
+            "by": d.by,
+            "rule": d.rule,
+            "wait_s": round(wait_s, 3),
+        }
 
     def _check(self, tool: str, args: dict, reason: str | None = None) -> Decision:
         if tool in self.read_only and tool not in VALUE_TOOLS:
-            return Decision(True)
+            return Decision(True, by="read-only")
         rid = args.get("request_id")
         if rid and (rid, _args_hash(tool, args)) in self.approved:
-            return Decision(True)  # idempotent retry of something already approved: Connect draws no new spend
+            # idempotent retry of something already approved: Connect draws no new spend
+            return Decision(True, by="approved-before")
         if self.mode == "deny":
-            return Decision(False, "broker: value calls disabled for this session (approval mode 'deny')")
+            return Decision(False, "broker: value calls disabled for this session (approval mode 'deny')", "mode-deny")
         if tool == "sign_message" and not self.caps.allow_sign_message:
-            return Decision(False, "broker: raw digest signing is off for this session")
+            return Decision(False, "broker: raw digest signing is off for this session", "signing-off")
         if tool not in VALUE_TOOLS and self.mode != "ask":
-            return Decision(False, f"broker: unknown tool '{tool}' is not allowed without asking")
+            return Decision(False, f"broker: unknown tool '{tool}' is not allowed without asking", "unknown-tool")
         if self.mode == "ask":
             summary = self._summary(tool, args, args.get("chain") or self.default_chain)
             if why := clean_reason(reason):
                 summary += f'\n  agent\'s note (unverified): "{why}"'  # its own line: never read as the prompt's
             answer = self.approver(summary) if self.approver else NO_APPROVER
             if isinstance(answer, str) and answer in UNANSWERED:  # nobody answered: not the same as a no
-                return Decision(False, UNANSWERED[answer])
+                return Decision(False, UNANSWERED[answer], answer)
             if isinstance(answer, str) or not answer:
-                return Decision(False, DECLINED)
+                return Decision(False, DECLINED, "declined")
         if rid:
             self.approved.add((rid, _args_hash(tool, args)))
             if self.on_record:
                 self.on_record()
-        return Decision(True)
+        return Decision(True, by="user" if self.mode == "ask" else "auto")
 
     def _summary(self, tool: str, args: dict, chain: str | None) -> str:
         """What the approval prompt shows: amounts in the token's own units and USD, and the session's caps."""
