@@ -518,8 +518,11 @@ def test_a_call_queued_behind_a_slow_send_is_not_sent_after_the_kill(route):
         t2.join()
         assert sent == ["A"] and out == {"A": "ok", "B": KILLED}
         assert "safe_transaction" in note and "request_id A" in note and "reuse that request_id" in note
-        b._sending = ("wallet_info", None)  # a call without a request id
+        b._sending = ("wallet_info", None, b._command)  # a call without a request id
         assert "check its outcome" in b.command_killed() and "request_id" not in b.command_killed()
+        b._sending = ("safe_transaction", "BG", b._command)  # an earlier command's backgrounded send, in flight
+        b.command_started()
+        assert b.command_killed() == ""  # not named in this command's note
     finally:
         b.stop()
 
@@ -603,6 +606,8 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
                 raise ConnectError("connect server unreachable: timed out")
             if rid == "NO":  # a protocol error: no tool ran
                 raise ConnectError("tools/call: bad arguments", code=-32602)
+            if rid == "CAP":  # Connect's grant refusal (a session cap), before the tool runs
+                raise ConnectError("tools/call: rule 'token-cap-usd'", code=-32001)
             if rid in ("INTERNAL", "SERVER"):  # an internal or server-defined error: the tool may have run first
                 raise ConnectError("tools/call: it broke", code=-32603 if rid == "INTERNAL" else -32000)
             return {"content": [], "structuredContent": {"tx_hash": "0x" + "1" * 64}}
@@ -627,7 +632,7 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
 
         tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "data": "0x"}
         b.command_started()
-        assert all(mcp(rid)["isError"] for rid in ("LOST", "NO", "INTERNAL", "SERVER"))
+        assert all(mcp(rid)["isError"] for rid in ("LOST", "NO", "CAP", "INTERNAL", "SERVER"))
         assert _req(base + "/safe-transaction", b.token, "POST", {**tx, "request_id": "R400"})[0] == 400
         assert _req(base + "/safe-transaction", b.token, "POST", {**tx, "request_id": "RJ"})[0] == 200
         mcp("A")
@@ -635,7 +640,8 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
         assert "which answered them: safe_transaction (request_id A, tx 0x" in note
         assert "outcome is unknown" in note and "request_id LOST)" in note and "request_id RJ)" in note
         assert "request_id INTERNAL)" in note and "request_id SERVER)" in note
-        assert "NO)" not in note and "R400" not in note
+        assert "NO)" not in note and "R400" not in note and "CAP" not in note
+        assert b.value_sends == 5  # LOST, INTERNAL, SERVER, RJ and A: what a turn's may_have_paid reads
         # answered after the next command started (a backgrounded `pearl`, a long send): not the new command's
         b._after_send = b.command_started
         mcp("BG")

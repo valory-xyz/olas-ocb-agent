@@ -38,9 +38,10 @@ def tx_hash_of(res) -> str | None:
     return tx if isinstance(tx, str) and tx else None
 
 
-# JSON-RPC protocol errors: parse error, invalid request, method (or tool) not found, invalid params. The call never
-# reached a tool, so nothing ran. Any other code (-32603 internal error, a server-defined one) may come after it ran.
-REFUSED_RPC_CODES = {-32700, -32600, -32601, -32602}
+# JSON-RPC protocol errors: parse error, invalid request, method (or tool) not found, invalid params; and Connect's
+# grant refusal (-32001, a session cap), answered before the tool runs. The call never reached a tool, so nothing
+# ran. Any other code (-32603 internal error, another server-defined one) may come after it ran.
+REFUSED_RPC_CODES = {-32700, -32600, -32601, -32602, -32001}
 
 
 # Connect's words for a broadcast that may have landed (SendUnknown, and the mech deposit's MechDepositUnknown): an
@@ -96,7 +97,8 @@ class Broker:
         self.token = secrets.token_urlsafe(24)
         self._lock = threading.Lock()  # one upstream MCP session; serialize calls on it
         self.epoch = 0  # bumped when the shell kills a command: its calls not yet sent are refused
-        self._sending = None  # (tool, request_id) of the MCP call being sent upstream, if any
+        self._sending = None  # (tool, request_id, command) of the call being sent upstream, if any
+        self.value_sends = 0  # value calls sent (answered, or outcome unknown) since the start: a turn's are new ones
         # the value calls sent upstream for the running command (tool, request_id, tx hash): named if it is killed,
         # and whether Connect answered (False: the send raised, its outcome is unknown)
         self._sent: list[tuple[str, object, object, bool]] = []
@@ -298,7 +300,7 @@ class Broker:
             with self._count_lock:
                 killed = self.epoch != epoch
                 if not killed:
-                    self._sending = (name, rid)
+                    self._sending = (name, rid, command)
             if killed:
                 return False, None
             res, ok, lost, tx = None, False, False, None
@@ -318,8 +320,9 @@ class Broker:
                 self._after_send()  # a test's hook: between the answer and the bookkeeping below
                 with self._count_lock:  # one step: the call is never in neither place for a kill to miss
                     self._sending = None
-                    # sent (answered, or its answer lost): named in the kill note, even if the kill came while it was
-                    # sent; only in its own command's list, not in one started since it arrived
+                    # sent (answered, or its outcome unknown): named in the kill note, even if the kill came while it
+                    # was sent; only in its own command's list, not in one started since it arrived
+                    self.value_sends += ok or lost
                     if (ok or lost) and self._command == command:
                         self._sent.append((name, rid, tx, ok))
             return True, res
@@ -339,6 +342,8 @@ class Broker:
         with self._count_lock:
             self.epoch += 1
             sending, sent, self._sent = self._sending, self._sent, []
+            if sending is not None and sending[2] != self._command:  # an earlier command's (backgrounded) call
+                sending = None
 
         def listed(calls) -> str:
             return "; ".join(
@@ -356,12 +361,12 @@ class Broker:
             )
         if lost := [c for c in sent if not c[3]]:
             notes.append(
-                "broker: the killed command sent these calls to Connect, but their outcome is unknown (the answer was "
-                "lost to a timeout or a broken connection, or Connect said the transaction may have been sent), so "
-                f"they may have run: {listed(lost)}. Check their outcomes before doing any of them again"
+                "broker: the killed command sent these calls to Connect, but their outcome is unknown (no answer, an "
+                "internal or server error, or Connect said the transaction may have been sent), so they may have "
+                f"run: {listed(lost)}. Check their outcomes before doing any of them again"
             )
         if sending is not None:
-            name, rid = sending
+            name, rid, _ = sending
             if rid is None:
                 notes.append(
                     f"broker: a {name} call was already sent to Connect when the command was killed; check its outcome"

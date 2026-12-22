@@ -186,6 +186,29 @@ def test_refusals_are_reported(connect_ws, mock, monkeypatch, tmp_path, capsys):
     out, _ = _json(capsys)
     assert [r["rule"] for r in out["broker_refusals"]] == [r["rule"] for r in out["policy_refusals"]]
     assert out["broker_refusals"][0]["tool"] == "safe_transaction" and "deny" in out["broker_refusals"][0]["rule"]
+    assert out["may_have_paid"] is False  # refused: nothing moved
+
+
+def test_a_turn_that_sent_a_value_call_may_have_paid_though_its_failed_model_call_never_left(
+    connect_ws, mock, monkeypatch, tmp_path, capsys
+):
+    """A turn that sent a value call, then failed on a model call that was never sent: `may_have_paid` is true, so a
+    wrapper doesn't rerun the task and repeat the transaction."""
+    pay = "```bash\npearl safe_transaction target=0x0000000000000000000000000000000000000001 value=1 chain=gnosis\n```"
+    mod, _, _ = _litellm(lambda msgs: pay)
+    answer = mod.completion
+
+    def completion(**kw):
+        if "<returncode>" in kw["messages"][-1]["content"]:  # after the send: the next model call never leaves
+            raise _LitellmError("APIConnectionError: connection refused")
+        return answer(**kw)
+
+    mod.completion = completion
+    monkeypatch.setitem(sys.modules, "litellm", mod)
+    assert cli.main([*_args(connect_ws, tmp_path, "--output", "json"), "-p", "pay"]) == 1
+    out, _ = _json(capsys)
+    assert [e for e in mock.s.ledger if e.get("kind") == "tx"]  # the transaction reached Connect
+    assert out["error"] == "provider" and out["model_calls"] == 1 and out["may_have_paid"] is True
 
 
 def test_model_error_still_prints_json(connect_ws, mock, monkeypatch, tmp_path, capsys):

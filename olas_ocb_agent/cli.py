@@ -487,6 +487,7 @@ class TurnRecorder:
     def __init__(self, rt, resumed: bool):
         self.broker_refusals: list[dict] = []
         self.tools_listed = 0
+        self.value_sends = rt.broker.value_sends if rt.broker is not None else 0  # before the turn
         # a new session logged its system prompt before the recorder was in place
         session = rt.agent.session
         logged = [] if resumed else session.events()
@@ -525,8 +526,10 @@ def turn_report(
 ) -> dict:
     """What --output json prints after a -p turn. Counts, tokens and cost are session totals (restored across
     --resume); `steps` is this turn's model calls. error: None, 'model' (a model budget or cap), 'provider',
-    'harness', 'timeout' (--turn-seconds) or 'terminated' (SIGTERM). may_have_paid: the failed call may have been
-    paid (false: nothing was sent, or nothing paid)."""
+    'harness', 'timeout' (--turn-seconds) or 'terminated' (SIGTERM). may_have_paid: the turn may have paid or moved
+    funds beyond its answered model calls: it sent a value call (answered, or its outcome unknown), or its failed
+    model call may have been paid (false: neither)."""
+    moved = rt.broker is not None and rt.broker.value_sends > rec.value_sends
     a = rt.agent
     last = a.messages[-1] if a.messages else {}
     done = not error and last.get("role") == "assistant"
@@ -537,7 +540,7 @@ def turn_report(
         "done": done,
         "error": error,
         "error_detail": detail,
-        "may_have_paid": paid,
+        "may_have_paid": paid or moved,
         "model_calls": a.n_calls,
         "steps": a.n_calls - calls_before,
         "prompt_tokens": a.prompt_tokens,
