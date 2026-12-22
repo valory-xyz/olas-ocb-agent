@@ -36,22 +36,25 @@ def test_find_mcp_config_reads_the_shim_env_first_and_passes_over_a_denied_confi
     monkeypatch.setenv(SHIM_ENV, str(shim))
     assert find_mcp_config() == ("http://broker/mcp/", "")  # from any cwd
     assert find_mcp_config(connect_ws)[1] == mock.token  # an explicit start walks from it
-    monkeypatch.setenv(SHIM_ENV, str(tmp_path / "gone.json"))  # named but missing: the walk, as before
-    with pytest.raises(FileNotFoundError):
+    monkeypatch.chdir(connect_ws)  # a cwd whose walk would find the workspace's own config
+    monkeypatch.setenv(SHIM_ENV, str(tmp_path / "gone.json"))  # named but missing: an error naming it, no walk
+    with pytest.raises(FileNotFoundError, match=r"OCB_MCP_CONFIG names .*gone\.json"):
         find_mcp_config()
     monkeypatch.delenv(SHIM_ENV)
-    # the sandbox denies the workspace root's config: is_file() raises EPERM there, and the walk goes on
+    # the sandbox denies the workspace root's config: stat() raises EPERM there, and the walk goes on (is_file()
+    # would swallow it on Python 3.14)
     inner = connect_ws / "ocb-agent" / "deep"
     inner.mkdir(parents=True)
     denied = connect_ws / ".mcp.json"
-    real_is_file = Path.is_file
+    real_stat = Path.stat
 
-    def is_file(p):
+    def stat(p, **kw):
         if p == denied:
             raise PermissionError(1, "Operation not permitted", str(p))
-        return real_is_file(p)
+        return real_stat(p, **kw)
 
-    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "is_file", lambda p: False)  # 3.14's is_file() on EPERM: never consulted
     monkeypatch.chdir(inner)
     with pytest.raises(FileNotFoundError, match="not readable here"):  # `pearl` (no start): passed over
         find_mcp_config()
@@ -568,6 +571,69 @@ def test_the_kill_note_lists_the_value_calls_the_command_already_sent():
     finally:
         b.stop()
     assert tx_hash_of("text") is None and tx_hash_of({"tx_hash": ""}) is None
+
+
+def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_own_command():
+    """A send that raised without Connect's refusal (a timeout, a reset, a body that isn't JSON) may have run: the
+    kill note names it as outcome unknown. A refusal (HTTP 4xx, a JSON-RPC error) or a token expired before the send
+    ran nothing and isn't listed. A call answered after the next command started is not that command's. A GET read
+    counts as a hold."""
+    import time
+
+    from olas_ocb_agent.broker import Broker, refused_by_connect
+    from olas_ocb_agent.policy import Policy
+
+    class Upstream:
+        mcp_url, token = "http://upstream/mcp/", "t"
+
+        def call_tool_raw(self, name, args):
+            rid = args.get("request_id")
+            if rid == "LOST":
+                raise ConnectError("connect server unreachable: timed out")
+            if rid == "NO":
+                raise ConnectError("tools/call: bad arguments")
+            return {"content": [], "structuredContent": {"tx_hash": "0x" + "1" * 64}}
+
+        def rest(self, method, path, body=None):
+            if method == "GET":
+                time.sleep(0.05)
+                return {"address": "0x1"}
+            if body["request_id"] == "R400":
+                raise ConnectError("HTTP 400: execution reverted")
+            raise ValueError("not JSON")  # Connect answered 200, its body didn't parse
+
+    b = Broker(Upstream(), Policy(mode="auto", default_chain="gnosis")).start()
+    try:
+        base = b.url.removesuffix("/mcp/")
+
+        def mcp(rid):
+            args = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "data": "0x", "request_id": rid}
+            body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+            body["params"] = {"name": "safe_transaction", "arguments": args}
+            return _req(b.url, b.token, "POST", body)[1]["result"]
+
+        tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "data": "0x"}
+        b.command_started()
+        assert mcp("LOST")["isError"] and mcp("NO")["isError"]
+        assert _req(base + "/safe-transaction", b.token, "POST", {**tx, "request_id": "R400"})[0] == 400
+        assert _req(base + "/safe-transaction", b.token, "POST", {**tx, "request_id": "RJ"})[0] == 200
+        mcp("A")
+        note = b.command_killed()
+        assert "which answered them: safe_transaction (request_id A, tx 0x" in note
+        assert "their answer was lost" in note and "request_id LOST)" in note and "request_id RJ)" in note
+        assert "NO)" not in note and "R400" not in note
+        # answered after the next command started (a backgrounded `pearl`, a long send): not the new command's
+        b._after_send = b.command_started
+        mcp("BG")
+        b._after_send = lambda: None
+        assert b.command_killed() == ""
+        held = b.held()
+        assert _req(base + "/wallet", b.token)[0] == 200
+        assert b.held() - held > 0.04 and not b.busy()
+    finally:
+        b.stop()
+    assert refused_by_connect(ConnectError("rule 'token-expired': the session token expired"))
+    assert not refused_by_connect(ConnectError("HTTP 502: bad gateway")) and not refused_by_connect(OSError())
 
 
 def test_the_timeout_observation_carries_the_brokers_note(tmp_path):

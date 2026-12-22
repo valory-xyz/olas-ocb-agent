@@ -7,9 +7,9 @@ mint). Stdlib only, so it runs inside any sandbox.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -48,7 +48,7 @@ def _entry(path: Path, server: str) -> tuple[str, str]:
 
 def find_mcp_config(start: str | os.PathLike | None = None, server: str = "pearl-connect") -> tuple[str, str]:
     """The (url, token) of the first .mcp.json from `start` upwards. Without a `start`, the file $OCB_MCP_CONFIG
-    names comes first (this session's shim, wherever the cwd is), then the walk from the cwd.
+    names is the config (this session's shim, wherever the cwd is; missing, an error), else the walk from the cwd.
 
     Same discovery as Connect's signer_client.py, so a shim .mcp.json in the agent's directory shadows the real one
     in the workspace root. Without a `start` (`pearl` in the sandbox), a config the sandbox closes (the workspace
@@ -56,15 +56,19 @@ def find_mcp_config(start: str | os.PathLike | None = None, server: str = "pearl
     config is an error: never a parent's, which could be another Connect with another token.
     """
     if start is None and (shim := os.environ.get(SHIM_ENV)):
-        with contextlib.suppress(FileNotFoundError):
+        try:  # set, it is the only config: never a walk to another one, with another token
             return _entry(Path(shim), server)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"${SHIM_ENV} names {shim}, which is not there (did the session end?)") from None
     here = Path(start or os.getcwd()).resolve()
     denied = []
     for candidate in [here, *here.parents]:
         path = candidate / ".mcp.json"
-        try:
-            if path.is_file():
+        try:  # stat, not is_file(): since Python 3.14 is_file() swallows a PermissionError
+            if stat.S_ISREG(path.stat().st_mode):
                 return _entry(path, server)
+        except FileNotFoundError:
+            continue
         except PermissionError:  # closed to this process (the sandbox): keep looking, in the sandbox only
             if start is not None:
                 raise

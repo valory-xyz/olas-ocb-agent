@@ -191,7 +191,8 @@ and the observation says so.
 - **`OCB_MCP_CONFIG`:** the path of this session's broker config; tools and skills should read it before walking up
   from the cwd. It is set in the agent's shell and in the `pearl` wrapper (`--shell-env` can't change it), so
   `pearl` finds the shim from any cwd, including one where the walk would meet the root `.mcp.json` the sandbox
-  denies. A directory the walk can't read is passed over. `CONNECT_PYTHON` is the agent's own Python unless already
+  denies. Set but missing, it is an error, never a walk that could meet another config. A directory the walk can't
+  read is passed over. `CONNECT_PYTHON` is the agent's own Python unless already
   set, for the skills' bootstrap.
 - **The `pearl` CLI** maps every MCP tool to a command (`pearl tools`, `pearl help <tool> [<tool> ...]`,
   `pearl <tool> '{json}'` or `key=value`). Tool descriptions come live from Connect, so new tools appear without a
@@ -328,13 +329,15 @@ The policy sits in front of Connect's checks, never instead of them.
   needs caps off. The value-call count of earlier releases is gone: the per-session caps bound the total. The USD
   flags of earlier releases take `inf` only (no cap, with a warning).
   Approved `request_id`s are saved the moment they are approved, so `--resume` doesn't ask again.
-- **One deadline per broker call**: an `ask` approval is refused (`approval-timeout`) 10 minutes after the
-  call arrives. The time the broker holds a command's calls (an approval, an upstream send) is added to that
-  command's deadline, up to that 10-minute cap: the clock pauses, it never restarts. Every request the broker
-  handles counts as a hold, reads included; the hard cap bounds the total. So the agent never sees a
+- **One deadline per broker call**: an `ask` approval is refused (`approval-timeout`) 10 minutes after its
+  prompt is shown; a call queued behind another prompt isn't timed until its own prompt comes up. The time the
+  broker holds a command's calls (an approval, an upstream send) is added to that command's deadline, up to a
+  10-minute cap: the clock pauses, it never restarts. Every request the broker handles counts as a hold, `GET`
+  reads (`/wallet`) included; the hard cap bounds the total. So the agent never sees a
   timeout for a call that is then sent, and the command's own work after it keeps the rest of its budget. A killed
   command's pending calls are refused, and the kill note lists the value calls it already sent (tool, request_id,
-  tx hash) and the one being sent at the kill.
+  tx hash), those whose answer was lost (a timeout, a reset: they may have run) and the one being sent at the kill.
+  A call is listed only under the command it arrived under, not one started since (a backgrounded `pearl`).
 - **Every decision is logged:** each policy decision on a call (read-only passes aside) is an `approval` event in
   the session JSONL: tool, request_id, a short summary in base units, `allowed`, `by` (`user`, `auto`,
   `approved-before` or the refusal's rule), `rule` and `wait_s`. Never tokens, nor the agent's note.
