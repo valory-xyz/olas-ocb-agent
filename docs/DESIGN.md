@@ -98,8 +98,9 @@ and the observation says so.
 | Long sessions | one measure, the request's serialized bytes. A command's output is cut once, on arrival, to its head and tail, with the full output saved under `.ocb-agent/outputs/` and its path in the note. The fixed parts (system prompt, first task, latest summary, latest user message) are budgeted first and never cut: a system prompt that leaves too little room fails before any paid call, and a user message too big to fit is refused, not cut. Over budget, the oldest outputs (never the newest 2) become stubs that keep the returncode and up to 4 addresses or hashes, down to half the budget; only if that isn't enough does the model summarise the older messages (in at most 8,000 bytes), keeping a tail of half the free budget. The summary request is kept to the target; a model with a bounded reply (`connect:`: the chat mech's 4,096 tokens, reasoning included) keeps it to half the target (45,000 bytes), its `summary_input_share`, so it has room to answer. The oldest command outputs it covers become stubs first, then its messages are cut to their head and tail. A failed summary (an error, or a reply with no summary in it: empty, blank or `None`) leaves the masked history and isn't retried for 3 model calls; meanwhile older replies (never the newest 2) are cut to their head and tail. Observations are tagged when logged, never recognised by their text | sessions outlive a context window; masking is free and rare, a summary paid and rarer |
 | Resume | an append-only JSONL session (messages, masks, compactions, cwd, the model's spend, the approved request ids, the model calls and tokens counted) in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/` (default `~/.local/state`), outside the agent's directory and denied to the sandbox (read and write, every workspace's sessions); without a sandbox (only with an explicit `--sandbox none`) this protection doesn't hold; `--resume last` replays it. The session caps live on Connect's session token, which is never saved: a resumed process mints a new one, and its caps start over | a crash or restart must not reset the model budget or lose the work, and the agent must not edit its own ledger or history |
 | Streaming | `on_token`, `on_action` and `on_observation` callbacks | the CLI prints them; Pearl's UI would render them |
-| Limits | steps per turn, cost per session, a model budget in USD | runaway loops and runaway spend |
-| Context | Connect's brief (`AGENTS.md`), a skills index (name, description, path; read on demand), the harness rules | the model learns Connect from Connect's own docs, without loading every skill |
+| Limits | steps per turn, cost per session, a model budget in USD. The turn's last allowed model call is told it is the last and asked to reply without a command (what it found, what is left); a command it sends anyway is shown, not run. No countdown before it | runaway loops and runaway spend; a turn that hits the limit still ends with an answer |
+| Context | Connect's brief (`AGENTS.md`), a skills index (name, description, path; read on demand), the harness rules, and one line with the agent Safe and its actionable chains from the `GET /wallet` read at start (no balances) | the model learns Connect from Connect's own docs, without loading every skill |
+| One session per agent directory | a lock (flock) in `$XDG_STATE_HOME/olas-ocb-agent/locks/`, named by the agent directory's sha256 and denied to the sandbox; a second session refuses to start, naming `--agent-subdir`. At exit the shim is removed if it is still this session's | two sessions would share one shim: one's `pearl` calls would go through the other's broker, token, caps and approvals |
 
 ## Models (`model.py`)
 
@@ -187,7 +188,12 @@ and the observation says so.
 - **A shim `.mcp.json`.** The agent works in `<ws>/ocb-agent/` (the bench's `agent/` in OnchainBench trials), whose
   `.mcp.json` points at the broker with a broker-only token. `signer_client.py` walks up from the cwd to the first
   `.mcp.json`, so Connect's scripts and skills work unchanged and find the shim first.
-- **The `pearl` CLI** maps every MCP tool to a command (`pearl tools`, `pearl help <tool>`,
+- **`OCB_MCP_CONFIG`:** the path of this session's broker config; tools and skills should read it before walking up
+  from the cwd. It is set in the agent's shell and in the `pearl` wrapper (`--shell-env` can't change it), so
+  `pearl` finds the shim from any cwd, including one where the walk would meet the root `.mcp.json` the sandbox
+  denies. A directory the walk can't read is passed over. `CONNECT_PYTHON` is the agent's own Python unless already
+  set, for the skills' bootstrap.
+- **The `pearl` CLI** maps every MCP tool to a command (`pearl tools`, `pearl help <tool> [<tool> ...]`,
   `pearl <tool> '{json}'` or `key=value`). Tool descriptions come live from Connect, so new tools appear without a
   release. It accepts `--key=value` and refuses keys that aren't in the tool's schema, with a did-you-mean hint,
   because models write CLI flags and Connect silently ignores unknown parameters.
@@ -321,8 +327,14 @@ The policy sits in front of Connect's checks, never instead of them.
   flags of earlier releases take `inf` only (no cap, with a warning).
   Approved `request_id`s are saved the moment they are approved, so `--resume` doesn't ask again.
 - **One deadline per broker call**: an `ask` approval is refused (`approval-timeout`) 10 minutes after the
-  call arrives; meanwhile the shell command doesn't time out, so the agent never sees a timeout for a call that is
-  then sent. A killed command's pending calls are refused.
+  call arrives. The time the broker holds a command's calls (an approval, an upstream send) is added to that
+  command's deadline, up to that 10-minute cap: the clock pauses, it never restarts. So the agent never sees a
+  timeout for a call that is then sent, and the command's own work after it keeps the rest of its budget. A killed
+  command's pending calls are refused, and the kill note lists the value calls it already sent (tool, request_id,
+  tx hash) and the one being sent at the kill.
+- **Every decision is logged:** each policy decision on a call (read-only passes aside) is an `approval` event in
+  the session JSONL: tool, request_id, a short summary in base units, `allowed`, `by` (`user`, `auto`,
+  `approved-before` or the refusal's rule), `rule` and `wait_s`. Never tokens, nor the agent's note.
 - **Retries** with an already-approved `request_id` and identical arguments pass without a new prompt or spend,
   matching Connect's idempotency; the same id with different arguments is a new call.
 - **Refusals name their rule,** and the prompt tells the agent not to work around one (for example by switching
