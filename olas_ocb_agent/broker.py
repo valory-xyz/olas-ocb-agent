@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import secrets
 import threading
 import time
@@ -37,16 +38,34 @@ def tx_hash_of(res) -> str | None:
     return tx if isinstance(tx, str) and tx else None
 
 
-# JSON-RPC protocol errors: parse error, invalid request, method (or tool) not found, invalid params. The call never
-# reached a tool, so nothing ran. Any other code (-32603 internal error, a server-defined one) may come after it ran.
-REFUSED_RPC_CODES = {-32700, -32600, -32601, -32602}
+# JSON-RPC protocol errors: parse error, invalid request, method (or tool) not found, invalid params; and Connect's
+# grant refusal (-32001, a session cap), answered before the tool runs. The call never reached a tool, so nothing
+# ran. Any other code (-32603 internal error, another server-defined one) may come after it ran.
+REFUSED_RPC_CODES = {-32700, -32600, -32601, -32602, -32001}
+
+
+# Connect's words for a broadcast that may have landed (SendUnknown, and the mech deposit's MechDepositUnknown): an
+# error answer (HTTP 400 over REST, isError over MCP) whose outcome is unknown, not a refusal.
+SEND_UNKNOWN_WORDS = ("the transaction may have been sent", "was broadcast and may have landed")
+TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
+
+
+def send_unknown(text) -> bool:
+    """Whether Connect's error answer says the call's transaction may have been sent."""
+    return isinstance(text, str) and any(w in text for w in SEND_UNKNOWN_WORDS)
+
+
+def hash_in(text: str) -> str | None:
+    """The first tx hash an error text names, if any."""
+    m = TX_HASH.search(text)
+    return m.group(0) if m else None
 
 
 def refused_by_connect(e: BaseException) -> bool:
     """Whether a send that raised was refused (an HTTP 4xx, a JSON-RPC protocol error) or never left (the token
     expired): nothing ran. Anything else (a timeout, a reset, a 5xx, a body that isn't JSON, any other JSON-RPC
-    error) may have run."""
-    if not isinstance(e, ConnectError):
+    error, an error saying the transaction may have been sent) may have run."""
+    if not isinstance(e, ConnectError) or send_unknown(str(e)):
         return False
     return e.code in REFUSED_RPC_CODES or str(e).startswith(("HTTP 4", "rule 'token-expired'"))
 
@@ -78,7 +97,8 @@ class Broker:
         self.token = secrets.token_urlsafe(24)
         self._lock = threading.Lock()  # one upstream MCP session; serialize calls on it
         self.epoch = 0  # bumped when the shell kills a command: its calls not yet sent are refused
-        self._sending = None  # (tool, request_id) of the MCP call being sent upstream, if any
+        self._sending = None  # (tool, request_id, command) of the call being sent upstream, if any
+        self.value_sends = 0  # value calls sent (answered, or outcome unknown) since the start: a turn's are new ones
         # the value calls sent upstream for the running command (tool, request_id, tx hash): named if it is killed,
         # and whether Connect answered (False: the send raised, its outcome is unknown)
         self._sent: list[tuple[str, object, object, bool]] = []
@@ -272,7 +292,7 @@ class Broker:
         """Send a value call upstream (MCP or REST): (True, call()) under the upstream lock, or (False, None) if the
         command that made it was killed since it arrived. The kill is checked here, right before the send: the call
         may have waited on an approval or a slow call ahead of it. While the call is being sent, a kill reports it
-        (command_killed); once sent, a value call Connect didn't refuse (or whose answer was lost) is kept for the
+        (command_killed); once sent, a value call Connect didn't refuse (or whose outcome is unknown) is kept for the
         kill note of the command it arrived under."""
         epoch, command = ticket
         rid = args.get("request_id") if isinstance(args, dict) else None
@@ -280,24 +300,31 @@ class Broker:
             with self._count_lock:
                 killed = self.epoch != epoch
                 if not killed:
-                    self._sending = (name, rid)
+                    self._sending = (name, rid, command)
             if killed:
                 return False, None
-            res, ok, lost = None, False, False
+            res, ok, lost, tx = None, False, False, None
             try:
                 res = call()
-                ok = name in VALUE_TOOLS and not (isinstance(res, dict) and res.get("isError"))
+                failed = isinstance(res, dict) and res.get("isError")
+                ok = name in VALUE_TOOLS and not failed
+                if ok:
+                    tx = tx_hash_of(res)
+                elif failed and name in VALUE_TOOLS and send_unknown(text := decode_tool_result(res)):
+                    lost, tx = True, hash_in(text)  # Connect's answer: the transaction may have been sent
             except BaseException as e:
                 lost = name in VALUE_TOOLS and not refused_by_connect(e)  # it may have run: its outcome is unknown
+                tx = hash_in(str(e)) if lost else None
                 raise
             finally:
                 self._after_send()  # a test's hook: between the answer and the bookkeeping below
                 with self._count_lock:  # one step: the call is never in neither place for a kill to miss
                     self._sending = None
-                    # sent (answered, or its answer lost): named in the kill note, even if the kill came while it was
-                    # sent; only in its own command's list, not in one started since it arrived
+                    # sent (answered, or its outcome unknown): named in the kill note, even if the kill came while it
+                    # was sent; only in its own command's list, not in one started since it arrived
+                    self.value_sends += ok or lost
                     if (ok or lost) and self._command == command:
-                        self._sent.append((name, rid, tx_hash_of(res) if ok else None, ok))
+                        self._sent.append((name, rid, tx, ok))
             return True, res
 
     def _after_send(self) -> None:
@@ -315,6 +342,8 @@ class Broker:
         with self._count_lock:
             self.epoch += 1
             sending, sent, self._sent = self._sending, self._sent, []
+            if sending is not None and sending[2] != self._command:  # an earlier command's (backgrounded) call
+                sending = None
 
         def listed(calls) -> str:
             return "; ".join(
@@ -332,12 +361,12 @@ class Broker:
             )
         if lost := [c for c in sent if not c[3]]:
             notes.append(
-                "broker: the killed command sent these calls to Connect, but their answer was lost (a timeout or a "
-                f"broken connection), so they may have run: {listed(lost)}. Check their outcomes before doing any of "
-                "them again"
+                "broker: the killed command sent these calls to Connect, but their outcome is unknown (no answer, an "
+                "internal or server error, or Connect said the transaction may have been sent), so they may have "
+                f"run: {listed(lost)}. Check their outcomes before doing any of them again"
             )
         if sending is not None:
-            name, rid = sending
+            name, rid, _ = sending
             if rid is None:
                 notes.append(
                     f"broker: a {name} call was already sent to Connect when the command was killed; check its outcome"

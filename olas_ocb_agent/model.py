@@ -611,13 +611,18 @@ class LitellmModel:
             kwargs.pop("stop")  # some providers reject stop sequences
             resp = self._completion(litellm, messages, kwargs)
         chunks, parts = [], []
-        for ch in resp:
-            chunks.append(ch)
-            delta = ch.choices[0].delta.content if ch.choices else None
-            if delta:
-                parts.append(delta)
-                if on_token:
-                    on_token(delta)
+        try:
+            for ch in resp:
+                chunks.append(ch)
+                delta = ch.choices[0].delta.content if ch.choices else None
+                if delta:
+                    parts.append(delta)
+                    if on_token:
+                        on_token(delta)
+        except BaseException as e:
+            if chunks:  # the stream had started: the provider may bill the partial reply, its cost is unknown
+                with_cost(e, 0.0).model_cost_source = "unknown"
+            raise
         text = "".join(parts)
         full = litellm.stream_chunk_builder(chunks, messages=messages)
         cost, source = billed_cost(chunks), "billed"
