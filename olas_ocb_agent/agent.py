@@ -512,10 +512,14 @@ class Agent:
             self._fit(ui)
             if self.cost >= self.config.cost_limit:  # checked before each model call: no call starts past the limit
                 return self._stop(COST_LIMIT.format(limit=self.config.cost_limit, cost=self.cost), ui)
-            if last:  # the model answers on its last call, rather than the turn ending on a command's output
-                self._add({"role": "user", "content": LAST_STEP})
+            # the model answers on its last call, rather than the turn ending on a command's output. The note joins
+            # the history only once the call answered: a failed call (Connect unavailable, a provider error) leaves
+            # no stale "last call" behind for the next turn
+            note = [{"role": "user", "content": LAST_STEP}] if last else []
             self._check_send()
-            reply, timing = self._query(self.messages, on_token=ui.on_token, ui=ui)
+            reply, timing = self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
+            for m in note:
+                self._add(m)
             self._count(reply)
             self._save_state()  # the call's spend, before anything else can fail
             text = reply["content"] or ""

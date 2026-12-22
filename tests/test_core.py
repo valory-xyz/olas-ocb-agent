@@ -1156,7 +1156,8 @@ def test_the_prompt_names_the_agent_safe_and_its_actionable_chains(connect_ws, m
         assert f"Your agent Safe: {SAFE} on gnosis" in system and "balance" not in wallet_line(
             mock.rest_wallet()["chains"]
         )
-        assert "without `--payload`" in system  # a preflight with no payload id
+        # every permitted preflight prints a payload id now (a local one when Connect issues none): no other path
+        assert "without `--payload`" not in system and "--payload <payload_id>" in system
     finally:
         rt.close()
     chains = {

@@ -23,7 +23,7 @@ from collections.abc import Callable
 
 from . import __version__
 from .caps import explain
-from .connect_client import ConnectClient, expired
+from .connect_client import NO_REDIRECTS, ConnectClient, expired
 
 
 class ModelError(RuntimeError):
@@ -32,6 +32,10 @@ class ModelError(RuntimeError):
 
 class ContextTooLarge(ModelError):
     """A request, or a message, that doesn't fit the model's context: refused before it is sent (nothing paid)."""
+
+
+class ConnectUnavailable(ModelError):
+    """Connect itself failed: unreachable, gone or restarted, or no answer after the retries (a provider failure)."""
 
 
 def boot_id(headers) -> str | None:
@@ -54,7 +58,7 @@ def probe_connect(base_url: str, token: str, timeout: float = 30.0, sleep=time.s
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
     for attempt in range(2):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - Connect's own URL
+            with NO_REDIRECTS.open(req, timeout=timeout) as resp:  # nosec B310 - Connect's own URL
                 return boot_id(resp.headers)
         except urllib.error.HTTPError as e:
             if e.code >= 500 and not attempt:
@@ -167,16 +171,6 @@ UNPAID_KINDS = (NOT_CHARGED, "invalid_request_error", "authentication_error", "p
 # the failures that prove an attempt never reached Connect: the connection was refused, or the host name didn't
 # resolve. urllib raises both (as a URLError's reason) before a byte of the request is written.
 NEVER_SENT = (ConnectionRefusedError, socket.gaierror)
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A 3xx stays an error status: urllib would resend the POST as a GET, with the bearer token, to any host."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-NO_REDIRECTS = urllib.request.build_opener(_NoRedirect)
 
 
 def never_sent(e: BaseException | None) -> bool:
@@ -402,45 +396,51 @@ class ConnectModel:
 
         for attempt in range(CONNECT_RETRIES + 1):
             try:
-                headers, raw = self._send(req)
-                answer = _json_object(raw)  # a body that isn't one: no usable answer, and it may have been paid
-                return answer, restarted(headers)
-            except Exception as e:
-                answered = isinstance(e, urllib.error.HTTPError)  # an HTTP error status: Connect's answer, or a proxy's
-                if restarted(e.headers if answered else None):
-                    raise self._maybe_paid(e, " (Connect restarted after an attempt that may have reached it)") from e
-                refusal = ConnectRefusal.of(e)
-                status = e.code if answered and refusal is None else None
-                if status is not None and 400 <= status < 500 and status not in MAYBE_PAID_4XX:
-                    why = NO_CHAT_ENDPOINT if status in (404, 405) else "no answer of Connect's chat endpoint"
-                    if pending:  # an earlier attempt may have been paid all the same
-                        raise self._maybe_paid(e, f" (HTTP {status}: {why})") from e
-                    raise ModelError(f"Connect's model call failed: HTTP {status}: {why}; nothing was paid") from e
-                if refusal is None:  # no Connect answer: a dropped connection, a timeout, a cut body, a proxy's 500
-                    if never_sent(e) and not pending:
-                        raise ModelError(f"Connect isn't reachable ({e}): nothing was sent, nothing paid") from e
-                    if never_sent(e):  # refused after an attempt that may have reached it: Connect went away
-                        went = " (Connect went away after an attempt that may have reached it)"
-                        raise self._maybe_paid(e, went) from e
-                    pending = True
-                    if attempt == CONNECT_RETRIES:
-                        raise self._maybe_paid(e, f" after {attempt} retries under its Idempotency-Key") from e
-                else:
-                    refusal.after_in_flight = pending
-                    pending = pending or refusal.code == "request-in-flight"
-                    if attempt == CONNECT_RETRIES or not refusal.retryable():
-                        if not refusal.counts_unknown():
-                            raise refusal.error() from e
-                        priced = self._price_charge(refusal)
-                        if priced is not None:
-                            refusal.priced, refusal.counted = True, f"counted at its price, ${priced:.4f}"
-                            err = with_cost(refusal.error(), priced)
-                            err.model_cost_source = "priced"
-                            raise err from e
-                        amount, refusal.counted = self._count_unknown()
-                        raise with_cost(refusal.error(), amount) from e
-            except BaseException as e:  # Ctrl-C while Connect works: it still pays the mech after the client hangs up
-                e.model_cost = self._count_unknown()[0]
+                try:
+                    headers, raw = self._send(req)
+                    answer = _json_object(raw)  # a body that isn't one: no usable answer, and it may have been paid
+                    return answer, restarted(headers)
+                except Exception as e:
+                    answered = isinstance(e, urllib.error.HTTPError)  # an error status: Connect's answer, or a proxy's
+                    if restarted(e.headers if answered else None):
+                        went = " (Connect restarted after an attempt that may have reached it)"
+                        raise self._maybe_paid(e, went, ConnectUnavailable) from e
+                    refusal = ConnectRefusal.of(e)
+                    status = e.code if answered and refusal is None else None
+                    if status is not None and 400 <= status < 500 and status not in MAYBE_PAID_4XX:
+                        why = NO_CHAT_ENDPOINT if status in (404, 405) else "no answer of Connect's chat endpoint"
+                        if pending:  # an earlier attempt may have been paid all the same
+                            raise self._maybe_paid(e, f" (HTTP {status}: {why})") from e
+                        raise ModelError(f"Connect's model call failed: HTTP {status}: {why}; nothing was paid") from e
+                    if refusal is None:  # no Connect answer: a dropped connection, a timeout, a cut body, a proxy's 500
+                        if never_sent(e) and not pending:
+                            why = f"Connect isn't reachable ({e}): nothing was sent, nothing paid"
+                            raise ConnectUnavailable(why) from e
+                        if never_sent(e):  # refused after an attempt that may have reached it: Connect went away
+                            went = " (Connect went away after an attempt that may have reached it)"
+                            raise self._maybe_paid(e, went, ConnectUnavailable) from e
+                        pending = True
+                        if attempt == CONNECT_RETRIES:
+                            went = f" after {attempt} retries under its Idempotency-Key"
+                            raise self._maybe_paid(e, went, ConnectUnavailable) from e
+                    else:
+                        refusal.after_in_flight = pending
+                        pending = pending or refusal.code == "request-in-flight"
+                        if attempt == CONNECT_RETRIES or not refusal.retryable():
+                            if not refusal.counts_unknown():
+                                raise refusal.error() from e
+                            priced = self._price_charge(refusal)
+                            if priced is not None:
+                                refusal.priced, refusal.counted = True, f"counted at its price, ${priced:.4f}"
+                                err = with_cost(refusal.error(), priced)
+                                err.model_cost_source = "priced"
+                                raise err from e
+                            amount, refusal.counted = self._count_unknown()
+                            raise with_cost(refusal.error(), amount) from e
+            except Exception:
+                raise
+            except BaseException as e:  # Ctrl-C while Connect works, or while its error answer is read or priced:
+                e.model_cost = self._count_unknown()[0]  # it still pays the mech after the client hangs up
                 raise
             try:
                 self.sleep(CONNECT_BACKOFF_S * 2**attempt)
@@ -467,11 +467,11 @@ class ConnectModel:
             self.spent += priced
         return priced
 
-    def _maybe_paid(self, e: BaseException, when: str = "") -> ModelError:
+    def _maybe_paid(self, e: BaseException, when: str = "", kind: type[ModelError] = ModelError) -> ModelError:
         """A Connect call that failed without proof that nothing was paid: counted as unknown, not resent."""
         amount, counted = self._count_unknown()
         return with_cost(
-            ModelError(
+            kind(
                 f"Connect's model call failed{when}: {type(e).__name__}: {e} (it may have been paid for: not resent; "
                 f"its cost is unknown, {counted})"
             ),
@@ -516,7 +516,11 @@ class ConnectModel:
         if self.budget is not None and self.spent >= self.budget:
             raise ModelError(f"model budget exhausted (${self.spent:.4f} of ${self.budget:.4f} spent)")
         answer, restarted = self._completion(messages)
-        cost, source = self._cost(answer, restarted)  # counted first: nothing below may lose a paid call's charge
+        try:
+            cost, source = self._cost(answer, restarted)  # counted first: nothing below may lose a paid call's charge
+        except BaseException as e:  # Ctrl-C while it is priced: the call was paid all the same
+            e.model_cost = self._count_unknown()[0]
+            raise
         try:
             content = _content(answer)
             if not content.strip():  # paid, and no reply: an error, never an empty reply (or an empty summary)

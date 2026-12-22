@@ -113,6 +113,16 @@ def test_the_last_allowed_call_answers_instead_of_running_a_command(tmp_path):
     # the cost limit stops the turn before its last call: no last-step note is left behind either
     capped = Agent(model=model([]), shell=sh, system_prompt="s", config=AgentConfig(step_limit=1, cost_limit=0.0))
     assert "cost limit" in capped.send("go") and capped.messages[-1]["content"] == "go"
+    # Connect unavailable on the last call: the error goes up, and no stale last-step note stays in the history
+    from olas_ocb_agent.model import ConnectUnavailable
+
+    def down(messages):
+        raise ConnectUnavailable("Connect is unavailable")
+
+    failing = Agent(model=ScriptedModel(down), shell=sh, system_prompt="s", config=AgentConfig(step_limit=1))
+    with pytest.raises(ConnectUnavailable):
+        failing.send("go")
+    assert all(m["content"] != LAST_STEP for m in failing.messages)
     sh.close()
 
 

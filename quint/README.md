@@ -9,7 +9,7 @@ now live in Connect, on a scoped session token the harness mints at start, so th
 approval, deadline and step-limit parts still describe the shipped broker.
 
 The agent no longer has the facilitator backend or `MarketplaceGate`: every model call is a mech request through
-Connect, so the shipped design is the `one_payer` module. The gate's modules and findings (F5, A1) are kept as a
+Connect, which is what the `one_payer` module models. The gate's modules and findings (F5, A1) are kept as a
 record of that design.
 
 ## How to run
@@ -30,7 +30,7 @@ quint run quint/ocb_agent.qnt --main=save_after_command --invariant=inv1_caps --
 | Module | What it is | Expected |
 |---|---|---|
 | `main` | the shipped design, after the fixes below, plus assumption A1 | all invariants hold; every witness reachable |
-| `one_payer` | the target design: every request, model calls included, paid through Connect's own nonce allocator; no facilitator, no gate | all invariants hold |
+| `one_payer` | the shipped payment design: every request, model calls included, paid through Connect's own nonce allocator; no facilitator, no gate | all invariants hold |
 | `save_after_command` | **finding F1:** spend saved only after each command and model reply (earlier code) | `inv1_caps` violated |
 | `kill_keeps_calls` | **finding F2:** a killed command's waiting broker calls stay and can be approved and sent (earlier code) | `inv6_noLateSend` violated |
 | `kill_misses_queued` | **finding F4:** a call queued behind a slow send, past the kill check, is sent after the kill (earlier code) | `inv6_noLateSend` violated |
@@ -49,7 +49,8 @@ quint run quint/ocb_agent.qnt --main=save_after_command --invariant=inv1_caps --
 
 ## What is modelled
 
-- **Policy** (`olas_ocb_agent/policy.py`): modes ask/auto/deny; caps on native USD, mech USD and value calls; `priority_mech`
+- **Policy** (`olas_ocb_agent/policy.py`): modes ask/auto/deny; caps on native USD, mech USD and value calls (the
+  broker's caps of earlier releases: they are Connect's now, see above); `priority_mech`
   required; the mech's own asset prices `max_payment`; read-only tools from Connect's flags, never a value tool;
   approved `(request id, args)` retries. Connect pays at most once per request id, and never above `max_payment`.
   Real money leaving the safe is tracked apart from the counters.

@@ -156,7 +156,7 @@ def make_model(
 
 
 def check_spec(spec) -> None:
-    """Refuse a model spec that can't run: an unknown kind (a mech: model among them), a bad litellm option, a
+    """Refuse a model spec that can't run: an unknown kind, a bad litellm option, a
     connect: model other than the chat mech's or with options, or litellm not installed for a litellm: model.
     build() runs it before anything is minted (Connect can't revoke a token). A connect: model needs no extra."""
     if not isinstance(spec, str):
@@ -274,11 +274,9 @@ def build(
                         f"no chat mech on {policy.default_chain}; pass --model connect:chat@<address>{why}"
                     )
                 model = f"connect:chat@{CHAT_MECHS[policy.default_chain]}"
-            # a resumed model spend in another unit (an older mech: model's base units) stops the start before the mint
+            # a resumed model spend in another unit stops the start before the mint
             check_spend_unit(saved, spend_unit(kind))
-            # read-only tools as Connect flags them (MCP readOnlyHint); best effort: without its list, every call asks
-            with contextlib.suppress(Exception):
-                policy.read_only = read_only_from(setup.list_tools())
+            policy.read_only = read_only_tools(setup)
             if kind == "connect":  # Connect's boot id, and a Connect without the chat endpoint stops the start here
                 try:
                     boot = probe_connect(setup.base_url, root)
@@ -416,7 +414,7 @@ class SpendLedger:
         if not hasattr(self.model, "spent"):  # a litellm: model: an earlier model's spend, kept for a later resume
             return out | self.carried
         out.update({f"model_{k}": getattr(self.model, k) for k in self.MODEL})
-        # its unit, so --resume never reads an older mech: model's base units as USD; Connect bills it in USD
+        # its unit (Connect bills in USD), so --resume never reads a spend in another unit as USD
         out["model_unit"], out["model_usd"] = USD, self.model.spent
         return out
 
@@ -441,7 +439,7 @@ def connect_pricer(policy: Policy):
     return price
 
 
-# what a connect: model's saved `model_spent` counts; and an older mech: model's (base units of its payment asset)
+# what a connect: model's saved `model_spent` counts; and an older session's spend saved without a unit
 USD, BASE_UNITS = "USD", "base units"
 
 
@@ -450,10 +448,27 @@ def spend_unit(kind: str) -> str | None:
     return USD if kind == "connect" else None
 
 
+def read_only_tools(setup: ConnectClient, sleep=time.sleep) -> set:
+    """The tools Connect flags read-only (MCP readOnlyHint). Tried twice; if Connect's tool list still fails, none
+    is (fail closed: every call needs approval, or is refused without a user), and stderr says why."""
+    for attempt in range(2):
+        try:
+            return read_only_from(setup.list_tools())
+        except Exception as e:  # noqa: BLE001 - any failure: fail closed, and say so
+            if attempt:
+                print(
+                    f"ocb-agent: warning: Connect's tool list failed ({type(e).__name__}: {e}), so no tool counts as "
+                    "read-only this session: every call needs approval (refused under --approval auto or deny)",
+                    file=sys.stderr,
+                )
+            else:
+                sleep(1.0)
+    return set()
+
+
 def check_spend_unit(state: dict, unit: str | None) -> None:
-    """Refuse to resume a session whose saved model spend is in another unit than this model counts: a session an
-    older mech: model ran saved base units of its payment asset (with no unit, before units were recorded). Nothing
-    spent, or a model that counts no spend, is never refused."""
+    """Refuse to resume a session whose saved model spend is in another unit than this model counts (a spend saved
+    without a unit counts as base units). Nothing spent, or a model that counts no spend, is never refused."""
     if unit is None or not state.get("model_spent"):
         return
     saved = state.get("model_unit") or BASE_UNITS

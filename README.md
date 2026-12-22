@@ -66,11 +66,12 @@ one-line warning when bubblewrap (`bwrap`) is missing, and still installs.
 ### The `pearl` command
 
 The package also installs `pearl`, the agent's command for Connect's tools (`pearl tools`, `pearl <tool> ...`).
-A permitted `pearl preflight_transaction` prints Connect's payload id, and `pearl safe_transaction <the same
-arguments> --payload <id>` sends exactly the call it checked, with the id. `pearl` itself refuses an id no preflight
-of the session printed and arguments that differ from the checked call; Connect, where its `payload_ids` switch is
-on, also refuses before signing a send that differs. It has nothing to do with the unrelated `pearl` package on PyPI. If another tool's `pearl` already sits in uv's bin
-directory, the install stops: install.sh's one error line names the file and says what to do. Uninstall the tool
+A permitted `pearl preflight_transaction` prints a payload id (Connect's, or a local one when Connect issues none), and
+`pearl safe_transaction <the same arguments> --payload <id>` sends exactly the call it checked. `pearl` itself refuses
+an id no preflight of the session printed and a chain, target, value, data or operation that differs from the checked
+call; Connect, where its `payload_ids` switch is on, also refuses before signing a send that differs. It has nothing
+to do with the unrelated `pearl` package on PyPI. If another tool's `pearl` already sits in uv's bin directory, the
+install stops: install.sh's one error line names the file and says what to do. Uninstall the tool
 that owns it (`uv tool uninstall <its package>`) or remove the file, then rerun.
 
 ## Quick start
@@ -138,7 +139,7 @@ ocb-agent --version
   (`token-cap-per-session`, `token-mech-session-cap`, ...). Caps are per token, in base units, per transaction and per
   session:
   - `--max-native-per-session WEI` and `--max-native-per-tx WEI`. Connect's `native` cap is **one figure shared by
-    every chain's coin**. The default, `auto`, is $0.10 at the priciest native coin of any chain (about 0.00003 xDAI),
+    every chain's coin**. The default, `auto`, is $0.10 at the priciest native coin of any chain (about 0.00003 ETH),
     so it is never looser than $0.10 anywhere, even if a pricier chain becomes actionable. A Gnosis-only session can
     raise it (e.g. `--max-native-per-session 1e17` for 0.1 xDAI);
   - `--max-token-per-session TOKEN=UNITS` and `--max-token-per-tx TOKEN=UNITS` (repeatable). **ERC-20 amounts are
@@ -266,7 +267,7 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
 - **`--output json`** prints one JSON object on stdout, also when the turn fails or times out:
   - the turn: `reply`, `session_id`, `done` (the turn ended on `DONE:`), `error` and `error_detail` (truncated,
     secrets redacted). `error` is null on success, else `"model"` (a model budget or cap), `"provider"` (the model
-    API or the network failed, after retries), `"harness"` (anything else, including a bad `--resume`),
+    API, Connect's chat endpoint or the network failed, after retries), `"harness"` (anything else, including a bad `--resume`),
     `"timeout"` (`--turn-seconds`) or `"terminated"` (SIGTERM). Any error exits non-zero.
   - session totals, restored across `--resume`: `model_calls`, `prompt_tokens`, `completion_tokens`, `cached_tokens`
     and `reasoning_tokens` (part of `completion_tokens`; both 0 where the provider doesn't report them), `cost_usd`

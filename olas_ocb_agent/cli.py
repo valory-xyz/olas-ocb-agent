@@ -33,7 +33,7 @@ from .agent import UI, AgentConfig
 from .caps import AUTO, DEFAULT_MECH_PER_SESSION, SESSION_TOKEN_TTL_S, SessionCaps
 from .chains import NATIVE_ERC20_FACES, fmt_usd, parse_prices
 from .connect_client import SHIM_ENV
-from .model import ModelError, import_litellm
+from .model import ConnectUnavailable, ModelError, import_litellm
 from .policy import (
     APPROVAL_CANCELLED,
     APPROVAL_TIMEOUT,
@@ -597,7 +597,8 @@ def main(argv=None) -> int:
         metavar="WEI",
         help="native coin (xDAI, ETH, ...) the session may send: one figure shared by every chain (default: auto, "
         "$0.10 at the priciest native coin of any chain, by olas_ocb_agent/chains.py or --native-usd, so about "
-        "0.00003 xDAI; a Gnosis-only session can raise it, e.g. 1e17 for 0.1 xDAI)",
+        "0.00003 ETH, and the same figure in wei of every other coin; a Gnosis-only session can raise it, e.g. 1e17 "
+        "for 0.1 xDAI)",
     )
     caps.add_argument("--max-native-per-tx", type=_units, default=UNSET, metavar="WEI", help="native coin per tx")
     caps.add_argument(
@@ -779,6 +780,8 @@ def _turn(rt, a: argparse.Namespace, ui: UI) -> tuple[str, str | None, str | Non
     if a.output == "text" and not a.turn_seconds:
         try:
             return rt.agent.send(a.prompt, ui), None, None
+        except ConnectUnavailable as e:  # Connect itself failed: the provider, after its retries
+            return f"[provider] {e}", "provider", None
         except ModelError as e:  # a budget or cap inside the model backend
             return f"[model] {e}", "model", None
         except Exception as e:  # noqa: BLE001 - a provider's error: one line, not a traceback (a bug re-raises)
@@ -815,6 +818,8 @@ def _turn(rt, a: argparse.Namespace, ui: UI) -> tuple[str, str | None, str | Non
     e = box.get("exc")
     if e is None:
         return box["reply"], None, None
+    if isinstance(e, ConnectUnavailable):
+        return f"[provider] {e}", "provider", error_detail(e)
     if isinstance(e, ModelError):
         return f"[model] {e}", "model", error_detail(e)
     if a.output == "text":
