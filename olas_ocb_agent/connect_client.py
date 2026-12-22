@@ -1,8 +1,8 @@
 """Minimal client for the Pearl Connect server (MCP over streamable HTTP, plus its REST routes).
 
-Used by three callers: the broker (upstream to the real connect server), the
-`pearl` CLI (to the broker, via the shim .mcp.json) and MechModel (model calls
-bought from the marketplace). Stdlib only, so it runs inside any sandbox.
+Used by the broker (upstream to the real connect server), the `pearl` CLI (to the
+broker, via the shim .mcp.json) and the runtime's setup (wallet, tool list, token
+mint). Stdlib only, so it runs inside any sandbox.
 """
 
 from __future__ import annotations
@@ -20,6 +20,17 @@ from . import __version__
 
 class ConnectError(RuntimeError):
     """A refusal or failure reported by the server (HTTP error or JSON-RPC/tool error)."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx stays an error status: urllib would resend the request (a POST as a GET) with the bearer token to any
+    host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+NO_REDIRECTS = urllib.request.build_opener(_NoRedirect)  # every call to Connect goes through it
 
 
 def find_mcp_config(start: str | os.PathLike | None = None, server: str = "pearl-connect") -> tuple[str, str]:
@@ -89,7 +100,7 @@ class ConnectClient:
         data = json.dumps(payload).encode() if payload is not None else None
         req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310 - local URL
+            with NO_REDIRECTS.open(req, timeout=self.timeout) as resp:  # nosec B310 - local URL
                 return resp.status, dict(resp.headers), resp.read().decode()
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="replace")

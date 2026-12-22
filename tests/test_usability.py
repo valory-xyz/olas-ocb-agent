@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from mock_connect.server import LLM_MECH, USDC
+from mock_connect.server import USDC
 
 from olas_ocb_agent import __version__, cli, sandbox
 from olas_ocb_agent.agent import COST_LIMIT, Agent, AgentConfig, Session, count_turns
@@ -220,7 +220,7 @@ def test_help_shows_the_defaults_and_explains_approval_and_sandbox(monkeypatch, 
     assert e.value.code == 0
     flat = " ".join(out.split())  # a group's description wraps even at 400 columns
     assert "no ERC-721 or ERC-1155 position (a staked service NFT, a Uniswap v3 LP position)" in flat
-    assert "(default: mech:chat," in out and "default: 0.05)" in out  # --model, --model-budget
+    assert "(default: connect:chat," in out and "default: 0.05)" in out  # --model, --model-budget
     assert "ask = prompt for each one (default; no session caps unless a --max-* flag with a bound is given)" in out
     assert "auto = allow them within the session caps (on by default); deny = refuse them all" in out
     # what a value cap brings, and the caps' scope: one native figure, ERC-20s by address, mech across assets
@@ -280,8 +280,8 @@ def test_the_default_model_without_connect_says_it_needs_a_connect_workspace(tmp
     d = ["--dir", str(tmp_path), "--sandbox", "none"]
     assert cli.main([*d, "-p", "hi"]) == 2  # the default model: the chat mech
     err = capsys.readouterr().err
-    assert err.startswith("ocb-agent: error: a mech model needs a Connect workspace")
-    assert "--model litellm:<model>" in err and "payment asset" not in err
+    assert err.startswith("ocb-agent: error: a connect model needs a Connect workspace")
+    assert "--model litellm:<model>" in err and len(err.strip().splitlines()) == 1
 
 
 def test_no_ansi_colours_unless_stdout_is_a_terminal(tmp_path, monkeypatch, capsys):
@@ -747,14 +747,14 @@ def test_unbounded_caps_mint_nothing_and_say_so(capsys, connect_ws, mock):
 
 
 def test_caps_on_mint_a_scoped_token_and_drop_the_root_one(connect_ws, mock):
-    """The broker, the setup reads and the mech model each call Connect with a token minted at start; none holds
-    the root token. The grants are what the caps say, with an expiry."""
+    """The broker, the setup reads and the model each call Connect with a token minted at start; none holds the
+    root token. The grants are what the caps say, with an expiry."""
     import time
 
     from mock_connect.server import LLM_MECH
 
     caps = SessionCaps(native_per_tx=5, tokens_per_session={USDC: 7}, mech_per_request=3)
-    rt = build(connect_ws, model=f"mech:chat@{LLM_MECH}", approval="auto", sandbox="none", caps=caps)
+    rt = build(connect_ws, model=f"connect:chat@{LLM_MECH}", approval="auto", sandbox="none", caps=caps)
     native = auto_native_cap({}, {})  # $0.10 at the priciest native coin of any chain, not Gnosis's xDAI
     assert native == int(0.1 / 3000 * 10**18)
     try:
@@ -768,7 +768,7 @@ def test_caps_on_mint_a_scoped_token_and_drop_the_root_one(connect_ws, mock):
         assert model == {"scopes": ["read", "mech"], "max_mech_payment_per_session": 2**256 - 1} | {
             "expires_at": agent["expires_at"]
         }
-        tokens = {rt.broker.upstream.token, rt.agent.model.client.token}
+        tokens = {rt.broker.upstream.token, rt.agent.model.token}
         assert mock.token not in tokens and len(tokens) == 2 and all(t in mock.grants for t in tokens)
         assert rt.policy.token_capped and rt.policy.caps.native_per_session == native
     finally:
@@ -856,12 +856,12 @@ def test_the_approval_mode_decides_whether_caps_are_on(
 
 
 def test_pearls_launch_command_mints_nothing(connect_ws, mock, monkeypatch, capsys):
-    """Pearl's launch (no cap flags, ask mode, a mech model and a model budget): no scoped token, as in 0.1.2."""
+    """Pearl's launch (no cap flags, ask mode, the chat mech and a model budget): no scoped token, as in 0.1.2."""
     from mock_connect.server import LLM_MECH
 
     replies = iter(["/exit"])
     monkeypatch.setattr("builtins.input", lambda *a: next(replies))
-    args = ["--dir", str(connect_ws), "--model", f"mech:chat@{LLM_MECH}", "--model-budget", "0.05"]
+    args = ["--dir", str(connect_ws), "--model", f"connect:chat@{LLM_MECH}", "--model-budget", "0.05"]
     assert cli.main([*args, "--trusted-skill-hash", "ab" * 32, "--sandbox", "none"]) == 0
     assert mock.minted == [] and "caps: off (each value call is approved by you" in capsys.readouterr().err
 
@@ -923,9 +923,9 @@ def test_the_start_up_line_says_value_calls_are_uncapped_on_a_mech_only_token():
     "kw",
     [
         {"resume": "nope"},  # a --resume id with no session
-        {"model": "mech:chat@0x" + "12" * 20},  # a model whose payment asset isn't known
+        {"model": "mech:chat@0x" + "12" * 20},  # a removed model kind
         {"model": "foo:bar"},  # an unknown model spec
-        {"model": "mech:chat?reasoning_effort=high"},  # an option a mech model can't take
+        {"model": "connect:chat?reasoning_effort=high"},  # an option a connect model can't take
         {"model": "litellm:x?reasoning_effort=extreme"},  # a bad litellm option
         {"resume": "bad"},  # a session file that can't be replayed
     ],
@@ -941,6 +941,26 @@ def test_a_start_that_fails_after_the_checks_mints_nothing(connect_ws, mock, tmp
     assert mock.minted == []
     if kw.get("resume") == "bad":
         assert "can't be replayed (JSONDecodeError" in str(e.value)
+
+
+def test_the_default_model_starts_with_no_extras_installed(connect_ws, mock, monkeypatch):
+    """Pearl installs the package with no model extra: the default --model starts and answers without litellm."""
+    from mock_connect.server import LLM_MECH
+
+    import olas_ocb_agent.runtime as runtime
+
+    monkeypatch.setitem(sys.modules, "litellm", None)  # import litellm fails, as with no extra installed
+    with pytest.raises(ModelError, match=r"olas-ocb-agent\[litellm\]"):
+        runtime.check_spec("litellm:x")  # litellm is unavailable here
+    assert cli.DEFAULT_MODEL == "connect:chat"
+    runtime.check_spec(cli.DEFAULT_MODEL)  # needs no extra
+    monkeypatch.setitem(runtime.CHAT_MECHS, mock.s.chain, LLM_MECH)  # the safe chain's chat mech is the mock's
+    mock.s.llm_backend = lambda messages: "THOUGHT: done"
+    rt = build(connect_ws, model=cli.DEFAULT_MODEL, approval="auto", sandbox="none")
+    try:
+        assert rt.agent.model.query([{"role": "user", "content": "hi"}])["content"] == "THOUGHT: done"
+    finally:
+        rt.close()
 
 
 def test_litellm_not_installed_stops_the_start_before_the_mint(connect_ws, mock, monkeypatch):
@@ -1062,10 +1082,7 @@ def test_a_cap_flag_set_to_inf_turns_nothing_on_in_ask(connect_ws, mock, monkeyp
     assert cli.main([*base, "--approval", "auto", "--no-caps", "-p", "hi"]) == 0 and mock.minted == []
 
 
-@pytest.mark.parametrize(
-    "model, error",
-    [("mech:chat", "no chat mech on None"), (f"mech:chat@{LLM_MECH}", "the model's payment asset on None isn't known")],
-)
+@pytest.mark.parametrize("model, error", [("connect:chat", "no chat mech on None")])
 def test_a_failed_wallet_read_is_named_in_the_errors_that_need_the_chain(connect_ws, mock, monkeypatch, model, error):
     """The default chain comes from /wallet: when that read fails, the errors that need the chain say why."""
     from olas_ocb_agent.connect_client import ConnectError
@@ -1224,7 +1241,7 @@ def test_the_other_start_checks_run_before_the_mint(connect_ws, mock, monkeypatc
         build(connect_ws, **kw, sessions_dir=connect_ws / "ocb-agent" / "s")
     monkeypatch.setattr(runtime, "CHAT_MECHS", {})
     with pytest.raises(ValueError, match="no chat mech on gnosis"):
-        build(connect_ws, **{**kw, "model": "mech:chat"})
+        build(connect_ws, **{**kw, "model": "connect:chat"})
     assert mock.minted == []
     plain = tmp_path / "plain"
     plain.mkdir()

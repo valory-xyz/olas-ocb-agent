@@ -229,8 +229,11 @@ The brief below talks about "MCP tools". In this harness each of them is a shell
 Python scripts that use the skills' signer_client.py work as-is when run from {agent_dir}.
 Never try to read the workspace's .mcp.json or .codex/config.toml: the sandbox blocks it, and you don't need them.
 Give every call that moves funds a short `--reason '<why>'` (one line): the user sees it when asked to approve.
-To send a call you checked with preflight_transaction, use `pearl safe_transaction --payload <payload_id>` (the id
-it prints): that sends exactly the checked call, so never retype its calldata.
+To send a call you checked with preflight_transaction, send the same arguments with the payload_id it printed:
+`pearl safe_transaction <the same arguments> --payload <payload_id>`. `pearl` sends exactly the checked call: an id
+no preflight of this session printed, or a chain, target, value, data or operation that differs, is refused before
+it reaches Connect (and Connect, where its payload ids are on, refuses a differing send too). Then preflight the
+call you mean to send.
 Calls that move funds may wait for the user's approval or be refused by a session cap. A refusal names
 its rule: don't work around it (for example by switching from the safe to the EOA); tell the user what was blocked.
 Session caps, when this session has them, are Connect's, on this session's token: native coin (one figure for every

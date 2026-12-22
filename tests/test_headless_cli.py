@@ -199,6 +199,26 @@ def test_model_error_still_prints_json(connect_ws, mock, monkeypatch, tmp_path, 
     assert "[model] budget exhausted" in err
 
 
+@pytest.mark.parametrize("output", ["json", "text"])
+def test_a_connect_outage_is_a_provider_error(connect_ws, mock, monkeypatch, tmp_path, capsys, output):
+    """Connect unreachable, gone or out of retries is the provider failing, as a model API's outage is."""
+    from olas_ocb_agent.model import ConnectUnavailable
+
+    class Down:
+        def query(self, messages, on_token=None):
+            raise ConnectUnavailable("Connect isn't reachable (refused): nothing was sent, nothing paid")
+
+    real = cli.build
+    monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": Down()}))
+    assert cli.main([*_args(connect_ws, tmp_path, "--output", output), "-p", "hi"]) == 1
+    if output == "json":
+        out, err = _json(capsys)
+        assert out["error"] == "provider" and out["reply"].startswith("[provider] Connect isn't reachable")
+    else:
+        text, err = capsys.readouterr()
+        assert "[provider] Connect isn't reachable" in text + err
+
+
 def _spy(monkeypatch):
     seen = {}
     real = cli.build
@@ -290,7 +310,7 @@ def test_defaults_are_unchanged(connect_ws, mock, monkeypatch):
     assert seen["caps"] == SessionCaps() and seen["approval"] == "ask"
     assert seen["sessions_dir"] is None and seen["agent_subdir"] == "ocb-agent"
     assert seen["trusted_skills"] == set() and seen["shell_env"] == {}
-    assert seen["model"] == "mech:chat"
+    assert seen["model"] == "connect:chat"
 
 
 @pytest.mark.parametrize(

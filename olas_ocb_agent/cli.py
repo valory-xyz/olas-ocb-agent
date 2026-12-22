@@ -31,8 +31,8 @@ from pathlib import Path
 from . import __version__
 from .agent import UI, AgentConfig
 from .caps import AUTO, DEFAULT_MECH_PER_SESSION, SESSION_TOKEN_TTL_S, SessionCaps
-from .chains import NATIVE_ERC20_FACES, fmt_amount, fmt_usd, parse_prices
-from .model import ModelError, import_litellm
+from .chains import NATIVE_ERC20_FACES, fmt_usd, parse_prices
+from .model import ConnectUnavailable, ModelError, import_litellm
 from .policy import (
     APPROVAL_CANCELLED,
     APPROVAL_TIMEOUT,
@@ -50,6 +50,8 @@ CANCELLED = object()  # _read_line's answer when the prompt was cancelled
 
 
 APPROVAL_TIMEOUT_S = CALL_DEADLINE_S  # an unanswered approval is refused after 10 minutes
+# --model's default, which Pearl's install (no model extra) must be able to start
+DEFAULT_MODEL = "connect:chat"
 
 
 def palette(on: bool) -> tuple[str, str, str, str, str]:
@@ -205,16 +207,9 @@ def caps_line(rt) -> str:
 
 
 def model_spend(rt) -> str:
-    """What the model cost this session: in the marketplace's payment asset and USD (a mech), else USD
-    against the session cost limit."""
+    """What the model cost this session, in USD: against the model budget (a connect: model) and the session cost
+    limit."""
     m, a = rt.agent.model, rt.agent
-    if rt.model_asset is not None and hasattr(m, "spent"):
-        d, price, sym = rt.model_asset[0], rt.model_asset[1], rt.model_asset[2]
-        out = f"{fmt_amount(m.spent, d, sym, price)} paid to the marketplace"
-        if rt.model_budget is not None:
-            left = max(0, rt.model_budget - m.spent)
-            out += f", of a {fmt_amount(rt.model_budget, d, sym)} model budget ({fmt_amount(left, d, sym)} left)"
-        return out
     if getattr(m, "connect", False) and m.budget is not None:  # the chat mech through Connect's endpoint, in USD
         return f"{_of(m.spent, m.budget)} (model budget), {_of(a.cost, a.config.cost_limit)} (session cost limit)"
     return f"{_of(a.cost, a.config.cost_limit)} (session cost limit)"
@@ -558,11 +553,10 @@ def main(argv=None) -> int:
     ap.add_argument("--dir", type=Path, help="workspace (default: the Pearl Connect workspace)")
     ap.add_argument(
         "--model",
-        default="mech:chat",
-        help="mech:<tool>[@mech] | connect:chat[@<chain or mech>] | litellm:<model> (default: %(default)s, the chat "
-        "mech of the safe's chain; connect: the chat mech through Connect's OpenAI-compatible endpoint, for a "
-        "Connect that serves /v1/chat/completions, spending --model-budget; connect: and litellm: need "
-        "the [litellm] extra). A litellm model takes options after '?', joined by '&': tools=1, "
+        default=DEFAULT_MODEL,
+        help="connect:chat[@<chain or mech>] | litellm:<model> (default: %(default)s, the chat mech of the safe's "
+        "chain through Connect's OpenAI-compatible endpoint, spending --model-budget; litellm: needs the [litellm] "
+        "extra). A litellm model takes options after '?', joined by '&': tools=1, "
         "provider=<openrouter provider>, reasoning_effort=none|minimal|low|medium|high|xhigh|max "
         "(litellm only; unset: the provider's default)",
     )
@@ -602,7 +596,8 @@ def main(argv=None) -> int:
         metavar="WEI",
         help="native coin (xDAI, ETH, ...) the session may send: one figure shared by every chain (default: auto, "
         "$0.10 at the priciest native coin of any chain, by olas_ocb_agent/chains.py or --native-usd, so about "
-        "0.00003 xDAI; a Gnosis-only session can raise it, e.g. 1e17 for 0.1 xDAI)",
+        "0.00003 ETH, and the same figure in wei of every other coin; a Gnosis-only session can raise it, e.g. 1e17 "
+        "for 0.1 xDAI)",
     )
     caps.add_argument("--max-native-per-tx", type=_units, default=UNSET, metavar="WEI", help="native coin per tx")
     caps.add_argument(
@@ -663,9 +658,8 @@ def main(argv=None) -> int:
         "--model-budget",
         type=_budget,
         default=0.05,
-        help="USD that marketplace model calls (mech: and connect:) may consume this session, or inf/none for no "
-        "budget (a mech: model's is converted to the mech's payment asset; "
-        "default: %(default)s)",
+        help="USD that a connect: model's calls may consume this session, or inf/none for no budget "
+        "(default: %(default)s)",
     )
     ap.add_argument("--resume", help="session id, or 'last' (--list-sessions shows them)")
     ap.add_argument("--list-sessions", action="store_true", help="list the workspace's saved sessions and exit")
@@ -785,6 +779,8 @@ def _turn(rt, a: argparse.Namespace, ui: UI) -> tuple[str, str | None, str | Non
     if a.output == "text" and not a.turn_seconds:
         try:
             return rt.agent.send(a.prompt, ui), None, None
+        except ConnectUnavailable as e:  # Connect itself failed: the provider, after its retries
+            return f"[provider] {e}", "provider", None
         except ModelError as e:  # a budget or cap inside the model backend
             return f"[model] {e}", "model", None
         except Exception as e:  # noqa: BLE001 - a provider's error: one line, not a traceback (a bug re-raises)
@@ -821,6 +817,8 @@ def _turn(rt, a: argparse.Namespace, ui: UI) -> tuple[str, str | None, str | Non
     e = box.get("exc")
     if e is None:
         return box["reply"], None, None
+    if isinstance(e, ConnectUnavailable):
+        return f"[provider] {e}", "provider", error_detail(e)
     if isinstance(e, ModelError):
         return f"[model] {e}", "model", error_detail(e)
     if a.output == "text":
