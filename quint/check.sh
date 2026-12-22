@@ -14,13 +14,15 @@ expect() { got=$(run "$1" "$2"); want=$3
 echo "invariants (must hold)"
 expect main allInvariants ok
 expect one_payer allInvariants ok
+expect hold_no_payback wNeverPaidBack ok  # without the paused clock, a held command never works on past its deadline
 echo "witnesses in main (must be reachable)"
 for w in wNeverMechCapReached wNeverReplay wNeverResumedWithSpend wNeverModelBudgetUsed wNeverConnSettled \
-         wNeverHeldSend wNeverTurnOver; do expect main "$w" violation; done
+         wNeverHeldSend wNeverTurnOver wNeverPaidBack wNeverKillAfterSend; do expect main "$w" violation; done
 echo "regressions and assumptions (must be violated)"
 for pair in save_after_command:inv1_caps kill_keeps_calls:inv6_noLateSend kill_misses_queued:inv6_noLateSend \
             floor_lost_on_crash:inv4_noCollision late_settle_after_drop:inv4_noCollision \
             no_gate:inv4_noCollision default_asset:inv1_caps connect_fallback:inv1_caps no_value_guard:inv1_caps \
             paid_uncounted:inv3_model no_hold:inv6_noLateSend hold_uncapped:inv6_cmdBounded \
+            hold_no_payback:inv6_fullBudget note_misses_sent:inv6_noTimeoutThenSent \
             negative_counted:inv1_caps; do expect "${pair%%:*}" "${pair##*:}" violation; done
 exit $fail
