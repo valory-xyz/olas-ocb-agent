@@ -7,6 +7,7 @@ mint). Stdlib only, so it runs inside any sandbox.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -22,20 +23,40 @@ class ConnectError(RuntimeError):
     """A refusal or failure reported by the server (HTTP error or JSON-RPC/tool error)."""
 
 
-def find_mcp_config(start: str | os.PathLike | None = None, server: str = "pearl-connect") -> tuple[str, str]:
-    """Walk from `start` (default cwd) upwards to the first .mcp.json; return (url, token).
+# The path of this session's broker config (the shim .mcp.json), set in the agent's shell and by the `pearl`
+# wrapper: tools and skills should read it before walking up from the cwd. A stable interface: Connect's skill
+# scripts read it too.
+SHIM_ENV = "OCB_MCP_CONFIG"
 
-    Same discovery as Connect's signer_client.py, so a shim .mcp.json in the
-    agent's directory shadows the real one in the workspace root.
+
+def _entry(path: Path, server: str) -> tuple[str, str]:
+    entry = json.loads(path.read_text())["mcpServers"][server]
+    token = entry.get("headers", {}).get("Authorization", "").removeprefix("Bearer ")
+    return entry["url"], token
+
+
+def find_mcp_config(start: str | os.PathLike | None = None, server: str = "pearl-connect") -> tuple[str, str]:
+    """The (url, token) of the first .mcp.json from `start` upwards. Without a `start`, the file $OCB_MCP_CONFIG
+    names comes first (this session's shim, wherever the cwd is), then the walk from the cwd.
+
+    Same discovery as Connect's signer_client.py, so a shim .mcp.json in the agent's directory shadows the real one
+    in the workspace root. A directory on the way the sandbox closes (the workspace root's .mcp.json is denied) is
+    passed over, not an error.
     """
+    if start is None and (shim := os.environ.get(SHIM_ENV)):
+        with contextlib.suppress(FileNotFoundError):
+            return _entry(Path(shim), server)
     here = Path(start or os.getcwd()).resolve()
+    denied = []
     for candidate in [here, *here.parents]:
         path = candidate / ".mcp.json"
-        if path.is_file():
-            entry = json.loads(path.read_text())["mcpServers"][server]
-            token = entry.get("headers", {}).get("Authorization", "").removeprefix("Bearer ")
-            return entry["url"], token
-    raise FileNotFoundError(".mcp.json not found in cwd or parents")
+        try:
+            if path.is_file():
+                return _entry(path, server)
+        except PermissionError:  # closed to this process (the sandbox): keep looking
+            denied.append(str(path))
+    why = f" ({', '.join(denied)} not readable here)" if denied else ""
+    raise FileNotFoundError(f".mcp.json not found in cwd or parents{why}")
 
 
 def base_url_of(mcp_url: str) -> str:

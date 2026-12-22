@@ -167,7 +167,9 @@ def test_limits_stop_the_turn(connect_ws, mock, monkeypatch, tmp_path, capsys):
     monkeypatch.setitem(sys.modules, "litellm", mod)
     assert cli.main([*_args(connect_ws, tmp_path, "--output", "json", "--step-limit", "2"), "-p", "loop"]) == 0
     out, _ = _json(capsys)
-    assert out["reply"] == "[ocb-agent] step limit 2 reached for this turn." and out["done"] is False
+    # the last allowed reply still held a command: shown, not run, and the turn ends
+    note = "[ocb-agent] step limit 2 reached for this turn: the command in the last reply was not run."
+    assert out["reply"] == f"```bash\necho again\n```\n\n{note}" and out["done"] is False
     assert out["steps"] == 2
     assert cli.main([*_args(connect_ws, tmp_path, "--output", "json", "--cost-limit", "0"), "-p", "loop"]) == 0
     out, _ = _json(capsys)

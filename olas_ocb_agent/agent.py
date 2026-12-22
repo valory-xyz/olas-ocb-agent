@@ -104,6 +104,13 @@ NUDGE_DONE = (
     "block, starting with 'DONE:' and your report. Otherwise run the next command in one ```bash block."
 )
 
+# Before the turn's last allowed model call: the model answers instead of being cut off after a command
+LAST_STEP = (
+    "[ocb-agent] This is your last model call for this turn (the step limit). Reply without a bash block: say what "
+    "you found and did, and what is left to do. A command in this reply will not be run."
+)
+NOT_RUN = "[ocb-agent] step limit {limit} reached for this turn: the command in the last reply was not run."
+
 OBSERVATION = "<returncode>{rc}</returncode>{timeout}\n<output>\n{output}\n</output>"
 DROPPED = (
     "\n<note>your reply went on after its bash block; that part was dropped unread. "
@@ -128,15 +135,16 @@ KEEP_OUTPUTS = 50  # saved command outputs kept in .ocb-agent/outputs (the newes
 
 
 def is_request(m: dict) -> bool:
-    """A message the user wrote: not an observation (tagged when it is logged), a nudge or a compaction summary."""
-    skip = (SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE)
+    """A message the user wrote: not an observation (tagged when it is logged), a nudge, the last-step note or a
+    compaction summary."""
+    skip = (SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP)
     return m["role"] == "user" and not m.get("observation") and not str(m.get("content") or "").startswith(skip)
 
 
 def count_turns(messages: list[dict]) -> int:
     """The user's requests in a message list, read from the text: for sessions saved before the turn count was (and
     before observations were tagged)."""
-    skip = ("<returncode>", SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE)
+    skip = ("<returncode>", SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP)
     return sum(1 for m in messages if m["role"] == "user" and not str(m.get("content") or "").startswith(skip))
 
 
@@ -479,6 +487,12 @@ class Agent:
                 state["cwd"] = self.shell.cwd
             self.session.append({"type": "state", "state": state, "t": self._t()})
 
+    def log_approval(self, event: dict) -> None:
+        """An `approval` event in the session log: a call the broker's policy decided (Policy.event's fields). Never
+        replayed: a record for the user, beside the messages."""
+        if self.session:
+            self.session.append({"type": "approval", **event, "t": self._t()})
+
     def send(self, user_text: str, ui: UI | None = None) -> str:
         """One user turn: loop until the model replies without an action. Returns that reply."""
         ui = ui or UI()
@@ -488,9 +502,13 @@ class Agent:
         self.n_turns += 1
         self.last_request = user_text[:500]
         nudges = 0
-        for _ in range(self.config.step_limit):
+        limit = self.config.step_limit
+        for step in range(limit):
             if getattr(self.shell, "closed", False):  # the session was closed under a running turn
                 return self._stop(SHELL_CLOSED, ui)
+            last = step == limit - 1
+            if last:  # the model answers on its last call, rather than the turn ending on a command's output
+                self._add({"role": "user", "content": LAST_STEP})
             self._fit(ui)
             if self.cost >= self.config.cost_limit:  # checked before each model call: no call starts past the limit
                 return self._stop(COST_LIMIT.format(limit=self.config.cost_limit, cost=self.cost), ui)
@@ -516,6 +534,10 @@ class Agent:
                     },
                     timing,
                 )
+                if last:  # no command runs on the last call: each call is answered, so the history stays valid
+                    for c in calls:
+                        self._add({"role": "tool", "tool_call_id": c["id"], "content": "not run: step limit reached"})
+                    return self._not_run(text, ui)
                 nudges = 0
                 cmd = calls[0]["command"]
                 ui.on_action(cmd)
@@ -551,6 +573,11 @@ class Agent:
                 message = {"role": "assistant", "content": text, "dropped": message["content"][end:]}
                 self.n_truncated += 1
             self._add(message, timing)
+            if last and cmd is not None:
+                return self._not_run(text, ui)
+            if last and cmd is None and text.strip() and self.config.unattended:  # its answer, DONE: or not
+                done = text.lstrip().upper().startswith("DONE")
+                return text.lstrip()[5:].lstrip() if done else text
             if cmd is None:
                 done = text.lstrip().upper().startswith("DONE")
                 if text.strip() and (done or not self.config.unattended):
@@ -574,6 +601,13 @@ class Agent:
             self._add({"role": "user", "content": seen, "observation": True}, ran)
             self._save_state()
         return self._stop(f"[ocb-agent] step limit {self.config.step_limit} reached for this turn.", ui)
+
+    def _not_run(self, text: str, ui: UI) -> str:
+        """The turn's end when the last allowed reply holds a command anyway: its text, and a note that the command
+        was not run."""
+        note = NOT_RUN.format(limit=self.config.step_limit)
+        ui.on_info(note)
+        return f"{text.rstrip()}\n\n{note}" if text.strip() else note
 
     @staticmethod
     def _stop(msg: str, ui: UI) -> str:

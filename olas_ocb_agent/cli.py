@@ -32,6 +32,7 @@ from . import __version__
 from .agent import UI, AgentConfig
 from .caps import AUTO, DEFAULT_MECH_PER_SESSION, SESSION_TOKEN_TTL_S, SessionCaps
 from .chains import NATIVE_ERC20_FACES, fmt_usd, parse_prices
+from .connect_client import SHIM_ENV
 from .model import ModelError, import_litellm
 from .policy import (
     APPROVAL_CANCELLED,
@@ -412,7 +413,7 @@ def _sha256(v: str) -> str:
 # What --shell-env may not set: the harness's own shell setup (Workspace.install_bin's variables, PATH first, so
 # `pearl` stays the harness's), HOME, and what makes bash or the loader run other code.
 SHELL_ENV_RESERVED = {"PATH", "HOME", "BASH_ENV", "ENV", "PAGER", "GIT_PAGER", "PIP_NO_INPUT"}
-SHELL_ENV_RESERVED |= set(CACHE_VARS)
+SHELL_ENV_RESERVED |= set(CACHE_VARS) | {SHIM_ENV}
 
 
 def _shell_env(v: str) -> tuple[str, str]:

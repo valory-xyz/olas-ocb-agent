@@ -1,7 +1,7 @@
 """`pearl`: Connect's MCP tools as a shell command, for bash-only agents.
 
     pearl tools                         list tools
-    pearl help <tool>                   a tool's description and parameters
+    pearl help <tool> [<tool> ...]      the tools' descriptions and parameters
     pearl <tool> '{"json": "args"}'     call with JSON arguments
     pearl <tool> key=value ...          call with key=value (or --key value) arguments; values parsed as JSON
                                         when they can be. Unknown or missing parameters are refused.
@@ -13,7 +13,8 @@
                                         the arguments match the checked call (which is what is sent); Connect,
                                         where its payload ids are on, refuses a send that differs as well
 
-Finds the server through the nearest .mcp.json (cwd upwards), like signer_client.py.
+Finds the server through $OCB_MCP_CONFIG (this session's broker config, set by the harness), else the nearest
+.mcp.json (cwd upwards), like signer_client.py.
 """
 
 from __future__ import annotations
@@ -158,14 +159,19 @@ def main(argv: list[str] | None = None) -> int:
                 first = (t.get("description") or "").strip().splitlines()
                 print(f"{t['name']:24} {first[0] if first else ''}")
             return 0
-        if cmd == "help":
+        if cmd == "help":  # one or more tools in one call
             tools = {t["name"]: t for t in client.list_tools()}
-            if not rest or rest[0] not in tools:
-                print(f"unknown tool; available: {', '.join(sorted(tools))}", file=sys.stderr)
+            unknown = [n for n in rest if n not in tools]
+            for i, name in enumerate(n for n in rest if n in tools):
+                t = tools[name]
+                if len(rest) > 1:  # several: each under its name
+                    print(f"{'' if i == 0 else chr(10)}== {name} ==")
+                print(t.get("description", ""))
+                print("\nparameters:", json.dumps(t.get("inputSchema", {}), indent=2))
+            if not rest or unknown:
+                what = f"unknown tool {', '.join(map(repr, unknown))}" if unknown else "name a tool"
+                print(f"{what}; available: {', '.join(sorted(tools))}", file=sys.stderr)
                 return 2
-            t = tools[rest[0]]
-            print(t.get("description", ""))
-            print("\nparameters:", json.dumps(t.get("inputSchema", {}), indent=2))
             return 0
         tools = {t["name"]: t for t in client.list_tools()}
         if cmd not in tools:

@@ -23,6 +23,41 @@ def test_find_mcp_config_and_from_mcp_json(connect_ws, mock, tmp_path):
         find_mcp_config(tmp_path / "nowhere")
 
 
+def test_find_mcp_config_reads_the_shim_env_first_and_passes_over_a_denied_config(
+    connect_ws, mock, tmp_path, monkeypatch
+):
+    from olas_ocb_agent.connect_client import SHIM_ENV
+
+    shim = tmp_path / "shim.json"
+    shim.write_text(json.dumps({"mcpServers": {"pearl-connect": {"url": "http://broker/mcp/", "headers": {}}}}))
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setenv(SHIM_ENV, str(shim))
+    assert find_mcp_config() == ("http://broker/mcp/", "")  # from any cwd
+    assert find_mcp_config(connect_ws)[1] == mock.token  # an explicit start walks from it
+    monkeypatch.setenv(SHIM_ENV, str(tmp_path / "gone.json"))  # named but missing: the walk, as before
+    with pytest.raises(FileNotFoundError):
+        find_mcp_config()
+    monkeypatch.delenv(SHIM_ENV)
+    # the sandbox denies the workspace root's config: is_file() raises EPERM there, and the walk goes on
+    inner = connect_ws / "ocb-agent" / "deep"
+    inner.mkdir(parents=True)
+    denied = connect_ws / ".mcp.json"
+    real_is_file = Path.is_file
+
+    def is_file(p):
+        if p == denied:
+            raise PermissionError(1, "Operation not permitted", str(p))
+        return real_is_file(p)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    with pytest.raises(FileNotFoundError, match="not readable here"):
+        find_mcp_config(inner)
+    (connect_ws / "ocb-agent" / ".mcp.json").write_text(shim.read_text())
+    assert find_mcp_config(inner)[0] == "http://broker/mcp/"  # the shim below it is found first anyway
+
+
 def test_rpc_body_parsing_and_errors(mock):
     sse = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\ndata:\n'
     assert ConnectClient._parse_rpc_body({"Content-Type": "text/event-stream"}, sse) == {
@@ -81,7 +116,8 @@ def test_broker_routes(connect_ws, mock):
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
     try:
         base, tok = rt.broker.url.removesuffix("/mcp/"), rt.broker.token
-        assert rt.shell.hold == rt.broker.busy and not rt.broker.busy()  # nothing in flight
+        assert rt.shell.held == rt.broker.held and not rt.broker.busy()  # nothing in flight
+        assert rt.shell.on_start == rt.broker.command_started and rt.broker.held() == 0.0
         assert _req(base + "/wallet", tok)[0] == 200
         assert _req(base + "/nope", tok)[0] == 404
         assert _req(base + "/wallet", tok, "POST", {})[0] == 404  # reads are GET-only
@@ -441,6 +477,57 @@ def test_a_call_queued_behind_a_slow_send_is_not_sent_after_the_kill(route):
         assert "check its outcome" in b.command_killed() and "request_id" not in b.command_killed()
     finally:
         b.stop()
+
+
+def test_the_kill_note_lists_the_value_calls_the_command_already_sent():
+    """A command killed after its sends completed: the note names each value call Connect answered (tool,
+    request_id, tx hash), so the agent checks them instead of resending. Reads, refusals and the calls of an earlier
+    command are not listed; the broker's hold clock counts the time calls were in flight."""
+    import time
+
+    from olas_ocb_agent.broker import Broker, tx_hash_of
+    from olas_ocb_agent.policy import Policy
+
+    class Upstream:
+        mcp_url, token = "http://upstream/mcp/", "t"
+
+        def call_tool_raw(self, name, args):
+            time.sleep(0.05)
+            if args.get("request_id") == "BAD":
+                return {"content": [{"type": "text", "text": "execution reverted"}], "isError": True}
+            if name == "mech_request":
+                return {"content": [{"type": "text", "text": '{"request_id": "M1"}'}]}
+            return {"content": [], "structuredContent": {"tx_hash": "0x" + "1" * 64}}
+
+        def rest(self, method, path, body):
+            return {"transaction_hash": "0x" + "2" * 64}
+
+    b = Broker(Upstream(), Policy(mode="auto", default_chain="gnosis")).start()
+    try:
+
+        def mcp(name, args):
+            body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
+            return _req(b.url, b.token, "POST", body)[1]
+
+        tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "data": "0x"}
+        mcp("safe_transaction", {**tx, "request_id": "OLD"})
+        b.command_started()  # a new command: the earlier one's sends are not its
+        assert b.held() > 0.04 and not b.busy()
+        mcp("safe_transaction", {**tx, "request_id": "A"})
+        mcp("safe_transaction", {**tx, "request_id": "BAD"})  # Connect refused it: nothing sent
+        mcp("mech_request", {"prompt": "hi", "tool": "x"})  # no request_id in the call, no tx hash
+        code, _ = _req(b.url.removesuffix("/mcp/") + "/safe-transaction", b.token, "POST", {**tx, "request_id": "R"})
+        assert code == 200
+        note = b.command_killed()
+        assert "OLD" not in note and "BAD" not in note
+        assert f"safe_transaction (request_id A, tx 0x{'1' * 64})" in note
+        assert "mech_request (no request_id)" in note
+        assert f"safe_transaction (request_id R, tx 0x{'2' * 64})" in note
+        assert "Check their outcomes" in note
+        assert b.command_killed() == ""  # listed once
+    finally:
+        b.stop()
+    assert tx_hash_of("text") is None and tx_hash_of({"tx_hash": ""}) is None
 
 
 def test_the_timeout_observation_carries_the_brokers_note(tmp_path):

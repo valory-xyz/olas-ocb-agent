@@ -16,15 +16,25 @@ import contextlib
 import json
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from . import __version__
 from .caps import cap_rule, explain
 from .connect_client import ConnectClient, ConnectError, decode_tool_result
-from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, Policy
+from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, VALUE_TOOLS, Policy
 
 KILLED = "broker: the command that made this call was stopped (timed out) before it was sent; not sent"
+
+
+def tx_hash_of(res) -> str | None:
+    """The tx hash in Connect's answer to a value call (an MCP result or a REST body), if it names one."""
+    value = decode_tool_result(res) if isinstance(res, dict) and "content" in res else res
+    if not isinstance(value, dict):
+        return None
+    tx = value.get("tx_hash") or value.get("transaction_hash")
+    return tx if isinstance(tx, str) and tx else None
 
 
 def has_intent(args) -> bool:
@@ -55,7 +65,10 @@ class Broker:
         self._lock = threading.Lock()  # one upstream MCP session; serialize calls on it
         self.epoch = 0  # bumped when the shell kills a command: its calls not yet sent are refused
         self._sending = None  # (tool, request_id) of the MCP call being sent upstream, if any
+        # the value calls sent upstream for the running command (tool, request_id, tx hash): named if it is killed
+        self._sent: list[tuple[str, object, object]] = []
         self.in_flight = 0  # POSTs being handled (approvals, upstream calls); see busy()
+        self._held, self._busy_since = 0.0, 0.0  # seconds with a POST in flight, summed; when the current run began
         self._count_lock = threading.Lock()
         self.on_refusal = None  # called (tool, args, rule) when policy refuses a call; the eval logs these
         self.on_list = None  # called (tools) when the agent lists tools: the eval records what it saw
@@ -222,49 +235,85 @@ class Broker:
     @contextlib.contextmanager
     def counting(self):
         with self._count_lock:
+            if self.in_flight == 0:
+                self._busy_since = time.monotonic()
             self.in_flight += 1
         try:
             yield
         finally:
             with self._count_lock:
                 self.in_flight -= 1
+                if self.in_flight == 0:
+                    self._held += time.monotonic() - self._busy_since
 
     def _forward(self, epoch: int, name: str, args: dict, call) -> tuple[bool, object]:
         """Send a value call upstream (MCP or REST): (True, call()) under the upstream lock, or (False, None) if the
         command that made it was killed since it arrived. The kill is checked here, right before the send: the call
         may have waited on an approval or a slow call ahead of it. While the call is being sent, a kill reports it
-        (command_killed)."""
+        (command_killed); once sent, a value call Connect didn't refuse is kept for the kill note too."""
+        rid = args.get("request_id") if isinstance(args, dict) else None
         with self._lock:
             with self._count_lock:
                 killed = self.epoch != epoch
                 if not killed:
-                    self._sending = (name, args.get("request_id") if isinstance(args, dict) else None)
+                    self._sending = (name, rid)
             if killed:
                 return False, None
             try:
-                return True, call()
+                res = call()
             finally:
                 self._sending = None
+            if name in VALUE_TOOLS and not (isinstance(res, dict) and res.get("isError")):
+                with self._count_lock:
+                    if self.epoch == epoch:  # not killed while it was being sent (that note names it already)
+                        self._sent.append((name, rid, tx_hash_of(res)))
+            return True, res
+
+    def command_started(self) -> None:
+        """A new shell command: the value calls sent for the one before it are no longer the running command's."""
+        with self._count_lock:
+            self._sent = []
 
     def command_killed(self) -> str:
-        """Refuse the killed command's calls not yet sent. Returns a note for the agent naming the call already
-        being sent at the kill (its result is lost with the command), or "" if none was."""
+        """Refuse the killed command's calls not yet sent. Returns a note for the agent naming the value calls it
+        already sent and the call being sent at the kill (its result is lost with the command), or "" if none."""
         with self._count_lock:
             self.epoch += 1
-            sending = self._sending
-        if sending is None:
-            return ""
-        name, rid = sending
-        if rid is None:
-            return f"broker: a {name} call was already sent to Connect when the command was killed; check its outcome"
-        return (
-            f"broker: a {name} call with request_id {rid} was already sent to Connect when the command was killed; "
-            "check its outcome, and if you retry, reuse that request_id"
-        )
+            sending, sent, self._sent = self._sending, self._sent, []
+        notes = []
+        if sent:
+            done = "; ".join(
+                name
+                + (f" (request_id {rid}" if rid is not None else " (no request_id")
+                + (f", tx {tx})" if tx else ")")
+                for name, rid, tx in sent
+            )
+            notes.append(
+                f"broker: the killed command had already sent these calls to Connect, which answered them: {done}. "
+                "Check their outcomes before doing any of them again"
+            )
+        if sending is not None:
+            name, rid = sending
+            if rid is None:
+                notes.append(
+                    f"broker: a {name} call was already sent to Connect when the command was killed; check its outcome"
+                )
+            else:
+                notes.append(
+                    f"broker: a {name} call with request_id {rid} was already sent to Connect when the command was "
+                    "killed; check its outcome, and if you retry, reuse that request_id"
+                )
+        return "\n".join(notes)
 
     def busy(self) -> bool:
         """A call is waiting in the broker: the agent's shell command shouldn't time out under it."""
         return self.in_flight > 0
+
+    def held(self) -> float:
+        """Seconds the broker has held calls so far (any POST in flight: an approval, an upstream send). The shell
+        adds the time held during a command to its deadline."""
+        with self._count_lock:
+            return self._held + (time.monotonic() - self._busy_since if self.in_flight else 0.0)
 
     def start(self) -> Broker:
         self._thread.start()

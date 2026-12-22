@@ -81,8 +81,11 @@ class PersistentShell:
         self.env = {k: v for k, v in os.environ.items() if k in ENV_ALLOW or k.startswith("LC_")} | (env or {})
         self.wrapper = wrapper or []
         self.timeout = timeout
-        self.hold = lambda: False  # true while the broker handles one of this shell's calls (set by the runtime)
+        # seconds the broker has held this shell's calls so far, summed (set by the runtime): a command's clock stops
+        # while one of its calls waits on an approval or is being sent
+        self.held = lambda: 0.0
         self.max_hold = 600.0  # the broker's call deadline (policy.CALL_DEADLINE_S, set by the runtime)
+        self.on_start = lambda: None  # tells the broker a new command starts (set by the runtime)
         # tells the broker the running command was killed; returns a note for the agent or "" (set by the runtime)
         self.on_kill = lambda: ""
         self.max_output = max_output
@@ -157,6 +160,7 @@ class PersistentShell:
             msg = f"[sandbox error] the shell's sandbox couldn't start, so the command did not run: {self.start_error}"
             return {"output": _truncate(msg, self.max_output), "returncode": -1, "timed_out": False}
         marker = f"__OCB_{secrets.token_hex(16)}__"  # a fresh nonce per command
+        self.on_start()
         # the command goes in on stdin, quoted for eval in this shell (so cd and exports carry over): no script file
         # on a path the agent can write, which a background job of its could swap for a link. One line, so bash
         # has read the marker before the command starts: none of it is left on stdin for the command to read
@@ -169,16 +173,23 @@ class PersistentShell:
             self.proc = None
             return dict(CLOSED) if self.closed else {"output": "", "returncode": -1, "timed_out": False}
         lines: list[str] = []
-        deadline = time.monotonic() + (timeout or self.timeout)  # a deadline from the start, not an idle timeout
-        hard = deadline + self.max_hold  # holds can't stretch it forever (e.g. a background loop of calls)
+        # a deadline from the start, not an idle timeout; the time the broker holds the command's calls (an approval,
+        # an upstream send) is added to it, so the clock runs only while the command itself works
+        start, held0 = time.monotonic(), self.held()
+        budget = timeout or self.timeout
+        hard = start + budget + self.max_hold  # holds can't stretch it forever (e.g. a background loop of calls)
+
+        def left() -> float:
+            return min(start + budget + (self.held() - held0), hard) - time.monotonic()
+
         while True:
-            try:
-                line = self._q.get(timeout=max(0.0, deadline - time.monotonic()))
+            wait = left()
+            try:  # at least 50 ms once time is left: a hold that began at the deadline doesn't spin this loop
+                line = self._q.get(timeout=max(wait, 0.05) if wait > 0 else 0.0)
             except queue.Empty:
-                if self.hold() and time.monotonic() < hard:  # waiting on the broker (an approval)
-                    deadline = time.monotonic() + 1.0
+                if left() > 0:  # the broker held a call meanwhile: that time didn't count
                     continue
-                note = self._kill()  # the broker names a call it was sending at the kill: its result is lost
+                note = self._kill()  # the broker names the calls it sent for the command: their results are lost
                 out = _truncate("".join(lines), self.max_output) + (f"\n{note}" if note else "")
                 return {"output": out, "returncode": -1, "timed_out": True}
             if line is None:  # shell exited (e.g. the action ran `exit`), or close() killed it
