@@ -623,7 +623,7 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
         mcp("A")
         note = b.command_killed()
         assert "which answered them: safe_transaction (request_id A, tx 0x" in note
-        assert "their answer was lost" in note and "request_id LOST)" in note and "request_id RJ)" in note
+        assert "outcome is unknown" in note and "request_id LOST)" in note and "request_id RJ)" in note
         assert "request_id INTERNAL)" in note and "request_id SERVER)" in note
         assert "NO)" not in note and "R400" not in note
         # answered after the next command started (a backgrounded `pearl`, a long send): not the new command's
@@ -638,6 +638,55 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
         b.stop()
     assert refused_by_connect(ConnectError("rule 'token-expired': the session token expired"))
     assert not refused_by_connect(ConnectError("HTTP 502: bad gateway")) and not refused_by_connect(OSError())
+
+
+SENT_AS = "0x" + "5" * 64
+# Connect's words (signer_errors.SEND_UNKNOWN, mech_types.MechDepositUnknown) for a broadcast that may have landed
+SEND_UNKNOWN_TEXTS = {
+    "SENT": f"send failed while broadcasting: the transaction may have been sent as {SENT_AS} (the cause is in "
+    "Connect's log); read the hash's receipt (transaction_status) or the account's nonce before sending again",
+    "LANDED": f"the mech asked for a top-up (HTTP 402), and the safe's deposit {SENT_AS} was broadcast and may have "
+    "landed (the cause is in Connect's log).",
+}
+
+
+@pytest.mark.parametrize("route", ["mcp", "rest"])
+@pytest.mark.parametrize("words", ["SENT", "LANDED"])
+def test_the_kill_note_names_a_send_connect_says_may_have_landed(route, words):
+    """Connect's error answer that a broadcast may have landed (HTTP 400 over REST, isError over MCP) is no refusal:
+    the call is listed with the unknown outcomes, with the hash Connect names. Other error answers ran nothing."""
+    from olas_ocb_agent.broker import Broker, refused_by_connect
+    from olas_ocb_agent.policy import Policy
+
+    text = SEND_UNKNOWN_TEXTS[words]
+
+    class Upstream:
+        mcp_url, token = "http://upstream/mcp/", "t"
+
+        def call_tool_raw(self, name, args):
+            said = text if args["request_id"] == "U" else "execution reverted"
+            return {"content": [{"type": "text", "text": said}], "isError": True}
+
+        def rest(self, method, path, body=None):
+            raise ConnectError(f"HTTP 400: {text if body['request_id'] == 'U' else 'execution reverted'}")
+
+    b = Broker(Upstream(), Policy(mode="auto", default_chain="gnosis")).start()
+    try:
+        tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "data": "0x"}
+        for rid in ("U", "REFUSED"):
+            if route == "rest":
+                url = b.url.removesuffix("/mcp/") + "/safe-transaction"
+                assert _req(url, b.token, "POST", {**tx, "request_id": rid})[0] == 400
+            else:
+                body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+                body["params"] = {"name": "safe_transaction", "arguments": {**tx, "request_id": rid}}
+                assert _req(b.url, b.token, "POST", body)[1]["result"]["isError"]
+        note = b.command_killed()
+        assert "outcome is unknown" in note and f"safe_transaction (request_id U, tx {SENT_AS})" in note
+        assert "REFUSED" not in note
+    finally:
+        b.stop()
+    assert not refused_by_connect(ConnectError(f"HTTP 400: {text}"))
 
 
 def test_the_timeout_observation_carries_the_brokers_note(tmp_path):

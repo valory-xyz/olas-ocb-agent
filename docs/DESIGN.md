@@ -338,7 +338,8 @@ The policy sits in front of Connect's checks, never instead of them.
   command's pending calls are refused, and the kill note lists the value calls it already sent (tool, request_id,
   tx hash), those whose answer was lost or was an error that could follow a run (a timeout, a reset, a 5xx, a
   JSON-RPC error other than a protocol one: they may have run; an HTTP 4xx or a JSON-RPC protocol error ran
-  nothing) and the one being sent at the kill.
+  nothing, except Connect's own answer that the transaction "may have been sent" or a mech deposit "may have
+  landed", an HTTP 400 or `isError` result listed as unknown with its hash) and the one being sent at the kill.
   A call is listed only under the command it arrived under, not one started since (a backgrounded `pearl`).
 - **Every decision is logged:** each policy decision on a call (read-only passes aside) is an `approval` event in
   the session JSONL: tool, request_id, a short summary in base units, `allowed`, `by` (`user`, `auto`,

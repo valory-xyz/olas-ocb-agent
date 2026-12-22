@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import secrets
 import threading
 import time
@@ -42,11 +43,28 @@ def tx_hash_of(res) -> str | None:
 REFUSED_RPC_CODES = {-32700, -32600, -32601, -32602}
 
 
+# Connect's words for a broadcast that may have landed (SendUnknown, and the mech deposit's MechDepositUnknown): an
+# error answer (HTTP 400 over REST, isError over MCP) whose outcome is unknown, not a refusal.
+SEND_UNKNOWN_WORDS = ("the transaction may have been sent", "was broadcast and may have landed")
+TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
+
+
+def send_unknown(text) -> bool:
+    """Whether Connect's error answer says the call's transaction may have been sent."""
+    return isinstance(text, str) and any(w in text for w in SEND_UNKNOWN_WORDS)
+
+
+def hash_in(text: str) -> str | None:
+    """The first tx hash an error text names, if any."""
+    m = TX_HASH.search(text)
+    return m.group(0) if m else None
+
+
 def refused_by_connect(e: BaseException) -> bool:
     """Whether a send that raised was refused (an HTTP 4xx, a JSON-RPC protocol error) or never left (the token
     expired): nothing ran. Anything else (a timeout, a reset, a 5xx, a body that isn't JSON, any other JSON-RPC
-    error) may have run."""
-    if not isinstance(e, ConnectError):
+    error, an error saying the transaction may have been sent) may have run."""
+    if not isinstance(e, ConnectError) or send_unknown(str(e)):
         return False
     return e.code in REFUSED_RPC_CODES or str(e).startswith(("HTTP 4", "rule 'token-expired'"))
 
@@ -272,7 +290,7 @@ class Broker:
         """Send a value call upstream (MCP or REST): (True, call()) under the upstream lock, or (False, None) if the
         command that made it was killed since it arrived. The kill is checked here, right before the send: the call
         may have waited on an approval or a slow call ahead of it. While the call is being sent, a kill reports it
-        (command_killed); once sent, a value call Connect didn't refuse (or whose answer was lost) is kept for the
+        (command_killed); once sent, a value call Connect didn't refuse (or whose outcome is unknown) is kept for the
         kill note of the command it arrived under."""
         epoch, command = ticket
         rid = args.get("request_id") if isinstance(args, dict) else None
@@ -283,12 +301,18 @@ class Broker:
                     self._sending = (name, rid)
             if killed:
                 return False, None
-            res, ok, lost = None, False, False
+            res, ok, lost, tx = None, False, False, None
             try:
                 res = call()
-                ok = name in VALUE_TOOLS and not (isinstance(res, dict) and res.get("isError"))
+                failed = isinstance(res, dict) and res.get("isError")
+                ok = name in VALUE_TOOLS and not failed
+                if ok:
+                    tx = tx_hash_of(res)
+                elif failed and name in VALUE_TOOLS and send_unknown(text := decode_tool_result(res)):
+                    lost, tx = True, hash_in(text)  # Connect's answer: the transaction may have been sent
             except BaseException as e:
                 lost = name in VALUE_TOOLS and not refused_by_connect(e)  # it may have run: its outcome is unknown
+                tx = hash_in(str(e)) if lost else None
                 raise
             finally:
                 self._after_send()  # a test's hook: between the answer and the bookkeeping below
@@ -297,7 +321,7 @@ class Broker:
                     # sent (answered, or its answer lost): named in the kill note, even if the kill came while it was
                     # sent; only in its own command's list, not in one started since it arrived
                     if (ok or lost) and self._command == command:
-                        self._sent.append((name, rid, tx_hash_of(res) if ok else None, ok))
+                        self._sent.append((name, rid, tx, ok))
             return True, res
 
     def _after_send(self) -> None:
@@ -332,9 +356,9 @@ class Broker:
             )
         if lost := [c for c in sent if not c[3]]:
             notes.append(
-                "broker: the killed command sent these calls to Connect, but their answer was lost (a timeout or a "
-                f"broken connection), so they may have run: {listed(lost)}. Check their outcomes before doing any of "
-                "them again"
+                "broker: the killed command sent these calls to Connect, but their outcome is unknown (the answer was "
+                "lost to a timeout or a broken connection, or Connect said the transaction may have been sent), so "
+                f"they may have run: {listed(lost)}. Check their outcomes before doing any of them again"
             )
         if sending is not None:
             name, rid = sending

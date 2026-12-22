@@ -426,6 +426,30 @@ def test_an_exception_in_the_turn_still_prints_json(connect_ws, mock, monkeypatc
     assert out["error_detail"].startswith(type(exc).__name__) and out["model_calls"] == 0 and out["session_id"]
 
 
+@pytest.mark.parametrize("started", [False, True])
+def test_a_litellm_stream_that_breaks_after_its_first_chunk_may_have_paid(
+    connect_ws, mock, monkeypatch, tmp_path, capsys, started
+):
+    """A litellm stream that broke after its first chunk may be billed for the partial reply: counted as a call of
+    unknown cost, and `may_have_paid` is true. One that broke before any chunk is a provider error, not counted."""
+    mod, _, _ = _litellm(lambda msgs: "x")
+
+    def completion(**kw):
+        def stream():
+            if started:
+                yield types.SimpleNamespace(choices=[types.SimpleNamespace(delta=types.SimpleNamespace(content="pa"))])
+            raise _LitellmError("APIConnectionError: the stream broke")
+
+        return stream()
+
+    mod.completion = completion
+    monkeypatch.setitem(sys.modules, "litellm", mod)
+    assert cli.main([*_args(connect_ws, tmp_path, "--output", "json"), "-p", "hi"]) == 1
+    out, _ = _json(capsys)
+    assert out["error"] == "provider" and out["may_have_paid"] is started
+    assert out["model_calls"] == int(started) and out["cost_sources"] == ({"unknown": 1} if started else {})
+
+
 def test_error_detail_is_truncated_and_redacted(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-secret-value-123")
     e = RuntimeError("key or-secret-value-123, sk-abcdefghijklmnop, Bearer tok123, https://u:pw@h/x " + "y" * 3000)
