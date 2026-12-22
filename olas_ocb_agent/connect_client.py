@@ -20,7 +20,12 @@ from . import __version__
 
 
 class ConnectError(RuntimeError):
-    """A refusal or failure reported by the server (HTTP error or JSON-RPC/tool error)."""
+    """A refusal or failure reported by the server (HTTP error or JSON-RPC/tool error). `code` is the JSON-RPC error
+    code, for a JSON-RPC error."""
+
+    def __init__(self, *args, code=None):
+        super().__init__(*args)
+        self.code = code
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -174,7 +179,8 @@ class ConnectClient:
         if msg is None:
             raise ConnectError(f"empty response to {method}")
         if "error" in msg:
-            raise ConnectError(f"{method}: {msg['error'].get('message', msg['error'])}")
+            err = msg["error"]
+            raise ConnectError(f"{method}: {err.get('message', err)}", code=err.get("code"))
         return msg["result"]
 
     # ---- MCP -----------------------------------------------------------
