@@ -74,8 +74,9 @@ def test_rpc_body_parsing_and_errors(mock):
     }
     assert ConnectClient._parse_rpc_body({}, "  ") is None
     c = ConnectClient(mock.url, mock.token)
-    with pytest.raises(ConnectError, match="nope"):  # JSON-RPC error from the server
+    with pytest.raises(ConnectError, match="nope") as e:  # JSON-RPC error from the server, with its code
         c._rpc("no/such/method", {})
+    assert e.value.code == -32601
     with pytest.raises(ConnectError, match="HTTP 401"):
         ConnectClient(mock.url, "wrong").list_tools()
     with pytest.raises(ConnectError, match="unknown tool"):
@@ -590,8 +591,10 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
             rid = args.get("request_id")
             if rid == "LOST":
                 raise ConnectError("connect server unreachable: timed out")
-            if rid == "NO":
-                raise ConnectError("tools/call: bad arguments")
+            if rid == "NO":  # a protocol error: no tool ran
+                raise ConnectError("tools/call: bad arguments", code=-32602)
+            if rid in ("INTERNAL", "SERVER"):  # an internal or server-defined error: the tool may have run first
+                raise ConnectError("tools/call: it broke", code=-32603 if rid == "INTERNAL" else -32000)
             return {"content": [], "structuredContent": {"tx_hash": "0x" + "1" * 64}}
 
         def rest(self, method, path, body=None):
@@ -614,13 +617,14 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
 
         tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "data": "0x"}
         b.command_started()
-        assert mcp("LOST")["isError"] and mcp("NO")["isError"]
+        assert all(mcp(rid)["isError"] for rid in ("LOST", "NO", "INTERNAL", "SERVER"))
         assert _req(base + "/safe-transaction", b.token, "POST", {**tx, "request_id": "R400"})[0] == 400
         assert _req(base + "/safe-transaction", b.token, "POST", {**tx, "request_id": "RJ"})[0] == 200
         mcp("A")
         note = b.command_killed()
         assert "which answered them: safe_transaction (request_id A, tx 0x" in note
         assert "their answer was lost" in note and "request_id LOST)" in note and "request_id RJ)" in note
+        assert "request_id INTERNAL)" in note and "request_id SERVER)" in note
         assert "NO)" not in note and "R400" not in note
         # answered after the next command started (a backgrounded `pearl`, a long send): not the new command's
         b._after_send = b.command_started

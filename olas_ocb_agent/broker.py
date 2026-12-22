@@ -37,10 +37,18 @@ def tx_hash_of(res) -> str | None:
     return tx if isinstance(tx, str) and tx else None
 
 
+# JSON-RPC protocol errors: parse error, invalid request, method (or tool) not found, invalid params. The call never
+# reached a tool, so nothing ran. Any other code (-32603 internal error, a server-defined one) may come after it ran.
+REFUSED_RPC_CODES = {-32700, -32600, -32601, -32602}
+
+
 def refused_by_connect(e: BaseException) -> bool:
-    """Whether a send that raised was answered with a refusal (an HTTP 4xx, a JSON-RPC error) or never left (the
-    token expired): nothing ran. Anything else (a timeout, a reset, a 5xx, a body that isn't JSON) may have run."""
-    return isinstance(e, ConnectError) and str(e).startswith(("HTTP 4", "tools/call:", "rule 'token-expired'"))
+    """Whether a send that raised was refused (an HTTP 4xx, a JSON-RPC protocol error) or never left (the token
+    expired): nothing ran. Anything else (a timeout, a reset, a 5xx, a body that isn't JSON, any other JSON-RPC
+    error) may have run."""
+    if not isinstance(e, ConnectError):
+        return False
+    return e.code in REFUSED_RPC_CODES or str(e).startswith(("HTTP 4", "rule 'token-expired'"))
 
 
 def has_intent(args) -> bool:

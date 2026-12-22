@@ -272,6 +272,9 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
     not resend those as transient errors under a new key, or it may pay twice), `"harness"` (anything else, including
     a bad `--resume`),
     `"timeout"` (`--turn-seconds`) or `"terminated"` (SIGTERM). Any error exits non-zero.
+    `may_have_paid` (on every report) is true when the failed call may have been paid: the model counted it, at
+    its price or as unknown (and after a timeout or SIGTERM, which may leave a call in flight); false when nothing
+    was sent or nothing paid. A wrapper may retry a `"provider"` error only when `may_have_paid` is false.
   - session totals, restored across `--resume`: `model_calls`, `prompt_tokens`, `completion_tokens`, `cached_tokens`
     and `reasoning_tokens` (part of `completion_tokens`; both 0 where the provider doesn't report them), `cost_usd`
     (the agent's own figure: what OpenRouter billed, else tokens x price), `cost_sources`, `compactions`, `truncated`
