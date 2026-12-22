@@ -385,6 +385,7 @@ class ConnectModel:
         except ValueError as e:  # nothing sent: no attempt to count
             raise ModelError(f"Connect's model call failed: {e} ({self.url}): nothing was sent, nothing paid") from e
         pending = False  # an earlier attempt may have reached Connect and may yet be paid
+        start = self.spent  # what this call adds to `spent` is its cost, also when Ctrl-C cuts it short
 
         def restarted(headers) -> bool:
             """Learn the boot id an answer carries; whether it shows a restart after a pending attempt."""
@@ -440,13 +441,13 @@ class ConnectModel:
             except Exception:
                 raise
             except BaseException as e:  # Ctrl-C while Connect works, or while its error answer is read or priced:
-                e.model_cost = self._count_unknown()[0]  # it still pays the mech after the client hangs up
+                e.model_cost = self._interrupted(start)  # it still pays the mech after the client hangs up
                 raise
             try:
                 self.sleep(CONNECT_BACKOFF_S * 2**attempt)
             except BaseException as e:  # Ctrl-C between attempts: an earlier one may yet be paid
                 if pending:
-                    e.model_cost = self._count_unknown()[0]
+                    e.model_cost = self._interrupted(start)
                 raise
         raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
 
@@ -486,6 +487,12 @@ class ConnectModel:
         self.spent += left
         return left, f"counted as the rest of the model budget, ${left:.4f}"
 
+    def _interrupted(self, start: float) -> float:
+        """A call cut short (Ctrl-C) after it may have been paid: counted as unknown; what the call added to `spent`
+        since `start`, whatever was priced before the interrupt included, so the session's totals keep all of it."""
+        self._count_unknown()
+        return self.spent - start
+
     def _cost(self, answer: dict, restarted: bool = False) -> tuple[float, str]:
         """What a Connect answer cost, counted into `spent`: `usage.cost` (billed), else `connect.payment` priced in
         USD (priced) on the chain and mech the block names, else the rest of the budget (unknown). A null or
@@ -516,10 +523,11 @@ class ConnectModel:
         if self.budget is not None and self.spent >= self.budget:
             raise ModelError(f"model budget exhausted (${self.spent:.4f} of ${self.budget:.4f} spent)")
         answer, restarted = self._completion(messages)
+        start = self.spent
         try:
             cost, source = self._cost(answer, restarted)  # counted first: nothing below may lose a paid call's charge
         except BaseException as e:  # Ctrl-C while it is priced: the call was paid all the same
-            e.model_cost = self._count_unknown()[0]
+            e.model_cost = self._interrupted(start)
             raise
         try:
             content = _content(answer)

@@ -627,6 +627,30 @@ def test_ctrl_c_while_an_error_answer_is_read_or_priced_counts_as_unknown():
     assert e.value.model_cost == 0.05 and model.spent == 0.05
 
 
+@pytest.mark.parametrize("budget", [None, 0.05])
+def test_ctrl_c_right_after_a_charge_is_priced_keeps_it_in_the_reported_cost(budget):
+    """A Ctrl-C after the priced amount is added to `spent` but before the raise: the reported model_cost holds it
+    (the session's cost and cost limit keep it), and `spent` doesn't count it twice."""
+    charged = {"error": {"type": model_mod.CHARGED, "code": "x", "message": "m", "payment": 5,
+                         "connect": {"chain": "base", "mech": LLM_MECH}}}  # fmt: skip
+    paid = {"choices": [{"message": {"content": "hi"}}], "connect": {"chain": "base", "mech": LLM_MECH, "payment": 5}}
+    for step, outcome in (("_price_charge", _http_error(424, json.dumps(charged).encode())), ("_cost", None)):
+        model = _offline(budget)
+        model.price_payment = lambda units, chain, mech: 0.002
+        real = getattr(model, step)
+
+        def then_interrupt(*a, real=real):
+            real(*a)
+            raise KeyboardInterrupt
+
+        setattr(model, step, then_interrupt)
+        model._send = _faults(outcome or ({}, json.dumps(paid).encode()))
+        with pytest.raises(KeyboardInterrupt) as e:
+            model.query(MSGS)
+        expected = 0.002 if budget is None else 0.05  # no budget: the price; else the rest of it, the price included
+        assert e.value.model_cost == pytest.approx(expected) and model.spent == pytest.approx(expected)
+
+
 def test_connect_failing_itself_is_told_apart_from_its_refusals():
     """Unreachable, gone, restarted or out of retries with no answer: ConnectUnavailable (a provider failure). A
     refusal Connect answered stays a plain ModelError."""
