@@ -265,7 +265,10 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
 - **`--output json`** prints one JSON object on stdout, also when the turn fails or times out:
   - the turn: `reply`, `session_id`, `done` (the turn ended on `DONE:`), `error` and `error_detail` (truncated,
     secrets redacted). `error` is null on success, else `"model"` (a model budget or cap), `"provider"` (the model
-    API, Connect's chat endpoint or the network failed, after retries), `"harness"` (anything else, including a bad `--resume`),
+    API, Connect's chat endpoint or the network failed, after retries; for a `connect:` model this includes calls that
+    may have been paid and were counted as unknown: retries run out, Connect restarted or went away. A wrapper must
+    not resend those as transient errors under a new key, or it may pay twice), `"harness"` (anything else, including
+    a bad `--resume`),
     `"timeout"` (`--turn-seconds`) or `"terminated"` (SIGTERM). Any error exits non-zero.
   - session totals, restored across `--resume`: `model_calls`, `prompt_tokens`, `completion_tokens`, `cached_tokens`
     and `reasoning_tokens` (part of `completion_tokens`; both 0 where the provider doesn't report them), `cost_usd`
