@@ -52,10 +52,14 @@ def test_find_mcp_config_reads_the_shim_env_first_and_passes_over_a_denied_confi
         return real_is_file(p)
 
     monkeypatch.setattr(Path, "is_file", is_file)
-    with pytest.raises(FileNotFoundError, match="not readable here"):
-        find_mcp_config(inner)
+    monkeypatch.chdir(inner)
+    with pytest.raises(FileNotFoundError, match="not readable here"):  # `pearl` (no start): passed over
+        find_mcp_config()
+    # the harness's own read (a start) fails closed: never a parent's config, another Connect's token
+    with pytest.raises(PermissionError):
+        find_mcp_config(connect_ws)
     (connect_ws / "ocb-agent" / ".mcp.json").write_text(shim.read_text())
-    assert find_mcp_config(inner)[0] == "http://broker/mcp/"  # the shim below it is found first anyway
+    assert find_mcp_config()[0] == "http://broker/mcp/"  # the shim below it is found first anyway
 
 
 def test_rpc_body_parsing_and_errors(mock):
@@ -525,6 +529,15 @@ def test_the_kill_note_lists_the_value_calls_the_command_already_sent():
         assert f"safe_transaction (request_id R, tx 0x{'2' * 64})" in note
         assert "Check their outcomes" in note
         assert b.command_killed() == ""  # listed once
+        # a kill that lands between Connect's answer and the bookkeeping: the call is still named, never in neither
+        notes = []
+        b._after_send = lambda: notes.append(b.command_killed())
+        b.command_started()
+        mcp("safe_transaction", {**tx, "request_id": "RACE"})
+        b._after_send = lambda: None
+        assert "request_id RACE" in notes[0]
+        b.command_started()  # the next command starts with its own list
+        assert b.command_killed() == ""
     finally:
         b.stop()
     assert tx_hash_of("text") is None and tx_hash_of({"tx_hash": ""}) is None

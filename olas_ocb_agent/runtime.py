@@ -111,12 +111,14 @@ class Runtime:
     lock_fd: int | None = None  # the agent directory's lock (lock_workspace), released at close
 
     def close(self):
-        self.shell.close()
-        if self.broker:
-            self.broker.stop()
-            self.workspace.remove_shim()  # only if it is still this session's
-        unlock_workspace(self.lock_fd)
-        self.lock_fd = None
+        try:
+            self.shell.close()
+            if self.broker:
+                self.broker.stop()
+                self.workspace.remove_shim()  # only if it is still this session's
+        finally:  # whatever failed above, the directory is free for the next session
+            unlock_workspace(self.lock_fd)
+            self.lock_fd = None
 
 
 _NO_CONNECT = (

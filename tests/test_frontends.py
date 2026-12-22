@@ -99,6 +99,9 @@ def test_pearl_cli_commands(connect_ws, mock, monkeypatch, capsys):
     cap = capsys.readouterr()
     assert "== wallet_info ==" in cap.out and "unknown tool 'nope'" in cap.err
     assert pearl_cli.main(["help"]) == 2 and "name a tool" in capsys.readouterr().err
+    assert pearl_cli.main(["help", "wallet_info", "wallet_info"]) == 0  # a name given twice is shown once
+    out = capsys.readouterr().out
+    assert out.count("parameters:") == 1 and "==" not in out
     assert pearl_cli.main(["wallet_info"]) == 0 and '"eoa"' in capsys.readouterr().out
     assert pearl_cli.main(["mech_result", "request_id=x"]) == 1  # tool error
     assert pearl_cli.main(["safe_transaction", "--chain"]) == 1  # flag without a value

@@ -259,15 +259,20 @@ class Broker:
                     self._sending = (name, rid)
             if killed:
                 return False, None
+            res, ok = None, False
             try:
                 res = call()
+                ok = name in VALUE_TOOLS and not (isinstance(res, dict) and res.get("isError"))
             finally:
-                self._sending = None
-            if name in VALUE_TOOLS and not (isinstance(res, dict) and res.get("isError")):
-                with self._count_lock:
-                    if self.epoch == epoch:  # not killed while it was being sent (that note names it already)
+                self._after_send()  # a test's hook: between the answer and the bookkeeping below
+                with self._count_lock:  # one step: the call is never in neither place for a kill to miss
+                    self._sending = None
+                    if ok:  # sent and answered: named in the kill note, even if the kill came while it was sent
                         self._sent.append((name, rid, tx_hash_of(res)))
             return True, res
+
+    def _after_send(self) -> None:
+        """Nothing; tests replace it to land a kill between Connect's answer and the bookkeeping."""
 
     def command_started(self) -> None:
         """A new shell command: the value calls sent for the one before it are no longer the running command's."""

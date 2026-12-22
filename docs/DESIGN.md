@@ -328,7 +328,8 @@ The policy sits in front of Connect's checks, never instead of them.
   Approved `request_id`s are saved the moment they are approved, so `--resume` doesn't ask again.
 - **One deadline per broker call**: an `ask` approval is refused (`approval-timeout`) 10 minutes after the
   call arrives. The time the broker holds a command's calls (an approval, an upstream send) is added to that
-  command's deadline, up to that 10-minute cap: the clock pauses, it never restarts. So the agent never sees a
+  command's deadline, up to that 10-minute cap: the clock pauses, it never restarts. Every request the broker
+  handles counts as a hold, reads included; the hard cap bounds the total. So the agent never sees a
   timeout for a call that is then sent, and the command's own work after it keeps the rest of its budget. A killed
   command's pending calls are refused, and the kill note lists the value calls it already sent (tool, request_id,
   tx hash) and the one being sent at the kill.

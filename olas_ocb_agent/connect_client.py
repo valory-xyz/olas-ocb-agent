@@ -40,8 +40,9 @@ def find_mcp_config(start: str | os.PathLike | None = None, server: str = "pearl
     names comes first (this session's shim, wherever the cwd is), then the walk from the cwd.
 
     Same discovery as Connect's signer_client.py, so a shim .mcp.json in the agent's directory shadows the real one
-    in the workspace root. A directory on the way the sandbox closes (the workspace root's .mcp.json is denied) is
-    passed over, not an error.
+    in the workspace root. Without a `start` (`pearl` in the sandbox), a config the sandbox closes (the workspace
+    root's .mcp.json is denied) is passed over. With one (the harness reading the workspace's config), an unreadable
+    config is an error: never a parent's, which could be another Connect with another token.
     """
     if start is None and (shim := os.environ.get(SHIM_ENV)):
         with contextlib.suppress(FileNotFoundError):
@@ -53,7 +54,9 @@ def find_mcp_config(start: str | os.PathLike | None = None, server: str = "pearl
         try:
             if path.is_file():
                 return _entry(path, server)
-        except PermissionError:  # closed to this process (the sandbox): keep looking
+        except PermissionError:  # closed to this process (the sandbox): keep looking, in the sandbox only
+            if start is not None:
+                raise
             denied.append(str(path))
     why = f" ({', '.join(denied)} not readable here)" if denied else ""
     raise FileNotFoundError(f".mcp.json not found in cwd or parents{why}")

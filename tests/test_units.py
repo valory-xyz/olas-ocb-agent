@@ -8,7 +8,16 @@ from pathlib import Path
 
 import pytest
 
-from olas_ocb_agent.agent import LAST_STEP, NOT_RUN, Agent, AgentConfig, Session, count_turns, is_request
+from olas_ocb_agent.agent import (
+    LAST_STEP,
+    NOT_RUN,
+    NOT_RUN_RECORD,
+    Agent,
+    AgentConfig,
+    Session,
+    count_turns,
+    is_request,
+)
 from olas_ocb_agent.model import ScriptedModel
 from olas_ocb_agent.policy import Policy, SessionCaps, _int, summarize
 from olas_ocb_agent.sandbox import BWRAP, SandboxUnavailable, wrapper_for
@@ -47,8 +56,8 @@ def test_step_limit_and_tool_call_session_state(tmp_path):
     assert "step limit" in a.send("go")
     assert '"type": "state"' in sess.path.read_text()
     # the last call was told so; its tool call wasn't run, and is answered, so the history stays valid
-    assert a.messages[-3]["content"] == LAST_STEP and a.messages[-1]["content"] == "not run: step limit reached"
-    assert sh.run("true")["returncode"] == 0 and a.messages[-2]["tool_calls"][0]["id"] == "c"
+    assert a.messages[-4]["content"] == LAST_STEP and a.messages[-2]["content"] == "not run: step limit reached"
+    assert a.messages[-3]["tool_calls"][0]["id"] == "c" and a.messages[-1]["content"] == NOT_RUN_RECORD
     sh.close()
 
 
@@ -75,11 +84,17 @@ def test_the_last_allowed_call_answers_instead_of_running_a_command(tmp_path):
     assert LAST_STEP not in seen[0] and seen[1][-1] == LAST_STEP and marks.read_text() == "x\n"
     assert count_turns(a.messages) == 1 and [m for m in a.messages if is_request(m)][-1]["content"] == "go"
     seen.clear()
-    a = Agent(model=model([cmd, "checking once more\n" + cmd]), shell=sh, system_prompt="s")
+    sess = Session.new(tmp_path / "s")
+    a = Agent(model=model([cmd, "checking once more\n" + cmd]), shell=sh, system_prompt="s", session=sess)
     a.config.step_limit = 2
     out = a.send("go")
     assert out.startswith("checking once more") and out.endswith(NOT_RUN.format(limit=2))
     assert marks.read_text() == "x\nx\n"  # the second command did not run
+    # the history says so, for the next turn and after --resume; never counted as a request of the user's
+    assert a.messages[-1]["content"] == NOT_RUN_RECORD and not is_request(a.messages[-1])
+    resumed = Agent.resume(sess, model(["ok"]), sh, "s")
+    assert resumed.messages[-1]["content"] == NOT_RUN_RECORD and count_turns(resumed.messages) == 1
+    assert resumed.send("and now?") == "ok" and NOT_RUN_RECORD in seen[-1]
     a = Agent(model=model([cmd]), shell=sh, system_prompt="s", config=AgentConfig(step_limit=1))  # first is last
     assert a.send("go").endswith(NOT_RUN.format(limit=1)) and marks.read_text() == "x\nx\n"
 
@@ -94,6 +109,10 @@ def test_the_last_allowed_call_answers_instead_of_running_a_command(tmp_path):
     assert Agent(model=model(["DONE: ok"]), shell=sh, system_prompt="s", config=unattended).send("go") == "ok"
     empty = Agent(model=model([""]), shell=sh, system_prompt="s", config=AgentConfig(step_limit=1))
     assert empty.send("go") == "[ocb-agent] step limit 1 reached for this turn."
+    assert empty.messages[-1]["role"] == "assistant"  # no nudge left behind after the last reply
+    # the cost limit stops the turn before its last call: no last-step note is left behind either
+    capped = Agent(model=model([]), shell=sh, system_prompt="s", config=AgentConfig(step_limit=1, cost_limit=0.0))
+    assert "cost limit" in capped.send("go") and capped.messages[-1]["content"] == "go"
     sh.close()
 
 

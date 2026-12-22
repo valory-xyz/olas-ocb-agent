@@ -995,6 +995,45 @@ def test_a_second_session_in_the_same_workspace_refuses_to_start(connect_ws, moc
     assert c.workspace.shim_path.is_symlink() and (connect_ws / "AGENTS.md").exists()
 
 
+def test_removing_the_shim_never_hangs_follows_or_reads_a_planted_file(connect_ws, mock):
+    """What the agent may leave at the shim's path by exit (a FIFO, a big file, a link) is left alone, at once."""
+    from olas_ocb_agent.workspace import Workspace
+
+    ws = Workspace.open(connect_ws)
+    ws.remove_shim()  # this session wrote none: nothing to remove
+    ws.install_shim({"mcpServers": {}})
+    shim = ws.shim_path
+    big = "x" * 10_000_000
+    planted = [("big", lambda: shim.write_text(big)), ("link", lambda: shim.symlink_to(connect_ws / "AGENTS.md"))]
+    if hasattr(os, "mkfifo"):
+        planted.append(("fifo", lambda: os.mkfifo(shim)))
+    for name, plant in planted:
+        shim.unlink()
+        plant()
+        t = time.monotonic()
+        ws.remove_shim()  # a FIFO opened for reading would block here without O_NONBLOCK
+        assert time.monotonic() - t < 2 and (shim.exists() or shim.is_symlink()), name
+    shim.unlink()
+    ws.remove_shim()  # gone already: nothing to do
+    ws.install_shim({"mcpServers": {}})
+    ws.remove_shim()
+    assert not shim.exists()  # still ours: removed
+
+
+def test_close_releases_the_lock_even_if_stopping_fails(connect_ws, mock):
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    real_stop = rt.broker.stop
+
+    def broken():
+        real_stop()
+        raise OSError("stop failed")
+
+    rt.broker.stop = broken
+    with pytest.raises(OSError, match="stop failed"):
+        rt.close()
+    build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none").close()  # not left locked
+
+
 def test_a_plain_directory_session_is_locked_too(tmp_path):
     from olas_ocb_agent.runtime import WorkspaceBusy
 
@@ -1132,3 +1171,4 @@ def test_the_prompt_names_the_agent_safe_and_its_actionable_chains(connect_ws, m
         "session's start).\n"
     )
     assert wallet_line({}) == "" and wallet_line({"x": {"safe": "0xA"}}) == ""
+    assert wallet_line(["not", "a", "dict"]) == "" and wallet_line(None) == ""  # a malformed /wallet: no line

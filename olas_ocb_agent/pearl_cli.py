@@ -161,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if cmd == "help":  # one or more tools in one call
             tools = {t["name"]: t for t in client.list_tools()}
+            rest = list(dict.fromkeys(rest))  # each tool once
             unknown = [n for n in rest if n not in tools]
             for i, name in enumerate(n for n in rest if n in tools):
                 t = tools[name]

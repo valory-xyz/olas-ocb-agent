@@ -7,6 +7,8 @@ import json
 import os
 import platform
 import re
+import shlex
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -154,7 +156,7 @@ class Workspace:
         return self.agent_dir / ".mcp.json"
 
     def install_shim(self, shim: dict) -> None:
-        self._shim_text = json.dumps(shim, indent=2)
+        self._shim_text = json.dumps(shim)  # one line: the same bytes on disk on every OS, for remove_shim
         write_file(self.shim_path, self._shim_text, 0o600)
         gi = self.agent_dir / ".gitignore"
         if gi.is_symlink() or not gi.exists():
@@ -163,10 +165,23 @@ class Workspace:
     def remove_shim(self) -> None:
         """Remove the shim at exit, only if it is still the one this session wrote (its broker URL and token): a
         shim another session wrote since is left alone."""
-        if self._shim_text is None or self.shim_path.is_symlink():
+        if self._shim_text is None:
             return
-        with contextlib.suppress(OSError):
-            if self.shim_path.read_text() == self._shim_text:
+        mine = self._shim_text.encode()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:  # not followed (a link), never blocking (a FIFO the agent planted), never read past our size
+            fd = os.open(self.shim_path, flags)
+        except OSError:
+            return
+        try:
+            st = os.fstat(fd)
+            same = stat.S_ISREG(st.st_mode) and st.st_size == len(mine) and os.read(fd, len(mine) + 1) == mine
+        except OSError:  # pragma: no cover - a file that can't be read once open
+            same = False
+        finally:
+            os.close(fd)
+        if same:
+            with contextlib.suppress(OSError):
                 self.shim_path.unlink()
 
     def install_bin(self) -> dict:
@@ -181,12 +196,10 @@ class Workspace:
         if gi.is_symlink() or not gi.exists():
             write_file(gi, "*\n", 0o644)
         shim = {SHIM_ENV: str(self.shim_path)} if self.connect else {}
-        export = "".join(f'{k}="{v}" ' for k, v in shim.items())
-        write_file(
-            self.bin_dir / "pearl",
-            f'#!/bin/sh\n{export}PYTHONPATH="{PKG_PARENT}" exec "{sys.executable}" -m olas_ocb_agent.pearl_cli "$@"\n',
-            0o755,
-        )
+        q = shlex.quote  # a path with a quote, a $ or a backtick is still one word, never shell code
+        export = "".join(f"{k}={q(v)} " for k, v in shim.items())
+        run = f'exec {q(sys.executable)} -m olas_ocb_agent.pearl_cli "$@"'
+        write_file(self.bin_dir / "pearl", f"#!/bin/sh\n{export}PYTHONPATH={q(str(PKG_PARENT))} {run}\n", 0o755)
         return {
             **shim,
             "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
@@ -273,7 +286,9 @@ def wallet_line(chains: dict) -> str:
     """One prompt line from Connect's GET /wallet at start: the agent Safe's address on each actionable chain (no
     balances, which change). "" when no chain is actionable or no Safe is named."""
     by_safe: dict[str, list[str]] = {}
-    for chain, entry in (chains or {}).items():
+    if not isinstance(chains, dict):  # a malformed /wallet answer: no line, never a failed start
+        return ""
+    for chain, entry in chains.items():
         if isinstance(entry, dict) and entry.get("actionable") and isinstance(entry.get("safe"), str):
             by_safe.setdefault(entry["safe"], []).append(chain)
     if not by_safe:
@@ -320,7 +335,7 @@ def build_system_prompt(
         os=f"{platform.system()} {platform.machine()}",
         cwd=ws.agent_dir,
         sandbox=sandbox_desc,
-        connect_section=CONNECT_SECTION.format(agent_dir=ws.agent_dir, wallet_line=wallet_line(chains or {}))
+        connect_section=CONNECT_SECTION.format(agent_dir=ws.agent_dir, wallet_line=wallet_line(chains))
         if ws.connect
         else "",
         skills_section=skills,

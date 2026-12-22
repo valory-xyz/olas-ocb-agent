@@ -110,6 +110,8 @@ LAST_STEP = (
     "you found and did, and what is left to do. A command in this reply will not be run."
 )
 NOT_RUN = "[ocb-agent] step limit {limit} reached for this turn: the command in the last reply was not run."
+# Kept in the history after such a turn, so a later turn (or --resume) doesn't take the command for one that ran
+NOT_RUN_RECORD = "[ocb-agent] The command in your previous reply was not run: that turn reached its step limit."
 
 OBSERVATION = "<returncode>{rc}</returncode>{timeout}\n<output>\n{output}\n</output>"
 DROPPED = (
@@ -137,14 +139,14 @@ KEEP_OUTPUTS = 50  # saved command outputs kept in .ocb-agent/outputs (the newes
 def is_request(m: dict) -> bool:
     """A message the user wrote: not an observation (tagged when it is logged), a nudge, the last-step note or a
     compaction summary."""
-    skip = (SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP)
+    skip = (SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD)
     return m["role"] == "user" and not m.get("observation") and not str(m.get("content") or "").startswith(skip)
 
 
 def count_turns(messages: list[dict]) -> int:
     """The user's requests in a message list, read from the text: for sessions saved before the turn count was (and
     before observations were tagged)."""
-    skip = ("<returncode>", SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP)
+    skip = ("<returncode>", SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD)
     return sum(1 for m in messages if m["role"] == "user" and not str(m.get("content") or "").startswith(skip))
 
 
@@ -507,11 +509,11 @@ class Agent:
             if getattr(self.shell, "closed", False):  # the session was closed under a running turn
                 return self._stop(SHELL_CLOSED, ui)
             last = step == limit - 1
-            if last:  # the model answers on its last call, rather than the turn ending on a command's output
-                self._add({"role": "user", "content": LAST_STEP})
             self._fit(ui)
             if self.cost >= self.config.cost_limit:  # checked before each model call: no call starts past the limit
                 return self._stop(COST_LIMIT.format(limit=self.config.cost_limit, cost=self.cost), ui)
+            if last:  # the model answers on its last call, rather than the turn ending on a command's output
+                self._add({"role": "user", "content": LAST_STEP})
             self._check_send()
             reply, timing = self._query(self.messages, on_token=ui.on_token, ui=ui)
             self._count(reply)
@@ -575,6 +577,8 @@ class Agent:
             self._add(message, timing)
             if last and cmd is not None:
                 return self._not_run(text, ui)
+            if last and cmd is None and not text.strip():  # an empty last reply: the turn ends, no nudge left behind
+                break
             if last and cmd is None and text.strip() and self.config.unattended:  # its answer, DONE: or not
                 done = text.lstrip().upper().startswith("DONE")
                 return text.lstrip()[5:].lstrip() if done else text
@@ -606,6 +610,8 @@ class Agent:
         """The turn's end when the last allowed reply holds a command anyway: its text, and a note that the command
         was not run."""
         note = NOT_RUN.format(limit=self.config.step_limit)
+        self._add({"role": "user", "content": NOT_RUN_RECORD})  # the history says so, for later turns and --resume
+        self._save_state()
         ui.on_info(note)
         return f"{text.rstrip()}\n\n{note}" if text.strip() else note
 
