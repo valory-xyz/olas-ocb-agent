@@ -1,0 +1,131 @@
+"""What a launcher hands the agent: --session-id (recorded, and sent to Connect with each mech_request) and --log-dir
+(the timing log, ocb.log). Both are optional: without them nothing changes."""
+
+import json
+import re
+import uuid
+
+import pytest
+
+from olas_ocb_agent.agent import Agent, Session, TimingLog
+from olas_ocb_agent.caps import SessionCaps
+from olas_ocb_agent.model import ModelError, ScriptedModel
+from olas_ocb_agent.runtime import build, timing_log
+
+NO_CAPS = SessionCaps(enabled=False)  # no scoped token: the mock's mech answers without a max_payment
+
+LINE = re.compile(r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3}\] \[INFO\] \[ocb\] (\w+) (\{.*\})( \[session=(\S+)\])?$")
+
+
+def _lines(path):
+    out = []
+    for line in path.read_text().splitlines():
+        m = LINE.match(line)
+        assert m, line
+        out.append((m.group(1), json.loads(m.group(2)), m.group(4)))
+    return out
+
+
+def test_the_session_id_is_recorded_sent_with_mech_requests_and_logged(connect_ws, mock, tmp_path):
+    sid = f"connect-{uuid.uuid4()}"
+    logs = tmp_path / "agent" / "ocb"  # missing: created
+    model = ScriptedModel(["```bash\necho hi\n```", "Done."])
+    rt = build(
+        connect_ws,
+        model=model,
+        approval="auto",
+        sandbox="none",
+        caps=NO_CAPS,
+        sessions_dir=tmp_path / "sessions",
+        launch_session_id=sid,
+        log_dir=logs,
+    )
+    sent = []
+    real = rt.broker.upstream.call_tool_raw
+    rt.broker.upstream.call_tool_raw = lambda name, args, meta=None: (sent.append((name, args)), real(name, args))[1]
+    try:
+        r = rt.shell.run("pearl mech_request prompt=hi tool=prediction-online request_id=r1")
+        assert r["returncode"] == 0, r["output"]
+        assert rt.shell.run("pearl wallet_info")["returncode"] == 0
+        assert rt.agent.send("go") == "Done."
+    finally:
+        rt.close()
+    (mech,) = [args for name, args in sent if name == "mech_request"]
+    assert mech["session_id"] == sid and mech["request_id"] == "r1"  # the launch's id, added by the broker
+    assert all("session_id" not in args for name, args in sent if name != "mech_request")
+    agent = rt.agent
+    (launch,) = [e for e in agent.session.events() if e["type"] == "launch"]
+    assert launch["session_id"] == sid and launch["log_dir"] == str(logs) and launch["resumed"] is False
+    assert Session(agent.session.path).replay()[1]["launch_session_id"] == sid
+    lines = _lines(logs / "ocb.log")
+    assert [event for event, _, _ in lines] == ["session_start", "model_call", "command", "model_call"]
+    assert all(fields["session_id"] == sid and tag == sid for _, fields, tag in lines)
+    assert all(fields["agent_session"] == agent.session.id for _, fields, _ in lines)
+    calls = [fields for event, fields, _ in lines if event == "model_call"]
+    assert len(calls) == 2 and all(c["outcome"] == "answered" and c["dur_s"] >= 0 for c in calls)
+    (cmd,) = [fields for event, fields, _ in lines if event == "command"]
+    assert cmd["returncode"] == 0 and cmd["timed_out"] is False and "idempotency_key" not in calls[0]
+
+
+def test_without_the_flags_nothing_is_logged_or_sent(connect_ws, mock, tmp_path):
+    rt = build(connect_ws, model=ScriptedModel(["Done."]), approval="auto", sandbox="none", caps=NO_CAPS)
+    sent = []
+    real = rt.broker.upstream.call_tool_raw
+    rt.broker.upstream.call_tool_raw = lambda name, args, meta=None: (sent.append((name, args)), real(name, args))[1]
+    try:
+        r = rt.shell.run("pearl mech_request prompt=hi tool=prediction-online request_id=r2")
+        assert r["returncode"] == 0, r["output"]
+        assert rt.agent.send("go") == "Done."
+    finally:
+        rt.close()
+    assert "session_id" not in sent[0][1] and rt.broker.session_id is None
+    assert rt.agent.timing_log is None and rt.agent.launch_session_id is None
+    assert not [e for e in rt.agent.session.events() if e["type"] == "launch"]
+    assert "launch_session_id" not in Session(rt.agent.session.path).replay()[1]
+
+
+def test_a_log_dir_alone_logs_without_a_session_tag(connect_ws, mock, tmp_path):
+    rt = build(connect_ws, model=ScriptedModel(["Done."]), approval="auto", sandbox="none", log_dir=tmp_path)
+    try:
+        rt.agent.send("go")
+    finally:
+        rt.close()
+    lines = _lines(tmp_path / "ocb.log")
+    assert [e for e, _, _ in lines] == ["session_start", "model_call"]
+    assert all(fields["session_id"] is None and tag is None for _, fields, tag in lines)
+
+
+def test_a_log_dir_that_cant_be_written_is_said_once_and_the_session_goes_on(tmp_path, capsys):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    assert timing_log(blocker / "ocb", "s") is None  # under a file: can't be made
+    assert "no timing log" in capsys.readouterr().err
+    assert timing_log(None, "s") is None
+    log = TimingLog(tmp_path / "gone" / "ocb.log", "s")
+    log.write("command", {})  # its folder went away: the line is dropped, nothing raised
+
+
+class Keyed(ScriptedModel):
+    last_key = "k1"
+
+
+class Failing:
+    last_key = "k2"
+
+    def query(self, messages, on_token=None):
+        e = ModelError("paid, no text")
+        e.model_cost, e.model_cost_source = 0.002, "priced"
+        raise e
+
+
+def test_model_calls_log_their_key_cost_and_failure(tmp_path):
+    agent = Agent(model=Keyed(["Done."]), shell=None, system_prompt="sys")
+    agent.timing_log = TimingLog(tmp_path / "ocb.log", "s")
+    agent.send("go")
+    agent.model = Failing()
+    with pytest.raises(ModelError):
+        agent.send("again")
+    (_, ok, _), (_, failed, _) = _lines(tmp_path / "ocb.log")
+    assert ok["idempotency_key"] == "k1" and ok["outcome"] == "answered" and ok["agent_session"] is None
+    assert failed["idempotency_key"] == "k2" and failed["outcome"] == "failed" and failed["error"] == "ModelError"
+    assert (failed["cost"], failed["cost_source"]) == (0.002, "priced")

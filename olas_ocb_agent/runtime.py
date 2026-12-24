@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
-from .agent import Agent, AgentConfig, Session, count_turns
+from .agent import Agent, AgentConfig, Session, TimingLog, count_turns
 from .broker import Broker
 from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
@@ -198,10 +198,13 @@ def build(
     shell_env: dict | None = None,
     allow_brief_edits: bool = False,
     token_ttl: int = SESSION_TOKEN_TTL_S,
+    launch_session_id: str | None = None,
+    log_dir: Path | None = None,
 ) -> Runtime:
     """model_budget: USD that a connect: model's calls may consume this session (default $0.05). allow_brief_edits:
     in a plain directory, let the agent write AGENTS.md and CLAUDE.md (read-only by default; a Connect workspace's
-    brief is always read-only)."""
+    brief is always read-only). launch_session_id: the launcher's session id (--session-id), recorded in the session
+    log and ocb.log and sent with each mech_request. log_dir: where ocb.log, the timing log, goes (--log-dir)."""
     if model_budget is not None and math.isinf(model_budget):  # no budget: nothing to convert or count against
         model_budget = None
     ws = Workspace.open(
@@ -358,6 +361,12 @@ def build(
         raise
     policy.on_record = agent._save_state  # a call the broker approved is saved at once
     policy.on_decision = agent.log_approval  # and every decision on a call, in the session log
+    if launch_session_id is not None or log_dir is not None:
+        agent.launch_session_id = launch_session_id
+        if broker is not None:
+            broker.session_id = launch_session_id
+        agent.timing_log = timing_log(log_dir, launch_session_id)
+        agent.log_launch(log_dir=None if log_dir is None else str(log_dir), version=__version__, resumed=bool(resume))
     return Runtime(
         agent=agent,
         workspace=ws,
@@ -367,6 +376,22 @@ def build(
         sandbox_desc=sandbox_desc,
         lock_fd=lock_fd,
     )
+
+
+def timing_log(log_dir: Path | None, session_id: str | None) -> TimingLog | None:
+    """ocb.log in log_dir (created if missing), or None: no --log-dir, or a folder that can't be made or written,
+    which is said once on stderr; the session goes on without the log."""
+    if log_dir is None:
+        return None
+    path = Path(log_dir) / "ocb.log"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8"):
+            pass
+    except OSError as e:
+        print(f"ocb-agent: warning: no timing log: {path} can't be written ({e})", file=sys.stderr)
+        return None
+    return TimingLog(path, session_id)
 
 
 def session_started(sid: str) -> str:

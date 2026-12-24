@@ -315,6 +315,7 @@ class ConnectModel:
     connect = True  # a marketplace model Connect pays for: its spend is in USD, against --model-budget
     sleep = staticmethod(time.sleep)  # between attempts (tests replace it)
     timeout = CONNECT_TIMEOUT_S
+    last_key: str | None = None  # the Idempotency-Key of the latest call
 
     # The chat mech's request limit is 100,000 bytes: it refuses a longer prompt and still charges for it. The request
     # is the messages as JSON, which is the agent's own measure of the history: it keeps the history under 90,000
@@ -384,7 +385,7 @@ class ConnectModel:
         A 4xx answer without a Connect body (other than a timeout, an in-flight or a paid status) is no answer of
         Connect's endpoint: nothing was paid, it isn't resent, and a 404 or 405 says this Connect has no chat
         endpoint."""
-        key = uuid.uuid4().hex
+        key = self.last_key = uuid.uuid4().hex  # the agent's timing log names it (Connect's completion id ends with it)
         body = json.dumps({"model": self.model, "messages": messages}).encode()  # no `stop`: the chat mech ignores it
         try:
             req = self._request(body, key)

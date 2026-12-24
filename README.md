@@ -319,6 +319,19 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
     repeatable). This is how a launcher such as Pearl trusts the skills it ships;
   - `--shell-env KEY=VALUE`: a variable for the agent's shell only, e.g. a logging web proxy (repeatable; `PATH`,
     `HOME`, `BASH_ENV`, `ENV`, `LD_*`, `DYLD_*` and the variables the harness sets for the shell are refused).
+- **Launcher settings** (both optional, for a launcher such as Pearl Connect; without them nothing changes):
+  - `--session-id ID`: the launcher's session id (1 to 128 printable ASCII characters, no spaces). It is recorded in
+    the session file (a `launch` event, and `launch_session_id` in the saved state) and on every line of the timing
+    log, and the broker adds it to each `mech_request` it forwards as Connect's `session_id`, so Connect's own timing
+    lines name it. Connect's chat completions endpoint takes no session id, so the model's calls don't carry it; they
+    are joined by their `Idempotency-Key`, which the timing log names.
+  - `--log-dir DIR`: the folder (created if missing) where the agent writes `ocb.log`, its timing log: one line per
+    model call and per command, after a `session_start` line, in the shape of Connect's timing lines:
+    `[<UTC time>] [INFO] [ocb] <event> {json} [session=<id>]`. The JSON holds `session_id`, `agent_session` (the
+    session file's id), and the call's or command's `dur_s`; a model call adds `outcome` (`answered` or `failed`,
+    with `error`), `ttft_s` where a token streamed, `cost`, `cost_source` and, for a `connect:` model,
+    `idempotency_key`; a command adds `returncode` and `timed_out`. A folder that can't be written is said once on
+    stderr, and the session goes on without the log.
 
 ## Development
 

@@ -410,6 +410,13 @@ def _sha256(v: str) -> str:
     return v.lower()
 
 
+def _launch_id(v: str) -> str:
+    """--session-id: one token of printable characters, at most 128 (it goes on log lines as it is)."""
+    if not re.fullmatch(r"[!-~]{1,128}", v):
+        raise argparse.ArgumentTypeError(f"expected an id of 1 to 128 printable ASCII characters, no spaces, got {v!r}")
+    return v
+
+
 # What --shell-env may not set: the harness's own shell setup (Workspace.install_bin's variables, PATH first, so
 # `pearl` stays the harness's), HOME, and what makes bash or the loader run other code.
 SHELL_ENV_RESERVED = {"PATH", "HOME", "BASH_ENV", "ENV", "PAGER", "GIT_PAGER", "PIP_NO_INPUT"}
@@ -724,6 +731,19 @@ def main(argv=None) -> int:
         "a launcher such as Pearl passes one for each skill it ships",
     )
     headless.add_argument(
+        "--session-id",
+        type=_launch_id,
+        metavar="ID",
+        help="the launcher's session id (Pearl Connect passes its own): recorded in the session log and the timing "
+        "log, and sent to Connect with each mech_request",
+    )
+    headless.add_argument(
+        "--log-dir",
+        type=Path,
+        metavar="DIR",
+        help="write the timing log, ocb.log (one line per model call and per command), into DIR",
+    )
+    headless.add_argument(
         "--shell-env",
         type=_shell_env,
         action="append",
@@ -893,6 +913,8 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
             shell_env=dict(a.shell_env),
             allow_brief_edits=a.allow_brief_edits,
             token_ttl=token_ttl(a),
+            launch_session_id=a.session_id,
+            log_dir=a.log_dir,
         )
     except Exception as e:  # a bad --resume, a sandbox that can't start: JSON mode still reports
         if isinstance(e, SessionNotFound):  # what there is to resume (stderr, in either mode)

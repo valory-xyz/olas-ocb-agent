@@ -20,6 +20,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from itertools import accumulate
 from pathlib import Path
 
@@ -347,6 +348,25 @@ class Session:
         return messages, state
 
 
+class TimingLog:
+    """`ocb.log` in the launcher's --log-dir: one line per model call and per command, in the shape of Connect's own
+    timing lines, `[<UTC time>] [INFO] [ocb] <event> {json} [session=<id>]`, so the two logs join on the launch's
+    session id (and a connect: model call on its Idempotency-Key, which Connect's completion id ends with). A line
+    that can't be written is dropped: the log never stops the session."""
+
+    def __init__(self, path: Path, session_id: str | None = None):
+        self.path, self.session_id = path, session_id
+        self._lock = threading.Lock()
+
+    def write(self, event: str, fields: dict) -> None:
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime("%Y-%m-%d %H:%M:%S,") + f"{now.microsecond // 1000:03d}"
+        tail = f" [session={self.session_id}]" if self.session_id else ""
+        line = f"[{stamp}] [INFO] [ocb] {event} {json.dumps({'session_id': self.session_id, **fields})}{tail}\n"
+        with contextlib.suppress(OSError), self._lock, self.path.open("a", encoding="utf-8") as f:
+            f.write(line)
+
+
 @dataclass
 class UI:
     """Callbacks; the CLI prints, the eval runner records, tests ignore."""
@@ -378,6 +398,8 @@ class Agent:
     cost_sources: dict = field(default_factory=dict)  # model calls per cost source: billed (by the provider), estimate
     n_turns: int = 0  # the user's requests this session (send calls)
     last_request: str = ""  # the latest of them (first 500 characters), for the recap on --resume
+    launch_session_id: str | None = None  # the launcher's session id (--session-id), saved in the session's state
+    timing_log: TimingLog | None = None  # ocb.log in the launcher's --log-dir
     # monotonic start of the current turn (of the agent, before its first turn): events log `t` from it
     t0: float = field(default=0.0, init=False, repr=False)
     _summary_after: int = field(default=0, init=False, repr=False)  # after a failed summary: no other before this call
@@ -440,13 +462,21 @@ class Agent:
         try:
             reply = self.model.query(messages, on_token=token)
         except BaseException as e:  # Ctrl-C too: a call interrupted after it went out may have been paid
-            if (cost := getattr(e, "model_cost", None)) is not None:  # a failed call the model counted all the same
-                self._count({"cost": cost, "cost_source": getattr(e, "model_cost_source", "unknown")})
+            cost = getattr(e, "model_cost", None)
+            source = None if cost is None else getattr(e, "model_cost_source", "unknown")
+            if cost is not None:  # a failed call the model counted all the same
+                self._count({"cost": cost, "cost_source": source})
             self._save_state()
+            failed = {"outcome": "failed", "error": type(e).__name__, "dur_s": _secs(time.monotonic() - start)}
+            self._timing("model_call", failed | {"cost": cost, "cost_source": source})
             raise
         timing = {"dur_s": _secs(time.monotonic() - start)}
         if first:
             timing["ttft_s"] = _secs(first[0] - start)
+        self._timing(
+            "model_call",
+            {"outcome": "answered", **timing, "cost": reply.get("cost"), "cost_source": reply.get("cost_source")},
+        )
         if ui is not None and reply.get("notice"):  # what the model wants the user to know about this call
             ui.on_info(f"[ocb-agent] {reply['notice']}")
         return reply, timing
@@ -455,10 +485,30 @@ class Agent:
         """A shell command: (output, timing), `dur_s` from sending it to its returncode."""
         start = time.monotonic()
         out = self.shell.run(cmd)
-        return out, {"dur_s": _secs(time.monotonic() - start)}
+        ran = {"dur_s": _secs(time.monotonic() - start)}
+        self._timing("command", {**ran, "returncode": out.get("returncode"), "timed_out": bool(out.get("timed_out"))})
+        return out, ran
 
     def _t(self) -> float:
         return _secs(time.monotonic() - self.t0)
+
+    def _timing(self, event: str, fields: dict) -> None:
+        """A line in ocb.log (--log-dir), when there is one: the agent's session, and a connect: model call's
+        Idempotency-Key."""
+        if self.timing_log is None:
+            return
+        head = {"agent_session": self.session.id if self.session else None}
+        if event == "model_call" and (key := getattr(self.model, "last_key", None)):
+            head["idempotency_key"] = key
+        self.timing_log.write(event, head | fields)
+
+    def log_launch(self, **fields) -> None:
+        """What the launcher handed this process (--session-id, --log-dir): a `launch` event in the session log, the
+        launch's session id in the session's state, and a `session_start` line in ocb.log."""
+        if self.session:
+            self.session.append({"type": "launch", "session_id": self.launch_session_id, **fields, "t": self._t()})
+        self._save_state()
+        self._timing("session_start", fields)
 
     def _count(self, reply: dict) -> None:
         """Every model call, the turn's and compaction's summary alike: one call, its cost and its tokens."""
@@ -490,6 +540,8 @@ class Agent:
                 "last_request": self.last_request,
                 **(self.ledger.snapshot() if self.ledger else {}),
             }
+            if self.launch_session_id:
+                state["launch_session_id"] = self.launch_session_id
             if self.shell is not None:
                 state["cwd"] = self.shell.cwd
             self.session.append({"type": "state", "state": state, "t": self._t()})
