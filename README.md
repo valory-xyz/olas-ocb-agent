@@ -113,7 +113,8 @@ ocb-agent --version
   answer; a charged or possibly-charged answer is never resent (a charged one is priced from the payment it names).
   One exception, as a new call: when the mech was paid and answered no text (`mech-answer-unusable`), the agent
   compacts the history and asks once more under a new key, unless the budget is spent; both calls are counted. If
-  that one answers no text too, the turn goes on with the error as the step's observation.
+  that one answers no text too, the turn goes on with the error as the step's observation. This happens once per
+  turn: a later answer with no text in the same turn ends it.
   Only a refused connection or a host name that doesn't resolve counts as never sent. Connect remembers a key in
   memory only, so once an attempt may have reached it, a sign that Connect restarted (a refused connection, or a
   changed `x-connect-boot-id`, read before the first call and kept across calls) stops the call, counted as unknown,

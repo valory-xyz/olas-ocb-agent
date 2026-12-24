@@ -158,7 +158,9 @@ and the observation says so.
     `mech-answer-unusable` one (paid, no text) is the only paid error the agent asks again after: it compacts the
     history (the usual summary) and sends one new call under a new `Idempotency-Key`, unless `--model-budget` or
     `--cost-limit` is spent, before or after the summary. If that call answers no text too, the error is the step's
-    observation and the turn goes on (on the turn's last step it ends the turn, as any model error). An answer with no
+    observation and the turn goes on (on the turn's last step it ends the turn, as any model error). It asks again
+    once per turn: a later `mech-answer-unusable` in the same turn ends the turn, so a mech that keeps failing
+    costs a turn at most three paid calls with no text, and one summary. An answer with no
     text (blank content) is a model error, not an empty reply, with its cost counted. Calls stop once it is spent,
     and the spend is saved in the session for `--resume`. A charge still unknown (unpriced, or a possibly paid
     failure) counts as the rest of the budget, with the cost source `unknown`; the agent counts that call in its calls, cost and cost

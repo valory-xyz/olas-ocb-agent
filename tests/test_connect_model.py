@@ -1256,6 +1256,19 @@ def test_two_unusable_answers_become_the_steps_observation(base_mock):
     assert agent_mod.count_turns(agent.messages) == 1
 
 
+def test_the_turn_asks_again_once_then_a_later_unusable_answer_ends_it(base_mock):
+    """Once per turn: after the second attempt's failure became an observation, the next unusable answer ends the
+    turn (three paid calls, not two per step); the next turn may ask again."""
+    base_mock.s.llm_backend = lambda messages: "All done."
+    base_mock.s.completion_faults += ["unusable"] * 4
+    agent, compactions = _priced_agent(base_mock)
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 3 and agent.n_calls == 3 and len(compactions) == 1
+    assert agent.send("again") == "All done."  # a new turn: the fourth fault, asked again once, then answered
+    assert len(base_mock.s.completion_requests) == 5 and len(compactions) == 2
+
+
 def test_two_unusable_answers_on_the_last_step_end_the_turn(base_mock):
     base_mock.s.completion_faults += ["unusable", "unusable"]
     agent, _ = _priced_agent(base_mock, step_limit=1)

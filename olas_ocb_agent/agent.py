@@ -403,6 +403,7 @@ class Agent:
     # monotonic start of the current turn (of the agent, before its first turn): events log `t` from it
     t0: float = field(default=0.0, init=False, repr=False)
     _summary_after: int = field(default=0, init=False, repr=False)  # after a failed summary: no other before this call
+    _asked_again: bool = field(default=False, init=False, repr=False)  # this turn asked again after no usable answer
 
     def __post_init__(self):
         self.t0 = time.monotonic()
@@ -556,6 +557,7 @@ class Agent:
         """One user turn: loop until the model replies without an action. Returns that reply."""
         ui = ui or UI()
         self.t0 = time.monotonic()  # the turn's events log `t` from here
+        self._asked_again = False
         self._check_room({"role": "user", "content": user_text})
         self._add({"role": "user", "content": user_text})
         self.n_turns += 1
@@ -674,15 +676,16 @@ class Agent:
     def _ask(self, note: list[dict], ui: UI, last: bool) -> tuple[dict | None, dict]:
         """A turn's model call: (reply, timing). A paid call that answered no text (AnswerUnusable, and only that)
         is asked once more, as a new call under a new Idempotency-Key, after the history is compacted; both calls
-        are counted. Not when the budget is spent (the model budget, or --cost-limit), before or after the
-        compaction: then the first error goes up, as before. If the second call answers no text too: (None,
+        are counted. Once per turn: a later one in the same turn goes up, as before. Not when the budget is spent
+        (the model budget, or --cost-limit), before or after the compaction: then the first error goes up. If the second call answers no text too: (None,
         {"error": its text}), for the turn to go on with; on the turn's last step, that error goes up."""
         try:
             return self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
         except AnswerUnusable as e:
             first = e
-        if self._spent():
+        if self._asked_again or self._spent():  # once per turn: a mech that keeps failing ends the turn
             raise first
+        self._asked_again = True
         ui.on_info(f"[ocb-agent] {first}; compacting the history and asking once more")
         self.compact(ui, tail=self._budget()[1] / 2)
         if self._spent():  # the summary call may have spent what was left
