@@ -525,6 +525,7 @@ class ConnectModel:
         return self._count_unknown()[0], "unknown"
 
     def query(self, messages: list[dict], on_token: Callable[[str], None] | None = None) -> dict:
+        self.last_key = None  # a call refused here, before any key, names none (never the previous call's)
         if refusal := expired(self.expires_at, ConnectClient.clock()):
             raise ModelError(f"Connect's model call failed: {explain(refusal)}")
         if self.budget is not None and self.spent >= self.budget:

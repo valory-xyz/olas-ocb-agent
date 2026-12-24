@@ -1211,10 +1211,12 @@ def test_an_expired_model_token_is_refused_here_with_the_hint(base_mock, monkeyp
     model = make_model("connect:chat@base", client, 0.05)
     model.slept, model.sleep = [], lambda s: None
     assert model.expires_at == 1_060 and model.query(MSGS)["cost_source"] == "billed"
+    assert model.last_key == base_mock.s.completion_requests[0]["key"]
     now[0] = 1_060.0
     with pytest.raises(ModelError, match=r"rule 'token-expired'.*not sent to Connect.*the user can restart"):
         model.query(MSGS)
     assert len(base_mock.s.completion_requests) == 1
+    assert model.last_key is None  # refused before any key: the timing log names none, not the previous call's
 
 
 def _priced_agent(m, budget=0.05, **config):
