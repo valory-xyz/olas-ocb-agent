@@ -385,7 +385,10 @@ def test_defaults_are_unchanged(connect_ws, mock, monkeypatch):
         *(["-p", "x", "--turn-seconds", v] for v in ("0", "nan", "-3")),
         ["-p", "x", "--trusted-skill-hash", "ab" * 31],  # too short
         ["-p", "x", "--trusted-skill-hash", "zz" * 32],  # not hex
-        *(["-p", "x", "--session-id", v] for v in ("", "has space", "line\nbreak", "x" * 129, "café")),
+        *(
+            ["-p", "x", "--session-id", v]
+            for v in ("", "has space", "line\nbreak", "x" * 129, "café", "x] [session=y", "a=b", "[x")
+        ),
         ["-p", "x", "--shell-env", "NOVALUE"],
         ["-p", "x", "--shell-env", "=v"],
         *(

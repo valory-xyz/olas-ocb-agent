@@ -321,7 +321,7 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
   - `--shell-env KEY=VALUE`: a variable for the agent's shell only, e.g. a logging web proxy (repeatable; `PATH`,
     `HOME`, `BASH_ENV`, `ENV`, `LD_*`, `DYLD_*` and the variables the harness sets for the shell are refused).
 - **Launcher settings** (both optional, for a launcher such as Pearl Connect; without them nothing changes):
-  - `--session-id ID`: the launcher's session id (1 to 128 printable ASCII characters, no spaces). It is recorded in
+  - `--session-id ID`: the launcher's session id (1 to 128 letters, digits, `.`, `_`, `:` or `-`). It is recorded in
     the session file (a `launch` event, and `launch_session_id` in the saved state) and on every line of the timing
     log, and the broker adds it to each `mech_request` it forwards as Connect's `session_id`, so Connect's own timing
     lines name it. Connect's chat completions endpoint takes no session id, so the model's calls don't carry it; they

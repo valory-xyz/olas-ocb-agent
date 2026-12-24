@@ -411,9 +411,9 @@ def _sha256(v: str) -> str:
 
 
 def _launch_id(v: str) -> str:
-    """--session-id: one token of printable characters, at most 128 (it goes on log lines as it is)."""
-    if not re.fullmatch(r"[!-~]{1,128}", v):
-        raise argparse.ArgumentTypeError(f"expected an id of 1 to 128 printable ASCII characters, no spaces, got {v!r}")
+    """--session-id: 1 to 128 of letters, digits and . _ : - (it goes on log lines as it is, inside [session=...])."""
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", v):
+        raise argparse.ArgumentTypeError(f"expected an id of 1 to 128 letters, digits, '.', '_', ':' or '-', got {v!r}")
     return v
 
 
