@@ -469,6 +469,8 @@ def test_the_brief_sets_retry_sleep_and_refusal_rules(tmp_path):
     assert "retry it at most once" in prompt and "Don't sleep or poll for long" in prompt
     assert "A refusal, by the user, the broker's policy or Connect, is final" in prompt
     assert "don't retry the call or route around it" in prompt
+    assert "A tool that fails for an upstream reason (an indexer or subgraph down, a remote service error)" in prompt
+    assert "won't recover within the turn: report the failure, and don't route around it." in prompt
 
 
 def test_the_brief_states_the_safety_defaults(tmp_path, connect_ws):

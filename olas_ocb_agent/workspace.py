@@ -238,6 +238,8 @@ anything a person at a terminal can: research, write and run code, manage files{
   for long (no sleep over a few seconds, no long wait loops).
 - A refusal, by the user, the broker's policy or Connect, is final: don't retry the call or route around it
   (another tool, another account, split amounts). Tell the user what was refused.
+- A tool that fails for an upstream reason (an indexer or subgraph down, a remote service error) won't recover
+  within the turn: report the failure, and don't route around it.
 
 ## Environment
 - OS: {os}. Working directory: {cwd}. Sandbox: {sandbox}.
