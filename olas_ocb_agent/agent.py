@@ -685,8 +685,9 @@ class Agent:
         """A turn's model call: (reply, timing). A paid call that answered no text (AnswerUnusable, and only that)
         is asked once more, as a new call under a new Idempotency-Key, after the history is compacted; both calls
         are counted. Once per turn: a later one in the same turn goes up, as before. Not when the budget is spent
-        (the model budget, or --cost-limit), before or after the compaction: then the first error goes up. If the second call answers no text too: (None,
-        {"error": its text}), for the turn to go on with; on the turn's last step, that error goes up."""
+        (the model budget, or --cost-limit), before or after the compaction: then the first error goes up. If the
+        second call answers no text too: (None, {"error": its text}), for the turn to go on with; on the turn's last
+        step, that error goes up."""
         try:
             return self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
         except AnswerUnusable as e:
