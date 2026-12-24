@@ -345,7 +345,8 @@ scripts/check.sh
 - **ruff** check and format must pass (line length 120; rules in pyproject). A `noqa` needs a one-line reason;
   `# pragma: no cover` only with a reason.
 - **The gate:** `scripts/check.sh`, also run in CI (`.github/workflows/check.yml`).
-- Tests run against `tests/mock_connect/`, the agent's own Connect test double (a copy of OnchainBench's mock).
+- Tests run against `tests/mock_connect/`, the agent's own Connect test double, kept in this repository: a local
+  server with Connect's MCP tools, REST routes and chat completions endpoint on a fake chain (no network, no money).
 
 ## Contributing and security
 

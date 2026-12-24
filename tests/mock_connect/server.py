@@ -1,4 +1,4 @@
-"""The agent's Connect test double: a copy of OnchainBench's mock Connect, with the agent's chain table.
+"""The agent's own Connect test double, kept in this repository, with the agent's chain table.
 
 A mock Pearl Connect server: same MCP tools and REST routes, fake chain, real-shaped answers.
 
