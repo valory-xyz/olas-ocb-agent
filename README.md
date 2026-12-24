@@ -111,6 +111,9 @@ ocb-agent --version
   cut-off or unreadable answer, a plain-text 5xx) are retried, 3 times at most (after 2, 4 and 8 s); so is the same
   key still running (`request-in-flight`), which may yet be paid: the resend under the same key gets that request's
   answer; a charged or possibly-charged answer is never resent (a charged one is priced from the payment it names).
+  One exception, as a new call: when the mech was paid and answered no text (`mech-answer-unusable`), the agent
+  compacts the history and asks once more under a new key, unless the budget is spent; both calls are counted. If
+  that one answers no text too, the turn goes on with the error as the step's observation.
   Only a refused connection or a host name that doesn't resolve counts as never sent. Connect remembers a key in
   memory only, so once an attempt may have reached it, a sign that Connect restarted (a refused connection, or a
   changed `x-connect-boot-id`, read before the first call and kept across calls) stops the call, counted as unknown,

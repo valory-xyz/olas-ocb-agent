@@ -15,13 +15,15 @@ import urllib.request
 import pytest
 from mock_connect.server import LLM_MECH, MockConnect, MockState
 
+from olas_ocb_agent import agent as agent_mod
 from olas_ocb_agent import cli
 from olas_ocb_agent import model as model_mod
-from olas_ocb_agent.agent import UI, Agent, Session
+from olas_ocb_agent.agent import UI, Agent, AgentConfig, Session
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError
 from olas_ocb_agent.model import (
     CONNECT_BACKOFF_S,
     CONNECT_RETRIES,
+    AnswerUnusable,
     ConnectModel,
     ConnectRefusal,
     ContextTooLarge,
@@ -1212,4 +1214,79 @@ def test_an_expired_model_token_is_refused_here_with_the_hint(base_mock, monkeyp
     now[0] = 1_060.0
     with pytest.raises(ModelError, match=r"rule 'token-expired'.*not sent to Connect.*the user can restart"):
         model.query(MSGS)
+    assert len(base_mock.s.completion_requests) == 1
+
+
+def _priced_agent(m, budget=0.05, **config):
+    """An agent on the mock's chat mech, its charged answers priced (so the budget isn't spent by one)."""
+    model = make_model("connect:chat@base", ConnectClient(m.url, m.token), budget, lambda units, c, mech: units / 1e6)
+    model.sleep = lambda s: None
+    compactions = []
+    agent = Agent(model=model, shell=None, system_prompt="sys", config=AgentConfig(**config))
+    real = agent.compact
+    agent.compact = lambda ui=None, tail=0: (compactions.append(tail), real(ui, tail))[1]
+    return agent, compactions
+
+
+def test_an_unusable_answer_is_asked_again_once_after_compaction(base_mock):
+    """A paid call that answered no text: the history is compacted, then one new call under a new key; both are
+    counted."""
+    base_mock.s.llm_backend = lambda messages: "All done."
+    base_mock.s.completion_faults.append("unusable")
+    agent, compactions = _priced_agent(base_mock)
+    infos = []
+    assert agent.send("hi", UI(on_info=infos.append)) == "All done."
+    keys = [r["key"] for r in base_mock.s.completion_requests]
+    assert len(keys) == 2 and len(set(keys)) == 2  # a new call, never a resend under the first key
+    assert len(compactions) == 1 and "asking once more" in infos[0]
+    price = base_mock.s.mechs[LLM_MECH]["price"] / 10**6
+    assert agent.n_calls == 2 and agent.cost == pytest.approx(2 * price) and agent.model.spent == agent.cost
+    assert agent.cost_sources == {"priced": 1, "billed": 1}
+
+
+def test_two_unusable_answers_become_the_steps_observation(base_mock):
+    base_mock.s.llm_backend = lambda messages: "All done."
+    base_mock.s.completion_faults += ["unusable", "unusable"]
+    agent, _ = _priced_agent(base_mock)
+    assert agent.send("hi") == "All done."  # the turn went on, and answered
+    assert len(base_mock.s.completion_requests) == 3 and agent.n_calls == 3
+    note = agent.messages[-2]
+    assert note["role"] == "user" and note["content"].startswith(agent_mod.UNUSABLE_HEAD)
+    assert "no completion" in note["content"] and not agent_mod.is_request(note)
+    assert agent_mod.count_turns(agent.messages) == 1
+
+
+def test_two_unusable_answers_on_the_last_step_end_the_turn(base_mock):
+    base_mock.s.completion_faults += ["unusable", "unusable"]
+    agent, _ = _priced_agent(base_mock, step_limit=1)
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 2 and agent.n_calls == 2
+
+
+def test_an_unusable_answer_is_not_asked_again_once_the_budget_is_spent(base_mock):
+    base_mock.s.completion_charge_names = False  # unpriced: counted as the rest of the budget
+    base_mock.s.completion_faults.append("unusable")
+    agent, compactions = _priced_agent(base_mock)
+    with pytest.raises(AnswerUnusable, match="counted as the rest of the model budget"):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 1 and not compactions and agent.cost == 0.05
+
+
+def test_an_unusable_answer_is_not_asked_again_once_the_summary_spent_the_rest(base_mock):
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock, cost_limit=1.0)
+    agent.compact = lambda ui=None, tail=0: setattr(agent, "cost", 1.0)  # the summary reached --cost-limit
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 1
+
+
+@pytest.mark.parametrize("fault", ["pending", "possibly"])
+def test_other_paid_errors_are_never_asked_again(base_mock, fault):
+    base_mock.s.completion_faults.append(fault)
+    agent, compactions = _priced_agent(base_mock)
+    with pytest.raises(ModelError) as e:
+        agent.send("hi")
+    assert not isinstance(e.value, AnswerUnusable) and not compactions
     assert len(base_mock.s.completion_requests) == 1

@@ -38,6 +38,11 @@ class ConnectUnavailable(ModelError):
     """Connect itself failed: unreachable, gone or restarted, or no answer after the retries (a provider failure)."""
 
 
+class AnswerUnusable(ModelError):
+    """Connect's `mech-answer-unusable`: the chat mech was paid and answered no text. The call itself is never
+    resent; the agent may ask again, as a new call under a new Idempotency-Key, once it has compacted the history."""
+
+
 def boot_id(headers) -> str | None:
     """Connect's `x-connect-boot-id` (fixed per process) from response headers; None when absent."""
     return headers.get("x-connect-boot-id") if hasattr(headers, "get") else None
@@ -249,13 +254,14 @@ class ConnectRefusal:
         if self.code == "context_length_exceeded":
             return ContextTooLarge(f"{self.message}; /compact, or start a new session")
         hint = CONNECT_HINTS.get(self.code)
+        paid = AnswerUnusable if self.code == "mech-answer-unusable" else ModelError
         if self.priced:
-            return ModelError(
+            return paid(
                 f"Connect's model call failed: {self.message} ({hint + '; ' if hint else ''}it was paid for: not "
                 f"resent; {self.counted})"
             )
         if self.counts_unknown():
-            return ModelError(
+            return paid(
                 f"Connect's model call failed: {self.message} ({hint + '; ' if hint else ''}it may have been paid "
                 f"for: not resent; its cost is unknown, {self.counted})"
             )

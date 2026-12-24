@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from itertools import accumulate
 from pathlib import Path
 
-from .model import ContextTooLarge
+from .model import AnswerUnusable, ContextTooLarge
 from .shell import ELIDED, MAX_OUTPUT
 from .workspace import safe_dir, write_file
 
@@ -112,6 +112,11 @@ LAST_STEP = (
 NOT_RUN = "[ocb-agent] step limit {limit} reached for this turn: the command in the last reply was not run."
 # Kept in the history after such a turn, so a later turn (or --resume) doesn't take the command for one that ran
 NOT_RUN_RECORD = "[ocb-agent] The command in your previous reply was not run: that turn reached its step limit."
+# A paid model call that answered no text, asked again after compaction and still without one: the turn goes on
+UNUSABLE_HEAD = "[ocb-agent] The model call returned no usable answer twice"
+UNUSABLE = (
+    UNUSABLE_HEAD + " (both were paid): {error}. Nothing was run. Run the next command in one ```bash block, or answer."
+)
 
 OBSERVATION = "<returncode>{rc}</returncode>{timeout}\n<output>\n{output}\n</output>"
 DROPPED = (
@@ -139,14 +144,14 @@ KEEP_OUTPUTS = 50  # saved command outputs kept in .ocb-agent/outputs (the newes
 def is_request(m: dict) -> bool:
     """A message the user wrote: not an observation (tagged when it is logged), a nudge, the last-step note or a
     compaction summary."""
-    skip = (SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD)
+    skip = (SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD, UNUSABLE_HEAD)
     return m["role"] == "user" and not m.get("observation") and not str(m.get("content") or "").startswith(skip)
 
 
 def count_turns(messages: list[dict]) -> int:
     """The user's requests in a message list, read from the text: for sessions saved before the turn count was (and
     before observations were tagged)."""
-    skip = ("<returncode>", SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD)
+    skip = ("<returncode>", SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD, UNUSABLE_HEAD)
     return sum(1 for m in messages if m["role"] == "user" and not str(m.get("content") or "").startswith(skip))
 
 
@@ -517,7 +522,11 @@ class Agent:
             # no stale "last call" behind for the next turn
             note = [{"role": "user", "content": LAST_STEP}] if last else []
             self._check_send()
-            reply, timing = self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
+            reply, timing = self._ask(note, ui, last)
+            if reply is None:  # no usable answer twice: the error is the step's observation, and the turn goes on
+                self._add({"role": "user", "content": UNUSABLE.format(error=timing["error"])})
+                self._save_state()
+                continue
             for m in note:
                 self._add(m)
             self._count(reply)
@@ -609,6 +618,37 @@ class Agent:
             self._add({"role": "user", "content": seen, "observation": True}, ran)
             self._save_state()
         return self._stop(f"[ocb-agent] step limit {self.config.step_limit} reached for this turn.", ui)
+
+    def _ask(self, note: list[dict], ui: UI, last: bool) -> tuple[dict | None, dict]:
+        """A turn's model call: (reply, timing). A paid call that answered no text (AnswerUnusable, and only that)
+        is asked once more, as a new call under a new Idempotency-Key, after the history is compacted; both calls
+        are counted. Not when the budget is spent (the model budget, or --cost-limit), before or after the
+        compaction: then the first error goes up, as before. If the second call answers no text too: (None,
+        {"error": its text}), for the turn to go on with; on the turn's last step, that error goes up."""
+        try:
+            return self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
+        except AnswerUnusable as e:
+            first = e
+        if self._spent():
+            raise first
+        ui.on_info(f"[ocb-agent] {first}; compacting the history and asking once more")
+        self.compact(ui, tail=self._budget()[1] / 2)
+        if self._spent():  # the summary call may have spent what was left
+            raise first
+        self._check_send()
+        try:
+            return self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
+        except AnswerUnusable as e:
+            if last:
+                raise
+            return None, {"error": str(e)}
+
+    def _spent(self) -> bool:
+        """Whether no other model call may start: the model's budget (--model-budget) or the session's cost limit
+        is spent."""
+        budget = getattr(self.model, "budget", None)
+        over = budget is not None and getattr(self.model, "spent", 0.0) >= budget
+        return over or self.cost >= self.config.cost_limit
 
     def _not_run(self, text: str, ui: UI) -> str:
         """The turn's end when the last allowed reply holds a command anyway: its text, and a note that the command

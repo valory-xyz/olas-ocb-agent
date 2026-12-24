@@ -153,7 +153,11 @@ and the observation says so.
     billed cost; without it (absent or null), by `connect.payment` priced through the payment asset of the chain and
     mech the `connect` block names (cost source `priced`; without both names, unknown).
     A `connect_charged` error (424: the answer pending, or a delivery with no completion) is priced the same way
-    from its `payment` and its `connect` block's `chain` and `mech`, and is unknown without them. An answer with no
+    from its `payment` and its `connect` block's `chain` and `mech`, and is unknown without them. A
+    `mech-answer-unusable` one (paid, no text) is the only paid error the agent asks again after: it compacts the
+    history (the usual summary) and sends one new call under a new `Idempotency-Key`, unless `--model-budget` or
+    `--cost-limit` is spent, before or after the summary. If that call answers no text too, the error is the step's
+    observation and the turn goes on (on the turn's last step it ends the turn, as any model error). An answer with no
     text (blank content) is a model error, not an empty reply, with its cost counted. Calls stop once it is spent,
     and the spend is saved in the session for `--resume`. A charge still unknown (unpriced, or a possibly paid
     failure) counts as the rest of the budget, with the cost source `unknown`; the agent counts that call in its calls, cost and cost
