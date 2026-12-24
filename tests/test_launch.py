@@ -2,6 +2,7 @@
 (the timing log, ocb.log). Both are optional: without them nothing changes."""
 
 import json
+import os
 import re
 import uuid
 
@@ -103,6 +104,20 @@ def test_a_log_dir_that_cant_be_written_is_said_once_and_the_session_goes_on(tmp
     assert timing_log(None, "s") is None
     log = TimingLog(tmp_path / "gone" / "ocb.log", "s")
     log.write("command", {})  # its folder went away: the line is dropped, nothing raised
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="no O_NOFOLLOW (Windows): links aren't refused there")
+def test_a_symlinked_ocb_log_is_never_written_through(tmp_path, capsys):
+    """The harness writes ocb.log outside the sandbox: a link planted in its place is refused, at start (said once)
+    and on every line, and the file it points to is left alone."""
+    target = tmp_path / "victim"
+    target.write_text("keep\n")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "ocb.log").symlink_to(target)
+    assert timing_log(logs, "s") is None and "no timing log" in capsys.readouterr().err
+    TimingLog(logs / "ocb.log", "s").write("command", {})  # swapped in later: the line is dropped
+    assert target.read_text() == "keep\n"
 
 
 class Keyed(ScriptedModel):

@@ -348,6 +348,14 @@ class Session:
         return messages, state
 
 
+def append_nofollow(path: Path, text: str) -> None:
+    """Append text to path, created if missing, never through a symlink (where the OS can refuse one: not on
+    Windows): the harness writes it outside the sandbox, so a link the agent planted must not redirect the write."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(text)
+
+
 class TimingLog:
     """`ocb.log` in the launcher's --log-dir: one line per model call and per command, in the shape of Connect's own
     timing lines, `[<UTC time>] [INFO] [ocb] <event> {json} [session=<id>]`, so the two logs join on the launch's
@@ -363,8 +371,8 @@ class TimingLog:
         stamp = now.strftime("%Y-%m-%d %H:%M:%S,") + f"{now.microsecond // 1000:03d}"
         tail = f" [session={self.session_id}]" if self.session_id else ""
         line = f"[{stamp}] [INFO] [ocb] {event} {json.dumps({'session_id': self.session_id, **fields})}{tail}\n"
-        with contextlib.suppress(OSError), self._lock, self.path.open("a", encoding="utf-8") as f:
-            f.write(line)
+        with contextlib.suppress(OSError), self._lock:
+            append_nofollow(self.path, line)
 
 
 @dataclass

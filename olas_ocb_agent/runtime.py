@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
-from .agent import Agent, AgentConfig, Session, TimingLog, count_turns
+from .agent import Agent, AgentConfig, Session, TimingLog, append_nofollow, count_turns
 from .broker import Broker
 from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
@@ -386,8 +386,7 @@ def timing_log(log_dir: Path | None, session_id: str | None) -> TimingLog | None
     path = Path(log_dir) / "ocb.log"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8"):
-            pass
+        append_nofollow(path, "")  # a symlinked ocb.log is refused here, said once
     except OSError as e:
         print(f"ocb-agent: warning: no timing log: {path} can't be written ({e})", file=sys.stderr)
         return None
