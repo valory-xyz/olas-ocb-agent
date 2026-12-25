@@ -123,6 +123,24 @@ def test_a_symlinked_ocb_log_is_never_written_through(tmp_path, capsys):
     assert target.read_text() == "keep\n"
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs (Windows)")
+def test_a_fifo_in_place_of_ocb_log_never_blocks(tmp_path, capsys):
+    """A FIFO with no reader, planted where ocb.log goes: the open fails at once (O_NONBLOCK) rather than blocking
+    the harness, at start and on a later line."""
+    os.mkfifo(tmp_path / "ocb.log")
+    assert timing_log(tmp_path, "s") is None and "no timing log" in capsys.readouterr().err
+    TimingLog(tmp_path / "ocb.log", "s").write("command", {})
+    assert "timing log lines dropped" in capsys.readouterr().err
+
+
+def test_lines_are_written_as_bytes_with_one_newline(tmp_path):
+    log = TimingLog(tmp_path / "ocb.log", "s")
+    log.write("command", {"x": "café"})
+    log.write("command", {})
+    raw = (tmp_path / "ocb.log").read_bytes()
+    assert raw.count(b"\n") == 2 and b"\r" not in raw and raw.endswith(b"[session=s]\n")
+
+
 class Keyed(ScriptedModel):
     last_key = "k1"
 

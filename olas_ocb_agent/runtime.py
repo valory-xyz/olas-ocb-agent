@@ -386,7 +386,7 @@ def timing_log(log_dir: Path | None, session_id: str | None) -> TimingLog | None
     path = Path(log_dir) / "ocb.log"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        append_nofollow(path, "")  # a symlinked ocb.log is refused here, said once
+        append_nofollow(path, "")  # an ocb.log that is itself a symlink or a FIFO is refused here, said once
     except OSError as e:
         print(f"ocb-agent: warning: no timing log: {path} can't be written ({e})", file=sys.stderr)
         return None

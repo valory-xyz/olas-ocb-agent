@@ -332,7 +332,8 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
     session file's id), and the call's or command's `dur_s`; a model call adds `outcome` (`answered` or `failed`,
     with `error`), `ttft_s` where a token streamed, `cost`, `cost_source` and, for a `connect:` model,
     `idempotency_key`; a command adds `returncode` and `timed_out`. A folder that can't be written, or an `ocb.log`
-    that is a symlink (refused where the OS can: not on Windows), is said once on stderr, and the session goes on
+    that is itself a symlink or a FIFO (refused where the OS can: not on Windows; links in the folder's path are
+    followed), is said once on stderr, and the session goes on
     without the log; so is the first line that can't be written later (the rest are dropped silently).
 
 ## Development

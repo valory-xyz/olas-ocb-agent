@@ -349,12 +349,20 @@ class Session:
         return messages, state
 
 
+LOG_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+# where the OS has them: the file itself is no symlink (O_NOFOLLOW covers the last component only), a FIFO planted in
+# its place fails instead of blocking (O_NONBLOCK), and Windows writes the bytes as they are (O_BINARY)
+LOG_FLAGS |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+
+
 def append_nofollow(path: Path, text: str) -> None:
-    """Append text to path, created if missing, never through a symlink (where the OS can refuse one: not on
-    Windows): the harness writes it outside the sandbox, so a link the agent planted must not redirect the write."""
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as f:
-        f.write(text)
+    """Append text to path, created if missing; the log file itself is never a symlink or a FIFO the agent planted
+    (the harness writes it outside the sandbox), where the OS can tell: not on Windows."""
+    fd = os.open(path, LOG_FLAGS, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
 
 
 class TimingLog:
