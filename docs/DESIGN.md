@@ -156,8 +156,12 @@ and the observation says so.
     A `connect_charged` error (424: the answer pending, or a delivery with no completion) is priced the same way
     from its `payment` and its `connect` block's `chain` and `mech`, and is unknown without them. A
     `mech-answer-unusable` one (paid, no text) is the only paid error the agent asks again after: it compacts the
-    history (the usual summary) and sends one new call under a new `Idempotency-Key`, unless `--model-budget` or
-    `--cost-limit` is spent, before or after the summary. If that call answers no text too, the error is the step's
+    history (the usual summary, keeping a tail of half the current history, so the request clearly shrinks) and
+    sends one new call, with the same last-step note if any, under a new `Idempotency-Key`. Not when
+    `--model-budget` or `--cost-limit` is spent, before or after the summary; no summary right after one that
+    failed (the usual 3-call wait); and no new call when the request couldn't be shortened (nothing to summarise,
+    as on a first step, or a summary that failed or was skipped): the same request isn't paid for twice, and the
+    first error ends the turn. If that call answers no text too, the error is the step's
     observation and the turn goes on (on the turn's last step it ends the turn, as any model error). It asks again
     once per turn: a later `mech-answer-unusable` in the same turn ends the turn, so a mech that keeps failing
     costs a turn at most three paid calls with no text, and one summary. An answer with no

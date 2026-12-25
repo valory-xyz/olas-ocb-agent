@@ -695,8 +695,13 @@ class Agent:
         if self._asked_again or self._spent():  # once per turn: a mech that keeps failing ends the turn
             raise first
         self._asked_again = True
-        ui.on_info(f"[ocb-agent] {first}; compacting the history and asking once more")
-        self.compact(ui, tail=self._budget()[1] / 2)
+        ui.on_info(f"[ocb-agent] {first}; compacting the history to ask once more")
+        before = size(_view([*self.messages, *note]))
+        if self.n_calls >= self._summary_after:  # a summary that just failed isn't paid for again
+            self.compact(ui, tail=self._budget()[0] / 2)  # half the current history: the request clearly shrinks
+        if size(_view([*self.messages, *note])) >= before:  # nothing summarised: the same request isn't paid again
+            ui.on_info("[ocb-agent] the history couldn't be shortened: not asked again")
+            raise first
         if self._spent():  # the summary call may have spent what was left
             raise first
         self._check_send()
