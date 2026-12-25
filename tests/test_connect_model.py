@@ -1226,7 +1226,7 @@ def _priced_agent(m, budget=0.05, **config):
     compactions = []
     agent = Agent(model=model, shell=None, system_prompt="sys", config=AgentConfig(**config))
     real = agent.compact
-    agent.compact = lambda ui=None, tail=0: (compactions.append(tail), real(ui, tail))[1]
+    agent.compact = lambda ui=None, tail=0, fits=None: (compactions.append(tail), real(ui, tail, fits))[1]
     return agent, compactions
 
 
@@ -1308,6 +1308,39 @@ def test_a_history_that_cant_be_shortened_is_not_asked_again(base_mock):
     assert "couldn't be shortened: not asked again" in infos[-1]
 
 
+def _small_history(agent):
+    """A first task and two commands with 1.5 KB outputs: a long summary would make it longer."""
+    agent._add({"role": "user", "content": "first task"})
+    for i in range(2):
+        agent._add({"role": "assistant", "content": f"```bash\nstep {i}\n```"})
+        agent._add({"role": "user", "content": f"<output>{i}" + "o" * 1_500 + "</output>", "observation": True})
+    return agent
+
+
+def test_a_summary_that_would_lengthen_the_history_is_not_applied(base_mock, tmp_path):
+    """The summary call answers (and is counted), but its 6 KB summary would grow the history: the history stays as
+    it was, no compaction is logged (nothing carries into later turns or --resume), and the turn isn't asked again."""
+
+    def backend(messages):
+        return "S" * 6_000 if messages[-1]["content"] == agent_mod.SUMMARY_PROMPT else "All done."
+
+    base_mock.s.llm_backend = backend
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    agent.session = Session(tmp_path / "s.jsonl")
+    _small_history(agent)
+    infos = []
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi", UI(on_info=infos.append))
+    kept = list(agent.messages)
+    assert _asked(base_mock) == ["hi", agent_mod.SUMMARY_PROMPT]  # the summary was paid, nothing after it
+    assert agent.n_calls == 2 and agent.n_compactions == 0
+    assert not [e for e in agent.session.events() if e["type"] == "compaction"]
+    assert Session(tmp_path / "s.jsonl").replay()[0] == kept[1:]  # (logged after the system prompt)
+    assert agent.messages[-1]["content"] == "hi" and agent_mod.size(kept) < 7_000
+    assert any("didn't shorten the history enough" in i for i in infos)
+
+
 def test_two_unusable_answers_become_the_steps_observation(base_mock):
     _after_summary(base_mock, ["unusable"])
     base_mock.s.completion_faults.append("unusable")
@@ -1374,7 +1407,7 @@ def test_an_unusable_answer_is_not_asked_again_once_the_summary_spent_the_rest(b
     agent, _ = _priced_agent(base_mock, cost_limit=1.0)
     _with_history(agent)
 
-    def summary_spent_the_rest(ui=None, tail=0):  # it shortened the history, and reached --cost-limit
+    def summary_spent_the_rest(ui=None, tail=0, fits=None):  # it shortened the history, and reached --cost-limit
         agent.messages[1:-1] = []
         agent.cost = 1.0
 

@@ -712,9 +712,13 @@ class Agent:
         self._asked_again = True
         ui.on_info(f"[ocb-agent] {first}; compacting the history to ask once more")
         before = size(_view([*self.messages, *note]))
+
+        def fits(messages: list[dict]) -> bool:
+            return size(_view([*messages, *note])) < before
+
         if self.n_calls >= self._summary_after:  # a summary that just failed isn't paid for again
-            self.compact(ui, tail=self._budget()[0] / 2)  # half the current history: the request clearly shrinks
-        if size(_view([*self.messages, *note])) >= before:  # nothing summarised: the same request isn't paid again
+            self.compact(ui, tail=self._budget()[0] / 2, fits=fits)  # half the current history
+        if not fits(self.messages):  # not shorter: the same request isn't paid for again
             ui.on_info("[ocb-agent] the history couldn't be shortened: not asked again")
             raise first
         if self._spent():  # the summary call may have spent what was left
@@ -749,10 +753,11 @@ class Agent:
         ui.on_info(msg)
         return msg
 
-    def compact(self, ui: UI | None = None, tail: float = 0) -> None:
+    def compact(self, ui: UI | None = None, tail: float = 0, fits=None) -> None:
         """Summarise the history up to a kept tail of at most `tail` bytes (/compact keeps none). The system prompt,
         the first task, the latest user message and the summary stay verbatim. If the summary call fails, the
-        history stays as it is and the turn goes on."""
+        history stays as it is and the turn goes on; so it does when `fits(new history)` is given and false (the
+        summary call still counted)."""
         ui = ui or UI()
         msgs = self.messages
         first, latest, k, covered = self._split(tail)
@@ -789,13 +794,18 @@ class Agent:
             self._save_state()
             ui.on_info("[ocb-agent] the summary failed, going on without it: the model returned no summary")
             return
-        self.messages = [
+        new = [
             msgs[0],
             *(msgs[i] for i in dict.fromkeys((first, latest)) if i is not None and i < k),
             {"role": "user", "content": f"{SUMMARY_HEAD}\n{text}"},
             {"role": "assistant", "content": "Understood; continuing from that summary."},
             *msgs[k:],
         ]
+        if fits is not None and not fits(new):  # a summary that doesn't shorten the history enough isn't applied
+            self._save_state()
+            ui.on_info("[ocb-agent] the summary didn't shorten the history enough: it is kept as it was")
+            return
+        self.messages = new
         self.n_compactions += 1
         if self.session:
             self.session.append({"type": "compaction", "messages": self.messages, "t": self._t(), **timing})
