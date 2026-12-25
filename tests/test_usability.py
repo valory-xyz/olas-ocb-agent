@@ -229,6 +229,13 @@ def test_help_shows_the_defaults_and_explains_approval_and_sandbox(monkeypatch, 
     assert "one figure across payment assets" in out and "18-decimal asset such as xDAI or OLAS" in out
     assert "auto = Seatbelt on macOS, bubblewrap on Linux" in out and "none = no sandbox" in out
     assert "a launcher such as Pearl passes one for each skill it ships" in out  # --trusted-skill-hash
+    # the launcher's flags apply to the REPL too: their own group, not the headless (-p) one
+    launcher = out.index("launcher settings (a launcher such as Pearl passes these; REPL and -p alike)")
+    headless = out.index("headless turns (-p)")
+    groups = sorted(i for i in (out.find("\n\n", launcher + 1), headless) if i > launcher)
+    section = out[launcher : groups[0]] if groups else out[launcher:]  # the launcher group, to the next one
+    for flag in ("--trusted-skill-hash SHA256", "--session-id ID", "--log-dir DIR"):
+        assert f"\n  {flag}" in section and f"\n  {flag}" not in out[headless:launcher]
 
 
 def test_counts_are_singular_for_one():
@@ -470,9 +477,9 @@ def test_the_brief_sets_retry_sleep_and_refusal_rules(tmp_path):
     assert "A refusal, by the user, the broker's policy or Connect, is final" in prompt
     assert "don't retry the call or route around it" in prompt
     assert "A tool that fails for an upstream reason (an indexer or subgraph down, a remote service error)" in prompt
-    assert "won't recover within the turn: report the failure, and don't route around it." in prompt
-    assert "don't route around it. This takes precedence over the retry-once rule." in prompt
-    assert "retry-once rule. If a skill says to retry that failure, follow the skill." in prompt
+    assert "report the failure, don't route around it, and don't retry it unless a trusted skill says to." in prompt
+    assert "unless a trusted skill says to. This takes precedence over the retry-once rule." in prompt
+    assert "won't recover" not in prompt  # an instruction, not a claim about the failure
 
 
 def test_the_brief_states_the_safety_defaults(tmp_path, connect_ws):

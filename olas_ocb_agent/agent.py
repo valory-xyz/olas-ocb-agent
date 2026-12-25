@@ -365,7 +365,9 @@ def append_nofollow(path: Path, text: str) -> None:
     (the harness writes it outside the sandbox), where the OS can tell: not on Windows."""
     fd = os.open(path, LOG_FLAGS, 0o600)
     try:
-        os.write(fd, text.encode("utf-8"))
+        data = memoryview(text.encode("utf-8"))
+        while data:  # a short write writes the rest next
+            data = data[os.write(fd, data) :]
     finally:
         os.close(fd)
 
@@ -569,8 +571,8 @@ class Agent:
                 "last_request": self.last_request,
                 **(self.ledger.snapshot() if self.ledger else {}),
             }
-            if self.launch_session_id:
-                state["launch_session_id"] = self.launch_session_id
+            # None too: replay's update must not keep an earlier launch's id after a --resume without one
+            state["launch_session_id"] = self.launch_session_id
             if self.shell is not None:
                 state["cwd"] = self.shell.cwd
             self.session.append({"type": "state", "state": state, "t": self._t()})

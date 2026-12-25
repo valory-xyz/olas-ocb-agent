@@ -104,7 +104,25 @@ def test_without_the_flags_nothing_is_logged_or_sent(connect_ws, mock, tmp_path)
     assert "session_id" not in sent[0][1] and rt.broker.session_id is None
     assert rt.agent.timing_log is None and rt.agent.launch_session_id is None
     assert not [e for e in rt.agent.session.events() if e["type"] == "launch"]
-    assert "launch_session_id" not in Session(rt.agent.session.path).replay()[1]
+    assert Session(rt.agent.session.path).replay()[1]["launch_session_id"] is None
+
+
+def test_a_resume_without_a_session_id_drops_the_earlier_launchs(connect_ws, mock, tmp_path):
+    sid, sessions = f"connect-{uuid.uuid4()}", tmp_path / "sessions"
+    common = {"approval": "auto", "sandbox": "none", "caps": NO_CAPS, "sessions_dir": sessions}
+    rt = build(connect_ws, model=ScriptedModel(["Done."]), launch_session_id=sid, **common)
+    try:
+        rt.agent.send("go")
+    finally:
+        rt.close()
+    path = rt.agent.session.path
+    assert Session(path).replay()[1]["launch_session_id"] == sid
+    rt = build(connect_ws, model=ScriptedModel(["Done again."]), resume=path.stem, **common)
+    try:
+        rt.agent.send("again")
+    finally:
+        rt.close()
+    assert Session(path).replay()[1]["launch_session_id"] is None  # this process had no launch id
 
 
 def test_a_log_dir_alone_logs_without_a_session_tag(connect_ws, mock, tmp_path):
@@ -171,6 +189,15 @@ def test_timestamps_are_local_time_in_connects_format(tmp_path, monkeypatch):
     assert stamp, "not logging's asctime format"
     logged = datetime.datetime.strptime(stamp.group(1), "%Y-%m-%d %H:%M:%S")
     assert abs((now - logged).total_seconds()) < 5  # local, not UTC (5 h 45 min away)
+
+
+def test_a_short_write_writes_the_rest(tmp_path, monkeypatch):
+    real = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: real(fd, bytes(data[:3])))  # 3 bytes per call at most
+    TimingLog(tmp_path / "ocb.log", "s").write("command", {"x": 1})
+    monkeypatch.undo()
+    line = (tmp_path / "ocb.log").read_text()
+    assert line.endswith('"x": 1} [session=s]\n') and line.count("\n") == 1
 
 
 def test_lines_are_written_as_bytes_with_one_newline(tmp_path):

@@ -731,7 +731,8 @@ def main(argv=None) -> int:
     headless.add_argument(
         "--agent-subdir", default="ocb-agent", help="the agent's working directory inside a Connect workspace"
     )
-    headless.add_argument(
+    launcher = ap.add_argument_group("launcher settings (a launcher such as Pearl passes these; REPL and -p alike)")
+    launcher.add_argument(
         "--trusted-skill-hash",
         type=_sha256,
         action="append",
@@ -740,7 +741,7 @@ def main(argv=None) -> int:
         help="treat a workspace skill file with this SHA-256 as instructions, this session only (repeatable); "
         "a launcher such as Pearl passes one for each skill it ships",
     )
-    headless.add_argument(
+    launcher.add_argument(
         "--session-id",
         type=_launch_id,
         metavar="ID",
@@ -748,7 +749,7 @@ def main(argv=None) -> int:
         "log, and sent to Connect with each mech_request. Connect keeps only ids of the form connect-<uuid4>; "
         "another is accepted here, with a warning",
     )
-    headless.add_argument(
+    launcher.add_argument(
         "--log-dir",
         type=Path,
         metavar="DIR",

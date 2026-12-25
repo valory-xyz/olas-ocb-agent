@@ -1448,6 +1448,18 @@ def test_an_unusable_answer_is_not_asked_again_once_the_budget_is_spent(base_moc
     assert len(base_mock.s.completion_requests) == 1 and not compactions and agent.cost == 0.05
 
 
+def test_an_unusable_answer_is_not_asked_again_once_the_cost_limit_is_reached(base_mock):
+    """--cost-limit on its own (the model budget has room): the paid no-text call reached it, so no summary is
+    bought, though the history could be summarised."""
+    base_mock.s.completion_faults.append("unusable")
+    agent, compactions = _priced_agent(base_mock, budget=10.0, cost_limit=1e-9)
+    _with_history(agent)
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 1 and not compactions
+    assert 0 < agent.cost and agent.model.spent < agent.model.budget
+
+
 def test_an_unusable_answer_is_not_asked_again_once_the_summary_spent_the_rest(base_mock):
     base_mock.s.completion_faults.append("unusable")
     agent, _ = _priced_agent(base_mock, cost_limit=1.0)
