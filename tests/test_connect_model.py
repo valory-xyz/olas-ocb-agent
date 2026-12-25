@@ -1340,6 +1340,15 @@ def test_the_turn_asks_again_once_then_a_later_unusable_answer_ends_it(base_mock
     assert len(base_mock.s.completion_requests) == 7 and len(compactions) == 2
 
 
+def test_a_retry_on_the_last_step_keeps_the_last_step_note(base_mock):
+    _after_summary(base_mock, [])
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock, step_limit=1)
+    _with_history(agent)
+    assert agent.send("hi") == "All done."
+    assert _asked(base_mock) == [agent_mod.LAST_STEP, agent_mod.SUMMARY_PROMPT, agent_mod.LAST_STEP]
+
+
 def test_two_unusable_answers_on_the_last_step_end_the_turn(base_mock):
     _after_summary(base_mock, ["unusable"])
     base_mock.s.completion_faults.append("unusable")
