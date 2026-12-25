@@ -708,6 +708,7 @@ class Agent:
         try:
             return self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
         except AnswerUnusable as e:
+            ui.on_info(f"[ocb-agent] the second attempt answered no text too: {e}")
             if last:
                 raise
             return None, {"error": str(e)}
