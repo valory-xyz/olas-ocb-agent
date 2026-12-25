@@ -10,6 +10,7 @@ import pytest
 
 from olas_ocb_agent.agent import Agent, Session, TimingLog
 from olas_ocb_agent.caps import SessionCaps
+from olas_ocb_agent.connect_client import ConnectClient
 from olas_ocb_agent.model import ModelError, ScriptedModel
 from olas_ocb_agent.runtime import build, timing_log
 
@@ -66,6 +67,25 @@ def test_the_session_id_is_recorded_sent_with_mech_requests_and_logged(connect_w
     assert len(calls) == 2 and all(c["outcome"] == "answered" and c["dur_s"] >= 0 for c in calls)
     (cmd,) = [fields for event, fields, _ in lines if event == "command"]
     assert cmd["returncode"] == 0 and cmd["timed_out"] is False and "idempotency_key" not in calls[0]
+
+
+def test_the_launch_id_wins_over_a_session_id_in_the_call(connect_ws, mock, tmp_path):
+    """A mech_request that reaches the broker with a session_id of its own (`pearl` refuses one; a raw MCP client
+    could send it) is forwarded with the launch's id."""
+    sid = f"connect-{uuid.uuid4()}"
+    rt = build(
+        connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", caps=NO_CAPS, launch_session_id=sid
+    )
+    sent = []
+    real = rt.broker.upstream.call_tool_raw
+    rt.broker.upstream.call_tool_raw = lambda name, args, meta=None: (sent.append((name, args)), real(name, args))[1]
+    try:
+        args = {"prompt": "hi", "tool": "prediction-online", "request_id": "r3", "session_id": "spoofed"}
+        res = ConnectClient(rt.broker.url, rt.broker.token).call_tool_raw("mech_request", args)
+        assert not res.get("isError"), res
+    finally:
+        rt.close()
+    assert sent == [("mech_request", {**args, "session_id": sid})]
 
 
 def test_without_the_flags_nothing_is_logged_or_sent(connect_ws, mock, tmp_path):
