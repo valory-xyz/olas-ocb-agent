@@ -595,6 +595,7 @@ class Agent:
             if getattr(self.shell, "closed", False):  # the session was closed under a running turn
                 return self._stop(SHELL_CLOSED, ui)
             last = step == limit - 1
+            compactions = self.n_compactions
             self._fit(ui)
             if self.cost >= self.config.cost_limit:  # checked before each model call: no call starts past the limit
                 return self._stop(COST_LIMIT.format(limit=self.config.cost_limit, cost=self.cost), ui)
@@ -603,7 +604,7 @@ class Agent:
             # no stale "last call" behind for the next turn
             note = [{"role": "user", "content": LAST_STEP}] if last else []
             self._check_send()
-            reply, timing = self._ask(note, ui, last)
+            reply, timing = self._ask(note, ui, last, summarised=self.n_compactions > compactions)
             if reply is None:  # no usable answer twice: the error is the step's observation, and the turn goes on
                 self._add({"role": "user", "content": UNUSABLE.format(error=timing["error"])})
                 self._save_state()
@@ -700,7 +701,7 @@ class Agent:
             self._save_state()
         return self._stop(f"[ocb-agent] step limit {self.config.step_limit} reached for this turn.", ui)
 
-    def _ask(self, note: list[dict], ui: UI, last: bool) -> tuple[dict | None, dict]:
+    def _ask(self, note: list[dict], ui: UI, last: bool, summarised: bool = False) -> tuple[dict | None, dict]:
         """A turn's model call: (reply, timing), or (None, {"error": text}) when the call asked again after no usable
         answer failed the same way. The rule for asking again is in docs/DESIGN.md (Models)."""
         try:
@@ -716,7 +717,8 @@ class Agent:
         def fits(messages: list[dict]) -> bool:
             return size(_view([*messages, *note])) < before
 
-        if self.n_calls >= self._summary_after:  # a summary that just failed isn't paid for again
+        # one summary per step (the step's own, if it had one), and none right after one that failed
+        if not summarised and self.n_calls >= self._summary_after:
             self.compact(ui, tail=self._budget()[0] / 2, fits=fits)  # half the current history
         if not fits(self.messages):  # not shorter: the same request isn't paid for again
             ui.on_info("[ocb-agent] the history couldn't be shortened: not asked again")

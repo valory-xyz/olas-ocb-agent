@@ -1297,6 +1297,21 @@ def test_a_summary_that_just_failed_is_not_paid_for_again(base_mock):
     assert sum(a == agent_mod.SUMMARY_PROMPT for a in _asked(base_mock)) == 1
 
 
+def test_a_step_that_already_summarised_buys_no_second_summary(base_mock):
+    """The step's own summary (the history was over budget) succeeds, then the turn's call answers no text: no
+    second summary, and so no request clearly shorter to ask again with; two paid calls in all."""
+    _after_summary(base_mock, ["unusable"])
+    agent, _ = _priced_agent(base_mock)
+    agent._add({"role": "user", "content": "first task"})
+    while agent_mod.size(agent.messages) < agent.model.target_bytes:
+        agent._add({"role": "assistant", "content": "a" * 5_000})
+        agent._add({"role": "user", "content": "go on"})
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi")
+    assert _asked(base_mock) == [agent_mod.SUMMARY_PROMPT, "hi"] and agent.n_calls == 2
+    assert agent.n_compactions == 1
+
+
 def test_a_history_that_cant_be_shortened_is_not_asked_again(base_mock):
     """[system, user] on the first step: nothing to summarise, so the same request isn't paid for again."""
     base_mock.s.completion_faults.append("unusable")
