@@ -414,7 +414,17 @@ def _launch_id(v: str) -> str:
     """--session-id: 1 to 128 of letters, digits and . _ : - (it goes on log lines as it is, inside [session=...])."""
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", v):
         raise argparse.ArgumentTypeError(f"expected an id of 1 to 128 letters, digits, '.', '_', ':' or '-', got {v!r}")
+    if not CONNECT_SESSION_ID.fullmatch(v):
+        print(
+            f"ocb-agent: warning: --session-id {v} isn't of the form connect-<uuid4>: it is recorded here, and Connect "
+            "drops it from its own lines",
+            file=sys.stderr,
+        )
     return v
+
+
+# the only session ids Connect keeps (it drops any other from its timing lines)
+CONNECT_SESSION_ID = re.compile(r"connect-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
 # What --shell-env may not set: the harness's own shell setup (Workspace.install_bin's variables, PATH first, so
@@ -735,7 +745,8 @@ def main(argv=None) -> int:
         type=_launch_id,
         metavar="ID",
         help="the launcher's session id (Pearl Connect passes its own): recorded in the session log and the timing "
-        "log, and sent to Connect with each mech_request",
+        "log, and sent to Connect with each mech_request. Connect keeps only ids of the form connect-<uuid4>; "
+        "another is accepted here, with a warning",
     )
     headless.add_argument(
         "--log-dir",

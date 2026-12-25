@@ -324,8 +324,9 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
   - `--session-id ID`: the launcher's session id (1 to 128 letters, digits, `.`, `_`, `:` or `-`). It is recorded in
     the session file (a `launch` event, and `launch_session_id` in the saved state) and on every line of the timing
     log, and the broker adds it to each `mech_request` it forwards as Connect's `session_id`, so Connect's own timing
-    lines name it. Connect's chat completions endpoint takes no session id, so the model's calls don't carry it; they
-    are joined by their `Idempotency-Key`, which the timing log names.
+    lines name it. Connect keeps only ids of the form `connect-<uuid4>` and drops any other; such an id is still
+    taken here, with one warning on stderr. Connect's chat completions endpoint takes no session id, so the model's
+    calls don't carry it; they are joined by their `Idempotency-Key`, which the timing log names.
   - `--log-dir DIR`: the folder (created if missing) where the agent writes `ocb.log`, its timing log: one line per
     model call and per command, after a `session_start` line, in the shape of Connect's timing lines:
     `[<UTC time>] [INFO] [ocb] <event> {json} [session=<id>]`. The JSON holds `session_id`, `agent_session` (the

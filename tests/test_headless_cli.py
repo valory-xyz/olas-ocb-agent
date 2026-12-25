@@ -340,6 +340,16 @@ def test_sign_message_with_value_caps_refuses_to_start(connect_ws, mock, tmp_pat
     assert mock.minted == []
 
 
+def test_a_session_id_connect_would_drop_is_taken_with_one_warning(capsys):
+    sid = "connect-0b7c4a52-9f1e-4d1a-8f43-2a6a0c1d9e10"
+    assert cli._launch_id(sid) == sid
+    assert capsys.readouterr().err == ""  # Connect's own form: no warning
+    for other in ("bench-trial-7", "connect-0b7c4a52-9f1e-1d1a-8f43-2a6a0c1d9e10"):  # not a uuid4
+        assert cli._launch_id(other) == other
+        err = capsys.readouterr().err
+        assert err.count("isn't of the form connect-<uuid4>") == 1 and "Connect drops it" in err
+
+
 def test_defaults_are_unchanged(connect_ws, mock, monkeypatch):
     seen = _spy(monkeypatch)
     assert cli.main(["--dir", str(connect_ws), "--sandbox", "none", "-p", "hi"]) == 0
