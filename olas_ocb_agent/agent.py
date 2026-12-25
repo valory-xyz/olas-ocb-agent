@@ -21,7 +21,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from itertools import accumulate
 from pathlib import Path
 
@@ -372,7 +372,7 @@ def append_nofollow(path: Path, text: str) -> None:
 
 class TimingLog:
     """`ocb.log` in the launcher's --log-dir: one line per model call and per command, in the shape of Connect's own
-    timing lines, `[<UTC time>] [INFO] [ocb] <event> {json} [session=<id>]`, so the two logs join on the launch's
+    timing lines, `[<local time>] [INFO] [ocb] <event> {json} [session=<id>]`, so the two logs join on the launch's
     session id (and a connect: model call on its Idempotency-Key, which Connect's completion id ends with). A line
     that can't be written is dropped, the first one said on stderr: the log never stops the session."""
 
@@ -382,7 +382,7 @@ class TimingLog:
         self._warned = False
 
     def write(self, event: str, fields: dict) -> None:
-        now = datetime.now(timezone.utc)
+        now = datetime.now()  # local time, as Connect's log.txt (logging's asctime): the two logs join by time
         stamp = now.strftime("%Y-%m-%d %H:%M:%S,") + f"{now.microsecond // 1000:03d}"
         tail = f" [session={self.session_id}]" if self.session_id else ""
         line = f"[{stamp}] [INFO] [ocb] {event} {json.dumps({'session_id': self.session_id, **fields})}{tail}\n"

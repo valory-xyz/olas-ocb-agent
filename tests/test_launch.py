@@ -1,9 +1,11 @@
 """What a launcher hands the agent: --session-id (recorded, and sent to Connect with each mech_request) and --log-dir
 (the timing log, ocb.log). Both are optional: without them nothing changes."""
 
+import datetime
 import json
 import os
 import re
+import time
 import uuid
 
 import pytest
@@ -151,6 +153,24 @@ def test_a_fifo_in_place_of_ocb_log_never_blocks(tmp_path, capsys):
     assert timing_log(tmp_path, "s") is None and "no timing log" in capsys.readouterr().err
     TimingLog(tmp_path / "ocb.log", "s").write("command", {})
     assert "timing log lines dropped" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="no tzset (Windows)")
+def test_timestamps_are_local_time_in_connects_format(tmp_path, monkeypatch):
+    """Connect's log.txt stamps local time with logging's asctime format and no zone marker: ocb.log does the same,
+    so the logs join by time. Checked in a zone far from UTC (+05:45)."""
+    monkeypatch.setenv("TZ", "Asia/Kathmandu")
+    time.tzset()
+    try:
+        TimingLog(tmp_path / "ocb.log", "s").write("command", {})
+        now = datetime.datetime.now()
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    stamp = re.match(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3})\] ", (tmp_path / "ocb.log").read_text())
+    assert stamp, "not logging's asctime format"
+    logged = datetime.datetime.strptime(stamp.group(1), "%Y-%m-%d %H:%M:%S")
+    assert abs((now - logged).total_seconds()) < 5  # local, not UTC (5 h 45 min away)
 
 
 def test_lines_are_written_as_bytes_with_one_newline(tmp_path):
