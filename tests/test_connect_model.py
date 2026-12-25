@@ -1312,6 +1312,37 @@ def test_a_step_that_already_summarised_buys_no_second_summary(base_mock):
     assert agent.n_compactions == 1
 
 
+@pytest.mark.parametrize("over, asked_again", [(0, True), (1, False)])
+def test_the_request_asked_again_is_at_most_90_percent_of_the_first(base_mock, over, asked_again):
+    """A summary standing in for compact() shortens the request to exactly RETRY_SHRINK of the first one (asked
+    again), or one byte more (not applied, not asked again)."""
+    base_mock.s.llm_backend = lambda messages: "All done."
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    _with_history(agent)
+    applied = []
+
+    def summary(ui=None, tail=0, fits=None):
+        first = agent_mod.size(agent_mod._view(agent.messages))
+        target = int(agent_mod.RETRY_SHRINK * first) + over
+        big = max(range(len(agent.messages)), key=lambda i: len(agent.messages[i]["content"]))
+        new = list(agent.messages)
+        content = new[big]["content"]
+        new[big] = {**new[big], "content": content[: len(content) - (first - target)]}
+        assert agent_mod.size(agent_mod._view(new)) == target
+        if fits(new):
+            agent.messages = new
+            applied.append(True)
+
+    agent.compact = summary
+    if asked_again:
+        assert agent.send("hi") == "All done." and len(base_mock.s.completion_requests) == 2 and applied
+    else:
+        with pytest.raises(AnswerUnusable):
+            agent.send("hi")
+        assert len(base_mock.s.completion_requests) == 1 and not applied
+
+
 def test_a_history_that_cant_be_shortened_is_not_asked_again(base_mock):
     """[system, user] on the first step: nothing to summarise, so the same request isn't paid for again."""
     base_mock.s.completion_faults.append("unusable")

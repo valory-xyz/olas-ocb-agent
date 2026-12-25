@@ -160,10 +160,11 @@ and the observation says so.
     sends one new call, with the same last-step note if any, under a new `Idempotency-Key`. Not when
     `--model-budget` or `--cost-limit` is spent, before or after the summary; no summary right after one that
     failed (the usual 3-call wait), nor in a step that already ran its own summary (one summary per step); and no
-    new call when the request couldn't be shortened (nothing to summarise,
-    as on a first step, or a summary that failed or was skipped): the same request isn't paid for twice, and the
-    first error ends the turn. A summary that wouldn't shorten the request is not applied (the history, and the
-    session file, stay as they were); its call is still counted. If that call answers no text too, the error is the step's
+    new call unless the request is at most 90% of the first (`RETRY_SHRINK`): when it couldn't be shortened that much
+    (nothing to summarise, as on a first step, or a summary that failed, was skipped or was too long), about the
+    same request isn't paid for twice, and the first error ends the turn. A summary that doesn't bring the request
+    under that share is not applied (the history, and the session file, stay as they were); its call is still
+    counted. If that call answers no text too, the error is the step's
     observation and the turn goes on (on the turn's last step it ends the turn, as any model error). It asks again
     once per turn: a later `mech-answer-unusable` in the same turn ends the turn, so a mech that keeps failing
     costs a turn at most three paid calls with no text, and one summary. An answer with no

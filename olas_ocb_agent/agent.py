@@ -141,6 +141,7 @@ SUMMARY_HEAD = "[Summary of the earlier conversation]"
 SUMMARY_MAX = 8_000  # bytes: the summary is asked to stay under this, and cut to it if it doesn't
 SUMMARY_RETRY = 3  # model calls without a summary after one failed
 KEEP_OUTPUTS = 50  # saved command outputs kept in .ocb-agent/outputs (the newest)
+RETRY_SHRINK = 0.9  # a request asked again after no usable answer is at most this share of the first one
 
 
 # how the user messages the harness writes begin: never a request of the user's
@@ -712,15 +713,15 @@ class Agent:
             raise first
         self._asked_again = True
         ui.on_info(f"[ocb-agent] {first}; compacting the history to ask once more")
-        before = size(_view([*self.messages, *note]))
+        most = RETRY_SHRINK * size(_view([*self.messages, *note]))
 
         def fits(messages: list[dict]) -> bool:
-            return size(_view([*messages, *note])) < before
+            return size(_view([*messages, *note])) <= most
 
         # one summary per step (the step's own, if it had one), and none right after one that failed
         if not summarised and self.n_calls >= self._summary_after:
             self.compact(ui, tail=self._budget()[0] / 2, fits=fits)  # half the current history
-        if not fits(self.messages):  # not shorter: the same request isn't paid for again
+        if not fits(self.messages):  # not clearly shorter: about the same request isn't paid for again
             ui.on_info("[ocb-agent] the history couldn't be shortened: not asked again")
             raise first
         if self._spent():  # the summary call may have spent what was left
