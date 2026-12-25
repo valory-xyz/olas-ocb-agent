@@ -15,6 +15,7 @@ import contextlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -360,19 +361,25 @@ class TimingLog:
     """`ocb.log` in the launcher's --log-dir: one line per model call and per command, in the shape of Connect's own
     timing lines, `[<UTC time>] [INFO] [ocb] <event> {json} [session=<id>]`, so the two logs join on the launch's
     session id (and a connect: model call on its Idempotency-Key, which Connect's completion id ends with). A line
-    that can't be written is dropped: the log never stops the session."""
+    that can't be written is dropped, the first one said on stderr: the log never stops the session."""
 
     def __init__(self, path: Path, session_id: str | None = None):
         self.path, self.session_id = path, session_id
         self._lock = threading.Lock()
+        self._warned = False
 
     def write(self, event: str, fields: dict) -> None:
         now = datetime.now(timezone.utc)
         stamp = now.strftime("%Y-%m-%d %H:%M:%S,") + f"{now.microsecond // 1000:03d}"
         tail = f" [session={self.session_id}]" if self.session_id else ""
         line = f"[{stamp}] [INFO] [ocb] {event} {json.dumps({'session_id': self.session_id, **fields})}{tail}\n"
-        with contextlib.suppress(OSError), self._lock:
-            append_nofollow(self.path, line)
+        with self._lock:
+            try:
+                append_nofollow(self.path, line)
+            except OSError as e:
+                if not self._warned:
+                    self._warned = True
+                    print(f"ocb-agent: warning: timing log lines dropped: {self.path} ({e})", file=sys.stderr)
 
 
 @dataclass

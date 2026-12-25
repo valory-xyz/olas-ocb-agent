@@ -103,7 +103,10 @@ def test_a_log_dir_that_cant_be_written_is_said_once_and_the_session_goes_on(tmp
     assert "no timing log" in capsys.readouterr().err
     assert timing_log(None, "s") is None
     log = TimingLog(tmp_path / "gone" / "ocb.log", "s")
-    log.write("command", {})  # its folder went away: the line is dropped, nothing raised
+    log.write("command", {})  # its folder went away: the line is dropped, nothing raised, said once
+    log.write("command", {})
+    err = capsys.readouterr().err
+    assert err.count("timing log lines dropped") == 1 and "gone" in err
 
 
 @pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="no O_NOFOLLOW (Windows): links aren't refused there")
