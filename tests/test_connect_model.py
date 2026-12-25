@@ -1320,7 +1320,7 @@ def test_two_unusable_answers_become_the_steps_observation(base_mock):
     assert note["role"] == "user" and note["content"].startswith(agent_mod.UNUSABLE_HEAD)
     assert "no completion" in note["content"] and not agent_mod.is_request(note)
     assert [m["content"] for m in agent.messages if agent_mod.is_request(m)] == ["first task", "hi"]
-    assert agent_mod.count_turns([note]) == 0
+    assert agent_mod.count_turns([note]) == 0 and note["content"].startswith(agent_mod.HARNESS_HEADS)
     assert any("the second attempt answered no text too" in i for i in infos)  # the user hears of it too
 
 

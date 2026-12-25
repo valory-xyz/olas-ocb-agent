@@ -114,7 +114,7 @@ LAST_STEP = (
 NOT_RUN = "[ocb-agent] step limit {limit} reached for this turn: the command in the last reply was not run."
 # Kept in the history after such a turn, so a later turn (or --resume) doesn't take the command for one that ran
 NOT_RUN_RECORD = "[ocb-agent] The command in your previous reply was not run: that turn reached its step limit."
-# A paid model call that answered no text, asked again after compaction and still without one: the turn goes on
+# The step's observation when a paid call and the one asked again both answered no text (docs/DESIGN.md, Models)
 UNUSABLE_HEAD = "[ocb-agent] The model call returned no usable answer twice"
 UNUSABLE = (
     UNUSABLE_HEAD + " (both were paid): {error}. Nothing was run. Run the next command in one ```bash block, or answer."
@@ -143,17 +143,21 @@ SUMMARY_RETRY = 3  # model calls without a summary after one failed
 KEEP_OUTPUTS = 50  # saved command outputs kept in .ocb-agent/outputs (the newest)
 
 
+# how the user messages the harness writes begin: never a request of the user's
+HARNESS_HEADS = (SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD, UNUSABLE_HEAD)
+
+
 def is_request(m: dict) -> bool:
     """A message the user wrote: not an observation (tagged when it is logged), a nudge, the last-step note or a
     compaction summary."""
-    skip = (SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD, UNUSABLE_HEAD)
-    return m["role"] == "user" and not m.get("observation") and not str(m.get("content") or "").startswith(skip)
+    text = str(m.get("content") or "")
+    return m["role"] == "user" and not m.get("observation") and not text.startswith(HARNESS_HEADS)
 
 
 def count_turns(messages: list[dict]) -> int:
     """The user's requests in a message list, read from the text: for sessions saved before the turn count was (and
     before observations were tagged)."""
-    skip = ("<returncode>", SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD, UNUSABLE_HEAD)
+    skip = ("<returncode>", *HARNESS_HEADS)
     return sum(1 for m in messages if m["role"] == "user" and not str(m.get("content") or "").startswith(skip))
 
 
@@ -421,12 +425,12 @@ class Agent:
     cost_sources: dict = field(default_factory=dict)  # model calls per cost source: billed (by the provider), estimate
     n_turns: int = 0  # the user's requests this session (send calls)
     last_request: str = ""  # the latest of them (first 500 characters), for the recap on --resume
-    launch_session_id: str | None = None  # the launcher's session id (--session-id), saved in the session's state
-    timing_log: TimingLog | None = None  # ocb.log in the launcher's --log-dir
+    launch_session_id: str | None = None
+    timing_log: TimingLog | None = None
     # monotonic start of the current turn (of the agent, before its first turn): events log `t` from it
     t0: float = field(default=0.0, init=False, repr=False)
     _summary_after: int = field(default=0, init=False, repr=False)  # after a failed summary: no other before this call
-    _asked_again: bool = field(default=False, init=False, repr=False)  # this turn asked again after no usable answer
+    _asked_again: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         self.t0 = time.monotonic()
@@ -697,12 +701,8 @@ class Agent:
         return self._stop(f"[ocb-agent] step limit {self.config.step_limit} reached for this turn.", ui)
 
     def _ask(self, note: list[dict], ui: UI, last: bool) -> tuple[dict | None, dict]:
-        """A turn's model call: (reply, timing). A paid call that answered no text (AnswerUnusable, and only that)
-        is asked once more, as a new call under a new Idempotency-Key, after the history is compacted; both calls
-        are counted. Once per turn: a later one in the same turn goes up, as before. Not when the budget is spent
-        (the model budget, or --cost-limit), before or after the compaction: then the first error goes up. If the
-        second call answers no text too: (None, {"error": its text}), for the turn to go on with; on the turn's last
-        step, that error goes up."""
+        """A turn's model call: (reply, timing), or (None, {"error": text}) when the call asked again after no usable
+        answer failed the same way. The rule for asking again is in docs/DESIGN.md (Models)."""
         try:
             return self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
         except AnswerUnusable as e:

@@ -39,8 +39,7 @@ class ConnectUnavailable(ModelError):
 
 
 class AnswerUnusable(ModelError):
-    """Connect's `mech-answer-unusable`: the chat mech was paid and answered no text. The call itself is never
-    resent; the agent may ask again, as a new call under a new Idempotency-Key, once it has compacted the history."""
+    """Connect's `mech-answer-unusable`: paid, no text; never resent (the agent's rule: docs/DESIGN.md, Models)."""
 
 
 def boot_id(headers) -> str | None:

@@ -109,7 +109,7 @@ class Broker:
         self.on_refusal = None  # called (tool, args, rule) when policy refuses a call; the eval logs these
         self.on_list = None  # called (tools) when the agent lists tools: the eval records what it saw
         self.connect_refusals: list[dict] = []  # Connect's refusals under the session token's caps (for /cost)
-        self.session_id: str | None = None  # the launcher's session id (--session-id), sent with each mech_request
+        self.session_id: str | None = None
         broker = self
 
         class Handler(BaseHTTPRequestHandler):
