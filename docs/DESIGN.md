@@ -159,7 +159,8 @@ and the observation says so.
     history (the usual summary, keeping a tail of half the current history, and always the newest command with its
     output, which the model hasn't read yet, so the request still ends on it) and
     sends one new call, with the same last-step note if any, under a new `Idempotency-Key`. Not when
-    `--model-budget` or `--cost-limit` is spent, before or after the summary; no summary right after one that
+    `--model-budget` or `--cost-limit` is spent, or the session was closed under the turn (`--turn-seconds`,
+    SIGTERM), before or after the summary; no summary right after one that
     failed (the usual 3-call wait), nor in a step that already ran its own summary (one summary per step); and no
     new call unless the request is at most 90% of the first (`RETRY_SHRINK`): when it couldn't be shortened that much
     (nothing to summarise, as on a first step, or a summary that was skipped or was too long), about the same

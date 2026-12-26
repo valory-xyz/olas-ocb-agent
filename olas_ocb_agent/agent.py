@@ -715,7 +715,7 @@ class Agent:
             return self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
         except AnswerUnusable as e:
             first = e
-        if self._asked_again or self._spent():  # once per turn: a mech that keeps failing ends the turn
+        if self._asked_again or self._spent() or self._closed():  # once per turn: a mech that keeps failing ends it
             raise first
         self._asked_again = True
         ui.on_info(f"[ocb-agent] {first}; compacting the history to ask once more")
@@ -737,7 +737,7 @@ class Agent:
         if not fits(self.messages):  # not clearly shorter: about the same request isn't paid for again
             ui.on_info("[ocb-agent] the history couldn't be shortened: not asked again")
             raise first
-        if self._spent():  # the summary call may have spent what was left
+        if self._spent() or self._closed():  # the summary call may have spent what was left, or outlived the session
             raise first
         self._check_send()
         try:
@@ -747,6 +747,10 @@ class Agent:
             if last:
                 raise
             return None, {"error": str(e)}
+
+    def _closed(self) -> bool:
+        """Whether the session was closed under the running turn (--turn-seconds, SIGTERM): no more calls are paid."""
+        return getattr(self.shell, "closed", False)
 
     def _spent(self) -> bool:
         """Whether no other model call may start: the model's budget (--model-budget) or the session's cost limit
