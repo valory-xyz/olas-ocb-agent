@@ -777,6 +777,10 @@ class Agent:
         first, latest, k, covered = self._split(tail, keep_from)
         if not covered:
             return
+        pinned = [msgs[i] for i in dict.fromkeys((first, latest)) if i is not None and i < k]
+        if fits is not None and not fits([msgs[0], *pinned, *msgs[k:]]):  # not even with no summary at all
+            ui.on_info("[ocb-agent] a summary couldn't shorten the history enough: none bought")
+            return
         # the request is temporary, and kept to the target, or to the model's share of it (`summary_input_share`, set
         # by a model with a bounded reply, so it has room left to answer): the oldest command outputs it covers
         # become stubs first, then its messages are cut to their head and tail
@@ -810,7 +814,7 @@ class Agent:
             return
         new = [
             msgs[0],
-            *(msgs[i] for i in dict.fromkeys((first, latest)) if i is not None and i < k),
+            *pinned,
             {"role": "user", "content": f"{SUMMARY_HEAD}\n{text}"},
             # a kept tail that starts on the model's own command follows the summary directly: roles still alternate
             *([] if k < len(msgs) and msgs[k]["role"] == "assistant" else [CONTINUED]),

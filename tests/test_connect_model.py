@@ -1327,6 +1327,20 @@ def test_mid_turn_the_retry_keeps_the_newest_output(base_mock, earlier):
     assert agent_mod.CONTINUED not in agent.messages  # the command follows the summary: roles still alternate
 
 
+def test_no_summary_is_bought_when_even_none_couldnt_reach_90_percent(base_mock):
+    """A 30 KB system prompt and a short history: dropping every covered message still leaves the request over 90%
+    of the first, so the summary isn't paid for, and the turn isn't asked again."""
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    agent.messages[0] = {"role": "system", "content": "s" * 30_000}
+    _small_history(agent)
+    infos = []
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi", UI(on_info=infos.append))
+    assert _asked(base_mock) == ["hi"] and agent.n_calls == 1
+    assert any("none bought" in i for i in infos)
+
+
 def test_a_step_that_already_summarised_buys_no_second_summary(base_mock):
     """The step's own summary (the history was over budget) succeeds, then the turn's call answers no text: no
     second summary, and so no request clearly shorter to ask again with; two paid calls in all."""
