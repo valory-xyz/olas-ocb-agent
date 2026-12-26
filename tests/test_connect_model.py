@@ -1319,7 +1319,8 @@ def test_a_connect_outage_during_the_retrys_summary_ends_the_turn_as_one(base_mo
 @pytest.mark.parametrize("closed_during", ["the first call", "the summary"])
 def test_a_session_closed_under_the_turn_pays_for_no_more_calls(base_mock, closed_during):
     """--turn-seconds or SIGTERM closes the session while a call is in flight, and that call answers no text: no
-    summary (closed during the first call) and no second call (closed during the summary) is paid for."""
+    summary (closed during the first call) and no second call (closed during the summary) is paid for, and the turn
+    stops as at any step once the session is closed (SHELL_CLOSED, not a model error)."""
     _after_summary(base_mock, [])
     base_mock.s.completion_faults.append("unusable")
     agent, _ = _priced_agent(base_mock)
@@ -1334,10 +1335,21 @@ def test_a_session_closed_under_the_turn_pays_for_no_more_calls(base_mock, close
         return real(messages, **kw)
 
     agent._query = query
-    with pytest.raises(AnswerUnusable):
-        agent.send("hi")
+    assert agent.send("hi") == agent_mod.SHELL_CLOSED
     asked = _asked(base_mock)
     assert asked == (["hi"] if closed_during == "the first call" else ["hi", agent_mod.SUMMARY_PROMPT])
+
+
+def test_a_retry_tail_never_starts_on_the_previous_summarys_reply():
+    """The newest assistant message is a previous summary's CONTINUED reply: the kept tail starts after it (the
+    `lo` bound), so the old summary and its reply are both summarised, not the reply left orphaned in the tail."""
+    agent = Agent(model=ScriptedModel([]), shell=None, system_prompt="sys", config=AgentConfig())
+    agent._add({"role": "user", "content": "first task"})
+    agent._add({"role": "user", "content": f"{agent_mod.SUMMARY_HEAD}\nearlier"})
+    agent._add(dict(agent_mod.CONTINUED))
+    agent._add({"role": "user", "content": "<output>x</output>", "observation": True})
+    _, _, k, covered = agent._split(0, keep_from=3)
+    assert k == 4 and covered == [2, 3]
 
 
 def test_a_command_kept_right_after_a_summary_is_not_pinned_as_its_reply():

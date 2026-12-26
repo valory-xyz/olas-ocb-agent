@@ -197,6 +197,25 @@ def test_a_log_dir_in_the_agents_directory_is_refused(connect_ws, mock, where):
         build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", log_dir=connect_ws / where)
 
 
+def _case_insensitive(folder) -> bool:
+    (folder / "case-probe").mkdir()
+    try:
+        return (folder / "CASE-PROBE").exists()
+    finally:
+        (folder / "case-probe").rmdir()
+
+
+@pytest.mark.parametrize("flag", ["log_dir", "sessions_dir"])
+def test_another_spelling_of_the_agents_directory_is_refused_too(connect_ws, mock, flag):
+    """On a filesystem that ignores case (macOS, Windows by default), <ws>/OCB-AGENT is the agent's directory
+    <ws>/ocb-agent: a log or sessions dir under it stops the start, as under the usual spelling."""
+    if not _case_insensitive(connect_ws):
+        pytest.skip("case-sensitive filesystem: OCB-AGENT is another folder")
+    spelled = {flag: connect_ws / "OCB-AGENT" / "x"}
+    with pytest.raises(ValueError, match=r"must be outside the agent's working directory"):
+        build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", **spelled)
+
+
 def test_a_hard_linked_ocb_log_is_never_appended_to(tmp_path, capsys):
     """An ocb.log hard-linked to another file (O_NOFOLLOW doesn't see it): refused, the other file left alone."""
     victim = tmp_path / "victim"

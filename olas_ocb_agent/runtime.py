@@ -14,7 +14,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePath
 
 from . import __version__
 from .agent import Agent, AgentConfig, Session, TimingLog, append_nofollow, count_turns
@@ -237,11 +237,11 @@ def build(
     sdir.mkdir(parents=True, exist_ok=True)
     all_sessions = STATE_DIR / "sessions"
     all_sessions.mkdir(parents=True, exist_ok=True)
-    agent_dir, real_sdir = ws.agent_dir.resolve(), sdir.resolve()
+    agent_dir, real_sdir = _folded(ws.agent_dir), _folded(sdir)
     if agent_dir.is_relative_to(real_sdir) or real_sdir.is_relative_to(agent_dir):
         raise ValueError(f"the sessions dir {sdir} must be outside the agent's working directory {ws.agent_dir}")
     # the timing log too: the harness writes it, so it isn't where the agent could plant what it writes into
-    if log_dir is not None and Path(log_dir).resolve().is_relative_to(agent_dir):
+    if log_dir is not None and _folded(Path(log_dir)).is_relative_to(agent_dir):
         raise ValueError(f"the log dir {log_dir} must be outside the agent's working directory {ws.agent_dir}")
     path, saved = None, {}
     if resume:
@@ -379,6 +379,13 @@ def build(
         sandbox_desc=sandbox_desc,
         lock_fd=lock_fd,
     )
+
+
+def _folded(path: Path) -> PurePath:
+    """The resolved path for comparing folders, case-folded where the usual filesystem ignores case (Windows,
+    macOS), so another spelling of the agent's directory still counts as it."""
+    s = os.path.normcase(str(path.resolve()))  # lowercases on Windows
+    return PurePath(s.casefold() if sys.platform == "darwin" else s)
 
 
 def timing_log(log_dir: Path | None, session_id: str | None) -> TimingLog | None:

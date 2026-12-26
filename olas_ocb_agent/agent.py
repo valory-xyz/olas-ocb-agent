@@ -617,6 +617,8 @@ class Agent:
             note = [{"role": "user", "content": LAST_STEP}] if last else []
             self._check_send()
             reply, timing = self._ask(note, ui, last, summarised=self.n_compactions > compactions)
+            if reply is None and timing.get("closed"):  # closed under a call that answered no text
+                return self._stop(SHELL_CLOSED, ui)
             if reply is None:  # no usable answer twice: the error is the step's observation, and the turn goes on
                 self._add({"role": "user", "content": UNUSABLE.format(error=timing["error"])})
                 self._save_state()
@@ -715,12 +717,15 @@ class Agent:
 
     def _ask(self, note: list[dict], ui: UI, last: bool, summarised: bool = False) -> tuple[dict | None, dict]:
         """A turn's model call: (reply, timing), or (None, {"error": text}) when the call asked again after no usable
-        answer failed the same way. The rule for asking again is in docs/DESIGN.md (Models)."""
+        answer failed the same way, or (None, {"closed": True}) when the session was closed under a call that
+        answered no text. The rule for asking again is in docs/DESIGN.md (Models)."""
         try:
             return self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
         except AnswerUnusable as e:
             first = e
-        if self._asked_again or self._spent() or self._closed():  # once per turn: a mech that keeps failing ends it
+        if self._closed():  # the session ended under the call: the turn stops as at any step
+            return None, {"closed": True}
+        if self._asked_again or self._spent():  # once per turn: a mech that keeps failing ends the turn
             raise first
         self._asked_again = True
         ui.on_info(f"[ocb-agent] {first}; compacting the history to ask once more")
@@ -742,7 +747,9 @@ class Agent:
         if not fits(self.messages):  # not clearly shorter: about the same request isn't paid for again
             ui.on_info("[ocb-agent] the history couldn't be shortened: not asked again")
             raise first
-        if self._spent() or self._closed():  # the summary call may have spent what was left, or outlived the session
+        if self._closed():  # the session ended during the summary
+            return None, {"closed": True}
+        if self._spent():  # the summary call may have spent what was left
             raise first
         self._check_send()
         try:
