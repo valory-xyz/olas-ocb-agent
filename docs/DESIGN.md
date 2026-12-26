@@ -167,8 +167,9 @@ and the observation says so.
     request isn't paid for twice, and the first error ends the turn. A summary call that fails ends the turn on its
     own error, so a Connect outage there reads as a provider failure. No summary is bought when even dropping
     everything it would cover couldn't bring the request under that share; one that is bought and doesn't is not
-    applied (the history, and the session file, stay as they were); its call is still counted. If that call answers no text too, the error is the step's
-    observation and the turn goes on (on the turn's last step it ends the turn, as any model error). It asks again
+    applied: the messages stay as they were (no compaction is logged), and the session file gets only a `state`
+    event with the counted call. If the new call answers no text too, the error is the step's observation and the
+    turn goes on (on the turn's last step it ends the turn, as any model error). It asks again
     once per turn: a later `mech-answer-unusable` in the same turn ends the turn, so a mech that keeps failing
     costs a turn at most three paid calls with no text, and one summary. An answer with no
     text (blank content) is a model error, not an empty reply, with its cost counted. Calls stop once it is spent,
