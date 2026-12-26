@@ -332,10 +332,12 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
     `YYYY-MM-DD HH:MM:SS,mmm`, no zone marker), so the two logs line up by time. The JSON holds `session_id`,
     `agent_session` (the session file's id), and the call's or command's `dur_s`; a model call adds `outcome`
     (`answered` or `failed`, with `error`), `ttft_s` where a token streamed, `cost`, `cost_source` and, for a
-    `connect:` model, `idempotency_key`; a command adds `returncode` and `timed_out`. A folder that can't be
-    written, or an `ocb.log` that is itself a symlink or a FIFO (refused where the OS can: not on Windows; links in
-    the folder's path are followed), is said once on stderr, and the session goes on without the log; so is the
-    first line that can't be written later (the rest are dropped silently).
+    `connect:` model, `idempotency_key`; a command adds `returncode` and `timed_out`. Like `--sessions-dir`, the
+    folder must be outside the agent's working directory (otherwise the agent doesn't start). A folder that can't be
+    written, or an `ocb.log` that is itself a symlink (refused where the OS can: not on Windows; links in the
+    folder's path are followed) or isn't a regular file with one link (a FIFO, a device, a hard link), is said once
+    on stderr, and the session goes on without the log; so is the first line that can't be written later (the rest
+    are dropped silently).
 
 ## Development
 

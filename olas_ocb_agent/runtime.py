@@ -240,6 +240,9 @@ def build(
     agent_dir, real_sdir = ws.agent_dir.resolve(), sdir.resolve()
     if agent_dir.is_relative_to(real_sdir) or real_sdir.is_relative_to(agent_dir):
         raise ValueError(f"the sessions dir {sdir} must be outside the agent's working directory {ws.agent_dir}")
+    # the timing log too: the harness writes it, so it isn't where the agent could plant what it writes into
+    if log_dir is not None and Path(log_dir).resolve().is_relative_to(agent_dir):
+        raise ValueError(f"the log dir {log_dir} must be outside the agent's working directory {ws.agent_dir}")
     path, saved = None, {}
     if resume:
         path = (
@@ -386,7 +389,7 @@ def timing_log(log_dir: Path | None, session_id: str | None) -> TimingLog | None
     path = Path(log_dir) / "ocb.log"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        append_nofollow(path, "")  # an ocb.log that is itself a symlink or a FIFO is refused here, said once
+        append_nofollow(path, "")  # an ocb.log that is a symlink, or not a regular file with one link, is refused
     except OSError as e:
         print(f"ocb-agent: warning: no timing log: {path} can't be written ({e})", file=sys.stderr)
         return None

@@ -15,6 +15,7 @@ import contextlib
 import json
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -356,16 +357,20 @@ class Session:
 
 
 LOG_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT
-# where the OS has them: the file itself is no symlink (O_NOFOLLOW covers the last component only), a FIFO planted in
-# its place fails instead of blocking (O_NONBLOCK), and Windows writes the bytes as they are (O_BINARY)
+# where the OS has them: the file itself is no symlink (O_NOFOLLOW covers the last component only), opening a FIFO
+# with no reader fails instead of blocking (O_NONBLOCK), and Windows writes the bytes as they are (O_BINARY)
 LOG_FLAGS |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
 
 
 def append_nofollow(path: Path, text: str) -> None:
-    """Append text to path, created if missing; the log file itself is never a symlink or a FIFO the agent planted
-    (the harness writes it outside the sandbox), where the OS can tell: not on Windows."""
+    """Append text to path, created if missing. The log file itself is never a symlink (where the OS can tell: not
+    on Windows), and is written only when it is a regular file with one link: not a FIFO, a device or a hard link
+    to another file."""
     fd = os.open(path, LOG_FLAGS, 0o600)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise OSError(f"not a regular file with one link: {path}")
         data = memoryview(text.encode("utf-8"))
         while data:  # a short write writes the rest next
             n = os.write(fd, data)

@@ -173,6 +173,42 @@ def test_a_fifo_in_place_of_ocb_log_never_blocks(tmp_path, capsys):
     assert "timing log lines dropped" in capsys.readouterr().err
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs (Windows)")
+def test_a_fifo_with_a_reader_in_place_of_ocb_log_gets_nothing(tmp_path, capsys):
+    """With a reader attached, opening the FIFO succeeds: the line is still refused (not a regular file), so nothing
+    goes into the FIFO."""
+    fifo = tmp_path / "ocb.log"
+    os.mkfifo(fifo)
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        assert timing_log(tmp_path, "s") is None and "not a regular file" in capsys.readouterr().err
+        TimingLog(fifo, "s").write("command", {})
+        assert "timing log lines dropped" in capsys.readouterr().err
+        assert os.read(reader, 100) == b""  # no writer left and nothing in it: no line went in
+    finally:
+        os.close(reader)
+
+
+@pytest.mark.parametrize("where", ["ocb-agent/logs", "ocb-agent"])
+def test_a_log_dir_in_the_agents_directory_is_refused(connect_ws, mock, where):
+    """As for --sessions-dir: a log dir inside the agent's working directory, where it could plant a FIFO or a link
+    in place of ocb.log, stops the start (one that holds it is fine: the agent can't write there)."""
+    with pytest.raises(ValueError, match=r"the log dir .* must be outside the agent's working directory"):
+        build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", log_dir=connect_ws / where)
+
+
+def test_a_hard_linked_ocb_log_is_never_appended_to(tmp_path, capsys):
+    """An ocb.log hard-linked to another file (O_NOFOLLOW doesn't see it): refused, the other file left alone."""
+    victim = tmp_path / "victim"
+    victim.write_text("keep\n")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    os.link(victim, logs / "ocb.log")
+    assert timing_log(logs, "s") is None and "not a regular file with one link" in capsys.readouterr().err
+    TimingLog(logs / "ocb.log", "s").write("command", {})
+    assert victim.read_text() == "keep\n"
+
+
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="no tzset (Windows)")
 def test_timestamps_are_local_time_in_connects_format(tmp_path, monkeypatch):
     """Connect's log.txt stamps local time with logging's asctime format and no zone marker: ocb.log does the same,
