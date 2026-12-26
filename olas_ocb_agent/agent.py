@@ -731,7 +731,9 @@ class Agent:
             latest = self._pinned()[1]
             newest = max((i for i, m in enumerate(self.messages) if m["role"] == "assistant"), default=None)
             keep = newest if newest is not None and newest > (latest if latest is not None else -1) else None
-            self.compact(ui, tail=self._budget()[0] / 2, fits=fits, keep_from=keep)
+            failed = self.compact(ui, tail=self._budget()[0] / 2, fits=fits, keep_from=keep)
+            if failed is not None:  # the summary's own failure ends the turn: a Connect outage reads as one
+                raise failed
         if not fits(self.messages):  # not clearly shorter: about the same request isn't paid for again
             ui.on_info("[ocb-agent] the history couldn't be shortened: not asked again")
             raise first
@@ -767,11 +769,13 @@ class Agent:
         ui.on_info(msg)
         return msg
 
-    def compact(self, ui: UI | None = None, tail: float = 0, fits=None, keep_from: int | None = None) -> None:
+    def compact(
+        self, ui: UI | None = None, tail: float = 0, fits=None, keep_from: int | None = None
+    ) -> Exception | None:
         """Summarise the history up to a kept tail of at most `tail` bytes (/compact keeps none), or from `keep_from`
         on. The system prompt, the first task, the latest user message and the summary stay verbatim. If the summary
-        call fails, the history stays as it is and the turn goes on; so it does when `fits(new history)` is given
-        and false (the summary call still counted)."""
+        call fails, the history stays as it is and the turn goes on (its error is returned); so it does when
+        `fits(new history)` is given and false (the summary call still counted)."""
         ui = ui or UI()
         msgs = self.messages
         first, latest, k, covered = self._split(tail, keep_from)
@@ -804,7 +808,7 @@ class Agent:
         except Exception as e:  # noqa: BLE001 - a failed summary isn't fatal: the masked history goes on
             self._summary_after = self.n_calls + SUMMARY_RETRY  # not tried again at every step
             ui.on_info(f"[ocb-agent] the summary failed, going on without it: {e}")
-            return
+            return e  # for a caller that ends the turn on it (the retry), so it reads as what it was
         self._count(reply)
         text = cut_output(ACTION_RE.sub("", reply["content"]).strip(), SUMMARY_MAX, "the summary, cut to its limit")
         if not text or text == "None":  # a paid call with no summary in it: the history stays, as for an error

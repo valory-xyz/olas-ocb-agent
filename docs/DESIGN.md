@@ -162,8 +162,9 @@ and the observation says so.
     `--model-budget` or `--cost-limit` is spent, before or after the summary; no summary right after one that
     failed (the usual 3-call wait), nor in a step that already ran its own summary (one summary per step); and no
     new call unless the request is at most 90% of the first (`RETRY_SHRINK`): when it couldn't be shortened that much
-    (nothing to summarise, as on a first step, or a summary that failed, was skipped or was too long), about the
-    same request isn't paid for twice, and the first error ends the turn. No summary is bought when even dropping
+    (nothing to summarise, as on a first step, or a summary that was skipped or was too long), about the same
+    request isn't paid for twice, and the first error ends the turn. A summary call that fails ends the turn on its
+    own error, so a Connect outage there reads as a provider failure. No summary is bought when even dropping
     everything it would cover couldn't bring the request under that share; one that is bought and doesn't is not
     applied (the history, and the session file, stay as they were); its call is still counted. If that call answers no text too, the error is the step's
     observation and the turn goes on (on the turn's last step it ends the turn, as any model error). It asks again

@@ -1297,6 +1297,25 @@ def test_a_summary_that_just_failed_is_not_paid_for_again(base_mock):
     assert sum(a == agent_mod.SUMMARY_PROMPT for a in _asked(base_mock)) == 1
 
 
+def test_a_connect_outage_during_the_retrys_summary_ends_the_turn_as_one(base_mock):
+    """The retry's summary hits a Connect outage: the turn ends on that ConnectUnavailable (a provider failure, so
+    `-p --output json` says provider), not on the first no-text answer, which would read as a model error."""
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    _with_history(agent)
+    real = agent._query
+
+    def query(messages, **kw):
+        if messages[-1]["content"] == agent_mod.SUMMARY_PROMPT:
+            raise model_mod.ConnectUnavailable("Connect unreachable")
+        return real(messages, **kw)
+
+    agent._query = query
+    with pytest.raises(model_mod.ConnectUnavailable, match="Connect unreachable"):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 1  # the summary was never sent, nor a second call
+
+
 @pytest.mark.parametrize("earlier", [0, 3])
 def test_mid_turn_the_retry_keeps_the_newest_output(base_mock, earlier):
     """Mid-turn, the newest command printed 9 KB (more than half the history) and the next call answered no text.
