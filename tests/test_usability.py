@@ -477,8 +477,10 @@ def test_the_brief_sets_retry_sleep_and_refusal_rules(tmp_path):
     assert "A refusal, by the user, the broker's policy or Connect, is final" in prompt
     assert "don't retry the call or route around it" in prompt
     assert "A tool that fails for an upstream reason (an indexer or subgraph down, a remote service error)" in prompt
-    assert "report the failure, don't route around it, and don't retry it unless a trusted skill says to." in prompt
-    assert "unless a trusted skill says to. This takes precedence over the retry-once rule." in prompt
+    flat = " ".join(prompt.split())
+    assert "don't route around it, and don't retry it unless a skill listed under Skills says to." in flat
+    assert "unless a skill listed under Skills says to. This takes precedence over the retry-once rule." in flat
+    assert "trusted skill" not in prompt  # the prompt names its sections, not the harness's trust flag
     assert "won't recover" not in prompt  # an instruction, not a claim about the failure
 
 

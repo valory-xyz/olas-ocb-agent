@@ -10,7 +10,7 @@ import uuid
 
 import pytest
 
-from olas_ocb_agent.agent import Agent, Session, TimingLog
+from olas_ocb_agent.agent import Agent, Session, TimingLog, append_nofollow
 from olas_ocb_agent.caps import SessionCaps
 from olas_ocb_agent.connect_client import ConnectClient
 from olas_ocb_agent.model import ModelError, ScriptedModel
@@ -176,10 +176,11 @@ def test_a_fifo_in_place_of_ocb_log_never_blocks(tmp_path, capsys):
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="no tzset (Windows)")
 def test_timestamps_are_local_time_in_connects_format(tmp_path, monkeypatch):
     """Connect's log.txt stamps local time with logging's asctime format and no zone marker: ocb.log does the same,
-    so the logs join by time. Checked in a zone far from UTC (+05:45)."""
-    monkeypatch.setenv("TZ", "Asia/Kathmandu")
+    so the logs join by time. Checked in a zone far from UTC (+05:45), a POSIX zone string (no tzdata needed)."""
+    monkeypatch.setenv("TZ", "XST-05:45")
     time.tzset()
     try:
+        assert time.localtime().tm_gmtoff == 20_700  # the zone took: UTC time would be 5 h 45 min off
         TimingLog(tmp_path / "ocb.log", "s").write("command", {})
         now = datetime.datetime.now()
     finally:
@@ -198,6 +199,15 @@ def test_a_short_write_writes_the_rest(tmp_path, monkeypatch):
     monkeypatch.undo()
     line = (tmp_path / "ocb.log").read_text()
     assert line.endswith('"x": 1} [session=s]\n') and line.count("\n") == 1
+
+
+def test_a_write_of_nothing_is_an_error_not_a_loop(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(os, "write", lambda fd, data: 0)  # a write that writes nothing, every time
+    with pytest.raises(OSError, match="short write"):
+        append_nofollow(tmp_path / "ocb.log", "x")
+    TimingLog(tmp_path / "ocb.log", "s").write("command", {})  # dropped and said once, as any write error
+    err = capsys.readouterr().err
+    assert "timing log lines dropped" in err and "short write" in err
 
 
 def test_lines_are_written_as_bytes_with_one_newline(tmp_path):

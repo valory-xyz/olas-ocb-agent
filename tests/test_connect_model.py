@@ -1385,6 +1385,8 @@ def test_a_summary_that_would_lengthen_the_history_is_not_applied(base_mock, tmp
     assert Session(tmp_path / "s.jsonl").replay()[0] == kept[1:]  # (logged after the system prompt)
     assert agent.messages[-1]["content"] == "hi" and agent_mod.size(kept) < 7_000
     assert any("didn't shorten the history enough" in i for i in infos)
+    # the rejected summary isn't bought again at once: the usual wait after a failed one
+    assert agent._summary_after == agent.n_calls + agent_mod.SUMMARY_RETRY
 
 
 def test_two_unusable_answers_become_the_steps_observation(base_mock):

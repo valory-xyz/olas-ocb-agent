@@ -367,7 +367,10 @@ def append_nofollow(path: Path, text: str) -> None:
     try:
         data = memoryview(text.encode("utf-8"))
         while data:  # a short write writes the rest next
-            data = data[os.write(fd, data) :]
+            n = os.write(fd, data)
+            if n <= 0:  # nothing written: looping would never end
+                raise OSError("short write")
+            data = data[n:]
     finally:
         os.close(fd)
 
@@ -807,6 +810,7 @@ class Agent:
             *msgs[k:],
         ]
         if fits is not None and not fits(new):  # a summary that doesn't shorten the history enough isn't applied
+            self._summary_after = self.n_calls + SUMMARY_RETRY  # nor bought again at once, as for a failed one
             self._save_state()
             ui.on_info("[ocb-agent] the summary didn't shorten the history enough: it is kept as it was")
             return
