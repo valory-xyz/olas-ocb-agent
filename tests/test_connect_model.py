@@ -1340,6 +1340,22 @@ def test_a_session_closed_under_the_turn_pays_for_no_more_calls(base_mock, close
     assert asked == (["hi"] if closed_during == "the first call" else ["hi", agent_mod.SUMMARY_PROMPT])
 
 
+def test_a_command_kept_right_after_a_summary_is_not_pinned_as_its_reply():
+    """After a retry's compaction kept the model's command right after the summary (no CONTINUED reply), that
+    command is no summary reply: it isn't budgeted as fixed (so it can be cut), and the room check doesn't count it
+    as the latest summary when it refuses or admits a message."""
+    config = AgentConfig(context_bytes=100_000, compact_at=0.9, output_bytes=12_000)  # target 90k, floor 28k
+    agent = Agent(model=ScriptedModel([]), shell=None, system_prompt="sys", config=config)
+    agent._add({"role": "user", "content": "first task"})
+    agent._add({"role": "user", "content": f"{agent_mod.SUMMARY_HEAD}\nwhat happened"})
+    agent._add({"role": "assistant", "content": "```bash\ncat <<'EOF' > big\n" + "h" * 40_000 + "\nEOF\n```"})
+    agent._add({"role": "user", "content": "<output></output>", "observation": True})
+    assert 3 not in agent._fixed() and 2 in agent._fixed()
+    agent._check_room({"role": "user", "content": "u" * 30_000})  # 40 KB more counted as the summary would refuse it
+    agent.messages.insert(3, dict(agent_mod.CONTINUED))  # with the summary's own reply, that one is pinned
+    assert {2, 3} <= agent._fixed() and 4 not in agent._fixed()
+
+
 @pytest.mark.parametrize("earlier", [0, 3])
 def test_mid_turn_the_retry_keeps_the_newest_output(base_mock, earlier):
     """Mid-turn, the newest command printed 9 KB (more than half the history) and the next call answered no text.

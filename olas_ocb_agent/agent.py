@@ -917,8 +917,17 @@ class Agent:
         """The messages budgeted first, never masked or cut: the system prompt, the first task, the latest summary
         (with its reply) and the latest user message."""
         first, latest, summary = self._pinned()
-        fixed = {0, first, latest, summary, None if summary is None else summary + 1}
+        fixed = {0, first, latest, *self._summary_pair(summary)}
         return {i for i in fixed if i is not None and i < len(self.messages)}
+
+    def _summary_pair(self, summary: int | None) -> tuple[int, ...]:
+        """The latest summary and its reply: the next message only when it is that reply (CONTINUED), not the
+        model's own command a retry kept right after the summary."""
+        if summary is None:
+            return ()
+        nxt = self.messages[summary + 1] if summary + 1 < len(self.messages) else None
+        replied = nxt is not None and nxt.get("role") == "assistant" and nxt.get("content") == CONTINUED["content"]
+        return (summary, summary + 1) if replied else (summary,)
 
     def _budget(self) -> tuple[int, int]:
         """(variable, free): bytes beyond the fixed parts, and the room the target leaves for them."""
@@ -939,11 +948,10 @@ class Agent:
             )
         first, _, summary = self._pinned()
         view = _view(self.messages)
-        pair = () if summary is None else (summary, summary + 1)  # the summary and its reply
         part = {
             "the system prompt": system,
             "the first task": 0 if first is None else size(view[first]) + 2,
-            "the latest summary": sum(size(view[i]) + 2 for i in pair if i < len(view)),
+            "the latest summary": sum(size(view[i]) + 2 for i in self._summary_pair(summary)),
         }
         fixed = system + part["the first task"] + part["the latest summary"] + size(user) + 2
         if target - fixed < floor:
