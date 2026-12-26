@@ -141,6 +141,7 @@ SUMMARY_HEAD = "[Summary of the earlier conversation]"
 SUMMARY_MAX = 8_000  # bytes: the summary is asked to stay under this, and cut to it if it doesn't
 SUMMARY_RETRY = 3  # model calls without a summary after one failed
 KEEP_OUTPUTS = 50  # saved command outputs kept in .ocb-agent/outputs (the newest)
+CONTINUED = {"role": "assistant", "content": "Understood; continuing from that summary."}
 RETRY_SHRINK = 0.9  # a request asked again after no usable answer is at most this share of the first one
 
 
@@ -725,7 +726,12 @@ class Agent:
 
         # one summary per step (the step's own, if it had one), and none right after one that failed
         if not summarised and self.n_calls >= self._summary_after:
-            self.compact(ui, tail=self._budget()[0] / 2, fits=fits)  # half the current history
+            # half the current history, and at least the newest command with all that followed it (its output, which
+            # the model hasn't read yet): the request goes on ending on what the model is to answer
+            latest = self._pinned()[1]
+            newest = max((i for i, m in enumerate(self.messages) if m["role"] == "assistant"), default=None)
+            keep = newest if newest is not None and newest > (latest if latest is not None else -1) else None
+            self.compact(ui, tail=self._budget()[0] / 2, fits=fits, keep_from=keep)
         if not fits(self.messages):  # not clearly shorter: about the same request isn't paid for again
             ui.on_info("[ocb-agent] the history couldn't be shortened: not asked again")
             raise first
@@ -761,14 +767,14 @@ class Agent:
         ui.on_info(msg)
         return msg
 
-    def compact(self, ui: UI | None = None, tail: float = 0, fits=None) -> None:
-        """Summarise the history up to a kept tail of at most `tail` bytes (/compact keeps none). The system prompt,
-        the first task, the latest user message and the summary stay verbatim. If the summary call fails, the
-        history stays as it is and the turn goes on; so it does when `fits(new history)` is given and false (the
-        summary call still counted)."""
+    def compact(self, ui: UI | None = None, tail: float = 0, fits=None, keep_from: int | None = None) -> None:
+        """Summarise the history up to a kept tail of at most `tail` bytes (/compact keeps none), or from `keep_from`
+        on. The system prompt, the first task, the latest user message and the summary stay verbatim. If the summary
+        call fails, the history stays as it is and the turn goes on; so it does when `fits(new history)` is given
+        and false (the summary call still counted)."""
         ui = ui or UI()
         msgs = self.messages
-        first, latest, k, covered = self._split(tail)
+        first, latest, k, covered = self._split(tail, keep_from)
         if not covered:
             return
         # the request is temporary, and kept to the target, or to the model's share of it (`summary_input_share`, set
@@ -806,7 +812,8 @@ class Agent:
             msgs[0],
             *(msgs[i] for i in dict.fromkeys((first, latest)) if i is not None and i < k),
             {"role": "user", "content": f"{SUMMARY_HEAD}\n{text}"},
-            {"role": "assistant", "content": "Understood; continuing from that summary."},
+            # a kept tail that starts on the model's own command follows the summary directly: roles still alternate
+            *([] if k < len(msgs) and msgs[k]["role"] == "assistant" else [CONTINUED]),
             *msgs[k:],
         ]
         if fits is not None and not fits(new):  # a summary that doesn't shorten the history enough isn't applied
@@ -822,9 +829,10 @@ class Agent:
         ui.on_info(f"[ocb-agent] compacted {len(covered)} messages into a summary")
 
     # ---- internals -----------------------------------------------------
-    def _split(self, tail: float) -> tuple[int | None, int | None, int, list[int]]:
+    def _split(self, tail: float, keep_from: int | None = None) -> tuple[int | None, int | None, int, list[int]]:
         """(first task, latest user message, start of the kept tail, the messages a summary covers): the tail is the
-        newest messages within `tail` bytes, starting on a user message."""
+        newest messages within `tail` bytes, starting on a user message, or at `keep_from` at the latest (whatever
+        its size)."""
         msgs = self.messages
         first, latest, summary = self._pinned()
         lo = max(first or 0, summary + 1 if summary is not None else 0) + 1  # the previous summary is summarised
@@ -836,6 +844,8 @@ class Agent:
             k -= 1
         while k < len(msgs) and msgs[k]["role"] != "user":  # the kept tail starts on a user message, not a tool result
             k += 1
+        if keep_from is not None and keep_from < k:
+            k = max(keep_from, lo)
         return first, latest, k, [i for i in range(1, k) if i not in (first, latest)]
 
     def _observation(self, out: dict) -> str:

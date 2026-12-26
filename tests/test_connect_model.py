@@ -1226,7 +1226,7 @@ def _priced_agent(m, budget=0.05, **config):
     compactions = []
     agent = Agent(model=model, shell=None, system_prompt="sys", config=AgentConfig(**config))
     real = agent.compact
-    agent.compact = lambda ui=None, tail=0, fits=None: (compactions.append(tail), real(ui, tail, fits))[1]
+    agent.compact = lambda ui=None, tail=0, **kw: (compactions.append(tail), real(ui, tail, **kw))[1]
     return agent, compactions
 
 
@@ -1297,6 +1297,36 @@ def test_a_summary_that_just_failed_is_not_paid_for_again(base_mock):
     assert sum(a == agent_mod.SUMMARY_PROMPT for a in _asked(base_mock)) == 1
 
 
+@pytest.mark.parametrize("earlier", [0, 3])
+def test_mid_turn_the_retry_keeps_the_newest_output(base_mock, earlier):
+    """Mid-turn, the newest command printed 9 KB (more than half the history) and the next call answered no text.
+    The retry keeps that command and its output verbatim, so the request still ends on the output the model hasn't
+    read (the tx hash), not on the summary's reply; with nothing before it to summarise, it isn't asked again."""
+    base_mock.s.llm_backend = lambda messages: (
+        "a stub summary without the hash" if messages[-1]["content"] == agent_mod.SUMMARY_PROMPT else "All done."
+    )
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    agent._add({"role": "user", "content": "send the tx"})
+    for i in range(earlier):
+        agent._add({"role": "assistant", "content": f"```bash\nstep {i}\n```"})
+        agent._add({"role": "user", "content": f"<output>{i}" + "o" * 1_500 + "</output>", "observation": True})
+    agent._add({"role": "assistant", "content": "```bash\nsend\n```"})
+    agent._add({"role": "user", "content": "<output>tx 0xfeed" + "x" * 9_000 + "</output>", "observation": True})
+    if not earlier:
+        with pytest.raises(AnswerUnusable):
+            agent._ask([], UI(), last=False)
+        assert len(base_mock.s.completion_requests) == 1  # nothing to summarise: no summary, no retry
+        return
+    reply, _ = agent._ask([], UI(), last=False)
+    assert reply["content"] == "All done." and _asked(base_mock)[1] == agent_mod.SUMMARY_PROMPT
+    sent = base_mock.s.completion_requests[-1]["body"]["messages"]
+    assert sent[-1]["role"] == "user" and "tx 0xfeed" in sent[-1]["content"]
+    assert sent[-2] == {"role": "assistant", "content": "```bash\nsend\n```"}
+    assert sent[-3]["role"] == "user" and sent[-3]["content"].startswith(agent_mod.SUMMARY_HEAD)
+    assert agent_mod.CONTINUED not in agent.messages  # the command follows the summary: roles still alternate
+
+
 def test_a_step_that_already_summarised_buys_no_second_summary(base_mock):
     """The step's own summary (the history was over budget) succeeds, then the turn's call answers no text: no
     second summary, and so no request clearly shorter to ask again with; two paid calls in all."""
@@ -1322,7 +1352,7 @@ def test_the_request_asked_again_is_at_most_90_percent_of_the_first(base_mock, o
     _with_history(agent)
     applied = []
 
-    def summary(ui=None, tail=0, fits=None):
+    def summary(ui=None, tail=0, fits=None, **kw):
         first = agent_mod.size(agent_mod._view(agent.messages))
         target = int(agent_mod.RETRY_SHRINK * first) + over
         big = max(range(len(agent.messages)), key=lambda i: len(agent.messages[i]["content"]))
@@ -1467,7 +1497,7 @@ def test_an_unusable_answer_is_not_asked_again_once_the_summary_spent_the_rest(b
     agent, _ = _priced_agent(base_mock, cost_limit=1.0)
     _with_history(agent)
 
-    def summary_spent_the_rest(ui=None, tail=0, fits=None):  # it shortened the history, and reached --cost-limit
+    def summary_spent_the_rest(ui=None, tail=0, **kw):  # it shortened the history, and reached --cost-limit
         agent.messages[1:-1] = []
         agent.cost = 1.0
 
