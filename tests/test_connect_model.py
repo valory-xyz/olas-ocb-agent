@@ -1457,7 +1457,7 @@ def test_an_unusable_answer_is_not_asked_again_once_the_cost_limit_is_reached(ba
     with pytest.raises(AnswerUnusable):
         agent.send("hi")
     assert len(base_mock.s.completion_requests) == 1 and not compactions
-    assert 0 < agent.cost and agent.model.spent < agent.model.budget
+    assert agent.cost > 0 and agent.model.spent < agent.model.budget
 
 
 def test_an_unusable_answer_is_not_asked_again_once_the_summary_spent_the_rest(base_mock):
