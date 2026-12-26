@@ -22,7 +22,6 @@ import os
 import platform
 import shutil
 import socket
-import subprocess
 import threading
 
 import pytest
@@ -49,7 +48,7 @@ def test_network_egress_is_blocked(tmp_path):
     srv.bind(("127.0.0.1", 0))
     srv.listen(1)
     port = srv.getsockname()[1]
-    threading.Thread(target=lambda: srv.accept(), daemon=True).start()
+    threading.Thread(target=srv.accept, daemon=True).start()
     rt = _rt(tmp_path)
     try:
         r = rt.shell.run(f"exec 3<>/dev/tcp/127.0.0.1/{port} && echo OPEN")
