@@ -15,15 +15,18 @@ import contextlib
 import json
 import os
 import re
+import stat
+import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from itertools import accumulate
 from pathlib import Path
 
-from .model import ContextTooLarge
+from .model import AnswerUnusable, ContextTooLarge
 from .shell import ELIDED, MAX_OUTPUT
 from .workspace import safe_dir, write_file
 
@@ -112,6 +115,11 @@ LAST_STEP = (
 NOT_RUN = "[ocb-agent] step limit {limit} reached for this turn: the command in the last reply was not run."
 # Kept in the history after such a turn, so a later turn (or --resume) doesn't take the command for one that ran
 NOT_RUN_RECORD = "[ocb-agent] The command in your previous reply was not run: that turn reached its step limit."
+# The step's observation when a paid call and the one asked again both answered no text (docs/DESIGN.md, Models)
+UNUSABLE_HEAD = "[ocb-agent] The model call returned no usable answer twice"
+UNUSABLE = (
+    UNUSABLE_HEAD + " (both were paid): {error}. Nothing was run. Run the next command in one ```bash block, or answer."
+)
 
 OBSERVATION = "<returncode>{rc}</returncode>{timeout}\n<output>\n{output}\n</output>"
 DROPPED = (
@@ -134,19 +142,25 @@ SUMMARY_HEAD = "[Summary of the earlier conversation]"
 SUMMARY_MAX = 8_000  # bytes: the summary is asked to stay under this, and cut to it if it doesn't
 SUMMARY_RETRY = 3  # model calls without a summary after one failed
 KEEP_OUTPUTS = 50  # saved command outputs kept in .ocb-agent/outputs (the newest)
+CONTINUED = {"role": "assistant", "content": "Understood; continuing from that summary."}
+RETRY_SHRINK = 0.9  # a request asked again after no usable answer is at most this share of the first one
+
+
+# how the user messages the harness writes begin: never a request of the user's
+HARNESS_HEADS = (SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD, UNUSABLE_HEAD)
 
 
 def is_request(m: dict) -> bool:
     """A message the user wrote: not an observation (tagged when it is logged), a nudge, the last-step note or a
     compaction summary."""
-    skip = (SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD)
-    return m["role"] == "user" and not m.get("observation") and not str(m.get("content") or "").startswith(skip)
+    text = str(m.get("content") or "")
+    return m["role"] == "user" and not m.get("observation") and not text.startswith(HARNESS_HEADS)
 
 
 def count_turns(messages: list[dict]) -> int:
     """The user's requests in a message list, read from the text: for sessions saved before the turn count was (and
     before observations were tagged)."""
-    skip = ("<returncode>", SUMMARY_HEAD, NUDGE_EMPTY, NUDGE_DONE, LAST_STEP, NOT_RUN_RECORD)
+    skip = ("<returncode>", *HARNESS_HEADS)
     return sum(1 for m in messages if m["role"] == "user" and not str(m.get("content") or "").startswith(skip))
 
 
@@ -342,6 +356,56 @@ class Session:
         return messages, state
 
 
+LOG_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+# where the OS has them: the file itself is no symlink (O_NOFOLLOW covers the last component only), opening a FIFO
+# with no reader fails instead of blocking (O_NONBLOCK), and Windows writes the bytes as they are (O_BINARY)
+LOG_FLAGS |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+
+
+def append_nofollow(path: Path, text: str) -> None:
+    """Append text to path, created if missing. The log file itself is never a symlink (where the OS can tell: not
+    on Windows), and is written only when it is a regular file with one link: not a FIFO, a device or a hard link
+    to another file."""
+    fd = os.open(path, LOG_FLAGS, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise OSError(f"not a regular file with one link: {path}")
+        data = memoryview(text.encode("utf-8"))
+        while data:  # a short write writes the rest next
+            n = os.write(fd, data)
+            if n <= 0:  # nothing written: looping would never end
+                raise OSError("short write")
+            data = data[n:]
+    finally:
+        os.close(fd)
+
+
+class TimingLog:
+    """`ocb.log` in the launcher's --log-dir: one line per model call and per command, in the shape of Connect's own
+    timing lines, `[<local time>] [INFO] [ocb] <event> {json} [session=<id>]`, so the two logs join on the launch's
+    session id (and a connect: model call on its Idempotency-Key, which Connect's completion id ends with). A line
+    that can't be written is dropped, the first one said on stderr: the log never stops the session."""
+
+    def __init__(self, path: Path, session_id: str | None = None):
+        self.path, self.session_id = path, session_id
+        self._lock = threading.Lock()
+        self._warned = False
+
+    def write(self, event: str, fields: dict) -> None:
+        now = datetime.now()  # local time, as Connect's log.txt (logging's asctime): the two logs join by time
+        stamp = now.strftime("%Y-%m-%d %H:%M:%S,") + f"{now.microsecond // 1000:03d}"
+        tail = f" [session={self.session_id}]" if self.session_id else ""
+        line = f"[{stamp}] [INFO] [ocb] {event} {json.dumps({'session_id': self.session_id, **fields})}{tail}\n"
+        with self._lock:
+            try:
+                append_nofollow(self.path, line)
+            except OSError as e:
+                if not self._warned:
+                    self._warned = True
+                    print(f"ocb-agent: warning: timing log lines dropped: {self.path} ({e})", file=sys.stderr)
+
+
 @dataclass
 class UI:
     """Callbacks; the CLI prints, the eval runner records, tests ignore."""
@@ -373,9 +437,12 @@ class Agent:
     cost_sources: dict = field(default_factory=dict)  # model calls per cost source: billed (by the provider), estimate
     n_turns: int = 0  # the user's requests this session (send calls)
     last_request: str = ""  # the latest of them (first 500 characters), for the recap on --resume
+    launch_session_id: str | None = None
+    timing_log: TimingLog | None = None
     # monotonic start of the current turn (of the agent, before its first turn): events log `t` from it
     t0: float = field(default=0.0, init=False, repr=False)
     _summary_after: int = field(default=0, init=False, repr=False)  # after a failed summary: no other before this call
+    _asked_again: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         self.t0 = time.monotonic()
@@ -435,13 +502,21 @@ class Agent:
         try:
             reply = self.model.query(messages, on_token=token)
         except BaseException as e:  # Ctrl-C too: a call interrupted after it went out may have been paid
-            if (cost := getattr(e, "model_cost", None)) is not None:  # a failed call the model counted all the same
-                self._count({"cost": cost, "cost_source": getattr(e, "model_cost_source", "unknown")})
+            cost = getattr(e, "model_cost", None)
+            source = None if cost is None else getattr(e, "model_cost_source", "unknown")
+            if cost is not None:  # a failed call the model counted all the same
+                self._count({"cost": cost, "cost_source": source})
             self._save_state()
+            failed = {"outcome": "failed", "error": type(e).__name__, "dur_s": _secs(time.monotonic() - start)}
+            self._timing("model_call", failed | {"cost": cost, "cost_source": source})
             raise
         timing = {"dur_s": _secs(time.monotonic() - start)}
         if first:
             timing["ttft_s"] = _secs(first[0] - start)
+        self._timing(
+            "model_call",
+            {"outcome": "answered", **timing, "cost": reply.get("cost"), "cost_source": reply.get("cost_source")},
+        )
         if ui is not None and reply.get("notice"):  # what the model wants the user to know about this call
             ui.on_info(f"[ocb-agent] {reply['notice']}")
         return reply, timing
@@ -450,10 +525,30 @@ class Agent:
         """A shell command: (output, timing), `dur_s` from sending it to its returncode."""
         start = time.monotonic()
         out = self.shell.run(cmd)
-        return out, {"dur_s": _secs(time.monotonic() - start)}
+        ran = {"dur_s": _secs(time.monotonic() - start)}
+        self._timing("command", {**ran, "returncode": out.get("returncode"), "timed_out": bool(out.get("timed_out"))})
+        return out, ran
 
     def _t(self) -> float:
         return _secs(time.monotonic() - self.t0)
+
+    def _timing(self, event: str, fields: dict) -> None:
+        """A line in ocb.log (--log-dir), when there is one: the agent's session, and a connect: model call's
+        Idempotency-Key."""
+        if self.timing_log is None:
+            return
+        head = {"agent_session": self.session.id if self.session else None}
+        if event == "model_call" and (key := getattr(self.model, "last_key", None)):
+            head["idempotency_key"] = key
+        self.timing_log.write(event, head | fields)
+
+    def log_launch(self, **fields) -> None:
+        """What the launcher handed this process (--session-id, --log-dir): a `launch` event in the session log, the
+        launch's session id in the session's state, and a `session_start` line in ocb.log."""
+        if self.session:
+            self.session.append({"type": "launch", "session_id": self.launch_session_id, **fields, "t": self._t()})
+        self._save_state()
+        self._timing("session_start", fields)
 
     def _count(self, reply: dict) -> None:
         """Every model call, the turn's and compaction's summary alike: one call, its cost and its tokens."""
@@ -485,6 +580,8 @@ class Agent:
                 "last_request": self.last_request,
                 **(self.ledger.snapshot() if self.ledger else {}),
             }
+            # None too: replay's update must not keep an earlier launch's id after a --resume without one
+            state["launch_session_id"] = self.launch_session_id
             if self.shell is not None:
                 state["cwd"] = self.shell.cwd
             self.session.append({"type": "state", "state": state, "t": self._t()})
@@ -499,6 +596,7 @@ class Agent:
         """One user turn: loop until the model replies without an action. Returns that reply."""
         ui = ui or UI()
         self.t0 = time.monotonic()  # the turn's events log `t` from here
+        self._asked_again = False
         self._check_room({"role": "user", "content": user_text})
         self._add({"role": "user", "content": user_text})
         self.n_turns += 1
@@ -509,6 +607,7 @@ class Agent:
             if getattr(self.shell, "closed", False):  # the session was closed under a running turn
                 return self._stop(SHELL_CLOSED, ui)
             last = step == limit - 1
+            compactions = self.n_compactions
             self._fit(ui)
             if self.cost >= self.config.cost_limit:  # checked before each model call: no call starts past the limit
                 return self._stop(COST_LIMIT.format(limit=self.config.cost_limit, cost=self.cost), ui)
@@ -517,7 +616,13 @@ class Agent:
             # no stale "last call" behind for the next turn
             note = [{"role": "user", "content": LAST_STEP}] if last else []
             self._check_send()
-            reply, timing = self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
+            reply, timing = self._ask(note, ui, last, summarised=self.n_compactions > compactions)
+            if reply is None and timing.get("closed"):  # closed under a call that answered no text
+                return self._stop(SHELL_CLOSED, ui)
+            if reply is None:  # no usable answer twice: the error is the step's observation, and the turn goes on
+                self._add({"role": "user", "content": UNUSABLE.format(error=timing["error"])})
+                self._save_state()
+                continue
             for m in note:
                 self._add(m)
             self._count(reply)
@@ -610,6 +715,62 @@ class Agent:
             self._save_state()
         return self._stop(f"[ocb-agent] step limit {self.config.step_limit} reached for this turn.", ui)
 
+    def _ask(self, note: list[dict], ui: UI, last: bool, summarised: bool = False) -> tuple[dict | None, dict]:
+        """A turn's model call: (reply, timing), or (None, {"error": text}) when the call asked again after no usable
+        answer failed the same way, or (None, {"closed": True}) when the session was closed under a call that
+        answered no text. The rule for asking again is in docs/DESIGN.md (Models)."""
+        try:
+            return self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
+        except AnswerUnusable as e:
+            first = e
+        if self._closed():  # the session ended under the call: the turn stops as at any step
+            return None, {"closed": True}
+        if self._asked_again or self._spent():  # once per turn: a mech that keeps failing ends the turn
+            raise first
+        self._asked_again = True
+        ui.on_info(f"[ocb-agent] {first}; compacting the history to ask once more")
+        most = RETRY_SHRINK * size(_view([*self.messages, *note]))
+
+        def fits(messages: list[dict]) -> bool:
+            return size(_view([*messages, *note])) <= most
+
+        # one summary per step (the step's own, if it had one), and none right after one that failed
+        if not summarised and self.n_calls >= self._summary_after:
+            # half the current history, and at least the newest command with all that followed it (its output, which
+            # the model hasn't read yet): the request goes on ending on what the model is to answer
+            latest = self._pinned()[1]
+            newest = max((i for i, m in enumerate(self.messages) if m["role"] == "assistant"), default=None)
+            keep = newest if newest is not None and newest > (latest if latest is not None else -1) else None
+            failed = self.compact(ui, tail=self._budget()[0] / 2, fits=fits, keep_from=keep)
+            if failed is not None:  # the summary's own failure ends the turn: a Connect outage reads as one
+                raise failed
+        if not fits(self.messages):  # not clearly shorter: about the same request isn't paid for again
+            ui.on_info("[ocb-agent] the history couldn't be shortened: not asked again")
+            raise first
+        if self._closed():  # the session ended during the summary
+            return None, {"closed": True}
+        if self._spent():  # the summary call may have spent what was left
+            raise first
+        self._check_send()
+        try:
+            return self._query([*self.messages, *note], on_token=ui.on_token, ui=ui)
+        except AnswerUnusable as e:
+            ui.on_info(f"[ocb-agent] the second attempt answered no text too: {e}")
+            if last:
+                raise
+            return None, {"error": str(e)}
+
+    def _closed(self) -> bool:
+        """Whether the session was closed under the running turn (--turn-seconds, SIGTERM): no more calls are paid."""
+        return getattr(self.shell, "closed", False)
+
+    def _spent(self) -> bool:
+        """Whether no other model call may start: the model's budget (--model-budget) or the session's cost limit
+        is spent."""
+        budget = getattr(self.model, "budget", None)
+        over = budget is not None and getattr(self.model, "spent", 0.0) >= budget
+        return over or self.cost >= self.config.cost_limit
+
     def _not_run(self, text: str, ui: UI) -> str:
         """The turn's end when the last allowed reply holds a command anyway: its text, and a note that the command
         was not run."""
@@ -624,14 +785,21 @@ class Agent:
         ui.on_info(msg)
         return msg
 
-    def compact(self, ui: UI | None = None, tail: float = 0) -> None:
-        """Summarise the history up to a kept tail of at most `tail` bytes (/compact keeps none). The system prompt,
-        the first task, the latest user message and the summary stay verbatim. If the summary call fails, the
-        history stays as it is and the turn goes on."""
+    def compact(
+        self, ui: UI | None = None, tail: float = 0, fits=None, keep_from: int | None = None
+    ) -> Exception | None:
+        """Summarise the history up to a kept tail of at most `tail` bytes (/compact keeps none), or from `keep_from`
+        on. The system prompt, the first task, the latest user message and the summary stay verbatim. If the summary
+        call fails, the history stays as it is and the turn goes on (its error is returned); so it does when
+        `fits(new history)` is given and false (the summary call still counted)."""
         ui = ui or UI()
         msgs = self.messages
-        first, latest, k, covered = self._split(tail)
+        first, latest, k, covered = self._split(tail, keep_from)
         if not covered:
+            return
+        pinned = [msgs[i] for i in dict.fromkeys((first, latest)) if i is not None and i < k]
+        if fits is not None and not fits([msgs[0], *pinned, *msgs[k:]]):  # not even with no summary at all
+            ui.on_info("[ocb-agent] a summary couldn't shorten the history enough: none bought")
             return
         # the request is temporary, and kept to the target, or to the model's share of it (`summary_input_share`, set
         # by a model with a bounded reply, so it has room left to answer): the oldest command outputs it covers
@@ -656,7 +824,7 @@ class Agent:
         except Exception as e:  # noqa: BLE001 - a failed summary isn't fatal: the masked history goes on
             self._summary_after = self.n_calls + SUMMARY_RETRY  # not tried again at every step
             ui.on_info(f"[ocb-agent] the summary failed, going on without it: {e}")
-            return
+            return e  # for a caller that ends the turn on it (the retry), so it reads as what it was
         self._count(reply)
         text = cut_output(ACTION_RE.sub("", reply["content"]).strip(), SUMMARY_MAX, "the summary, cut to its limit")
         if not text or text == "None":  # a paid call with no summary in it: the history stays, as for an error
@@ -664,13 +832,20 @@ class Agent:
             self._save_state()
             ui.on_info("[ocb-agent] the summary failed, going on without it: the model returned no summary")
             return
-        self.messages = [
+        new = [
             msgs[0],
-            *(msgs[i] for i in dict.fromkeys((first, latest)) if i is not None and i < k),
+            *pinned,
             {"role": "user", "content": f"{SUMMARY_HEAD}\n{text}"},
-            {"role": "assistant", "content": "Understood; continuing from that summary."},
+            # a kept tail that starts on the model's own command follows the summary directly: roles still alternate
+            *([] if k < len(msgs) and msgs[k]["role"] == "assistant" else [CONTINUED]),
             *msgs[k:],
         ]
+        if fits is not None and not fits(new):  # a summary that doesn't shorten the history enough isn't applied
+            self._summary_after = self.n_calls + SUMMARY_RETRY  # nor bought again at once, as for a failed one
+            self._save_state()
+            ui.on_info("[ocb-agent] the summary didn't shorten the history enough: it is kept as it was")
+            return
+        self.messages = new
         self.n_compactions += 1
         if self.session:
             self.session.append({"type": "compaction", "messages": self.messages, "t": self._t(), **timing})
@@ -678,9 +853,10 @@ class Agent:
         ui.on_info(f"[ocb-agent] compacted {len(covered)} messages into a summary")
 
     # ---- internals -----------------------------------------------------
-    def _split(self, tail: float) -> tuple[int | None, int | None, int, list[int]]:
+    def _split(self, tail: float, keep_from: int | None = None) -> tuple[int | None, int | None, int, list[int]]:
         """(first task, latest user message, start of the kept tail, the messages a summary covers): the tail is the
-        newest messages within `tail` bytes, starting on a user message."""
+        newest messages within `tail` bytes, starting on a user message, or at `keep_from` at the latest (whatever
+        its size)."""
         msgs = self.messages
         first, latest, summary = self._pinned()
         lo = max(first or 0, summary + 1 if summary is not None else 0) + 1  # the previous summary is summarised
@@ -692,6 +868,8 @@ class Agent:
             k -= 1
         while k < len(msgs) and msgs[k]["role"] != "user":  # the kept tail starts on a user message, not a tool result
             k += 1
+        if keep_from is not None and keep_from < k:
+            k = max(keep_from, lo)
         return first, latest, k, [i for i in range(1, k) if i not in (first, latest)]
 
     def _observation(self, out: dict) -> str:
@@ -746,8 +924,17 @@ class Agent:
         """The messages budgeted first, never masked or cut: the system prompt, the first task, the latest summary
         (with its reply) and the latest user message."""
         first, latest, summary = self._pinned()
-        fixed = {0, first, latest, summary, None if summary is None else summary + 1}
+        fixed = {0, first, latest, *self._summary_pair(summary)}
         return {i for i in fixed if i is not None and i < len(self.messages)}
+
+    def _summary_pair(self, summary: int | None) -> tuple[int, ...]:
+        """The latest summary and its reply: the next message only when it is that reply (CONTINUED), not the
+        model's own command a retry kept right after the summary."""
+        if summary is None:
+            return ()
+        nxt = self.messages[summary + 1] if summary + 1 < len(self.messages) else None
+        replied = nxt is not None and nxt.get("role") == "assistant" and nxt.get("content") == CONTINUED["content"]
+        return (summary, summary + 1) if replied else (summary,)
 
     def _budget(self) -> tuple[int, int]:
         """(variable, free): bytes beyond the fixed parts, and the room the target leaves for them."""
@@ -768,11 +955,10 @@ class Agent:
             )
         first, _, summary = self._pinned()
         view = _view(self.messages)
-        pair = () if summary is None else (summary, summary + 1)  # the summary and its reply
         part = {
             "the system prompt": system,
             "the first task": 0 if first is None else size(view[first]) + 2,
-            "the latest summary": sum(size(view[i]) + 2 for i in pair if i < len(view)),
+            "the latest summary": sum(size(view[i]) + 2 for i in self._summary_pair(summary)),
         }
         fixed = system + part["the first task"] + part["the latest summary"] + size(user) + 2
         if target - fixed < floor:

@@ -111,6 +111,8 @@ ocb-agent --version
   cut-off or unreadable answer, a plain-text 5xx) are retried, 3 times at most (after 2, 4 and 8 s); so is the same
   key still running (`request-in-flight`), which may yet be paid: the resend under the same key gets that request's
   answer; a charged or possibly-charged answer is never resent (a charged one is priced from the payment it names).
+  One exception: after a paid answer with no text (`mech-answer-unusable`) the agent may compact the history and ask
+  once more, as a new call (once per turn; the rule is in [docs/DESIGN.md](https://github.com/valory-xyz/olas-ocb-agent/blob/main/docs/DESIGN.md), Models).
   Only a refused connection or a host name that doesn't resolve counts as never sent. Connect remembers a key in
   memory only, so once an attempt may have reached it, a sign that Connect restarted (a refused connection, or a
   changed `x-connect-boot-id`, read before the first call and kept across calls) stops the call, counted as unknown,
@@ -312,10 +314,30 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
   - `--sessions-dir`;
   - `--agent-subdir`: the agent's directory in a Connect workspace, default `ocb-agent`. One session runs per agent
     directory: a second one refuses to start, so give it another subdir;
-  - `--trusted-skill-hash SHA256`: a skill file trusted as instructions for this session only (64 hex characters,
-    repeatable). This is how a launcher such as Pearl trusts the skills it ships;
   - `--shell-env KEY=VALUE`: a variable for the agent's shell only, e.g. a logging web proxy (repeatable; `PATH`,
     `HOME`, `BASH_ENV`, `ENV`, `LD_*`, `DYLD_*` and the variables the harness sets for the shell are refused).
+- **Launcher settings** (all optional, for a launcher such as Pearl Connect, in the REPL and with `-p` alike; without
+  them nothing changes):
+  - `--trusted-skill-hash SHA256`: a skill file trusted as instructions for this session only (64 hex characters,
+    repeatable). This is how a launcher such as Pearl trusts the skills it ships; the brief lists them under Skills.
+  - `--session-id ID`: the launcher's session id (1 to 128 letters, digits, `.`, `_`, `:` or `-`). It is recorded in
+    the session file (a `launch` event, and `launch_session_id` in the saved state) and on every line of the timing
+    log, and the broker adds it to each `mech_request` it forwards as Connect's `session_id`, so Connect's own timing
+    lines name it. Connect keeps only ids of the form `connect-<uuid4>` and drops any other; such an id is still
+    taken here, with one warning on stderr. Connect's chat completions endpoint takes no session id, so the model's
+    calls don't carry it; they are joined by their `Idempotency-Key`, which the timing log names.
+  - `--log-dir DIR`: the folder (created if missing) where the agent writes `ocb.log`, its timing log: one line per
+    model call and per command, after a `session_start` line, in the shape of Connect's timing lines:
+    `[<local time>] [INFO] [ocb] <event> {json} [session=<id>]`, the time in Connect's own format and zone (local,
+    `YYYY-MM-DD HH:MM:SS,mmm`, no zone marker), so the two logs line up by time. The JSON holds `session_id`,
+    `agent_session` (the session file's id), and the call's or command's `dur_s`; a model call adds `outcome`
+    (`answered` or `failed`, with `error`), `ttft_s` where a token streamed, `cost`, `cost_source` and, for a
+    `connect:` model, `idempotency_key`; a command adds `returncode` and `timed_out`. Like `--sessions-dir`, the
+    folder must be outside the agent's working directory (otherwise the agent doesn't start). A folder that can't be
+    written, or an `ocb.log` that is itself a symlink (refused where the OS can: not on Windows; links in the
+    folder's path are followed) or isn't a regular file with one link (a FIFO, a device, a hard link), is said once
+    on stderr, and the session goes on without the log; so is the first line that can't be written later (the rest
+    are dropped silently).
 
 ## Development
 
@@ -329,7 +351,8 @@ scripts/check.sh
 - **ruff** check and format must pass (line length 120; rules in pyproject). A `noqa` needs a one-line reason;
   `# pragma: no cover` only with a reason.
 - **The gate:** `scripts/check.sh`, also run in CI (`.github/workflows/check.yml`).
-- Tests run against `tests/mock_connect/`, the agent's own Connect test double (a copy of OnchainBench's mock).
+- Tests run against `tests/mock_connect/`, the agent's own Connect test double, kept in this repository: a local
+  server with Connect's MCP tools, REST routes and chat completions endpoint on a fake chain (no network, no money).
 
 ## Contributing and security
 

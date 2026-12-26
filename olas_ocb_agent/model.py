@@ -38,6 +38,10 @@ class ConnectUnavailable(ModelError):
     """Connect itself failed: unreachable, gone or restarted, or no answer after the retries (a provider failure)."""
 
 
+class AnswerUnusable(ModelError):
+    """Connect's `mech-answer-unusable`: paid, no text; never resent (the agent's rule: docs/DESIGN.md, Models)."""
+
+
 def boot_id(headers) -> str | None:
     """Connect's `x-connect-boot-id` (fixed per process) from response headers; None when absent."""
     return headers.get("x-connect-boot-id") if hasattr(headers, "get") else None
@@ -249,13 +253,14 @@ class ConnectRefusal:
         if self.code == "context_length_exceeded":
             return ContextTooLarge(f"{self.message}; /compact, or start a new session")
         hint = CONNECT_HINTS.get(self.code)
+        paid = AnswerUnusable if self.code == "mech-answer-unusable" else ModelError
         if self.priced:
-            return ModelError(
+            return paid(
                 f"Connect's model call failed: {self.message} ({hint + '; ' if hint else ''}it was paid for: not "
                 f"resent; {self.counted})"
             )
         if self.counts_unknown():
-            return ModelError(
+            return paid(
                 f"Connect's model call failed: {self.message} ({hint + '; ' if hint else ''}it may have been paid "
                 f"for: not resent; its cost is unknown, {self.counted})"
             )
@@ -309,6 +314,7 @@ class ConnectModel:
     connect = True  # a marketplace model Connect pays for: its spend is in USD, against --model-budget
     sleep = staticmethod(time.sleep)  # between attempts (tests replace it)
     timeout = CONNECT_TIMEOUT_S
+    last_key: str | None = None  # the Idempotency-Key of the latest call
 
     # The chat mech's request limit is 100,000 bytes: it refuses a longer prompt and still charges for it. The request
     # is the messages as JSON, which is the agent's own measure of the history: it keeps the history under 90,000
@@ -378,7 +384,7 @@ class ConnectModel:
         A 4xx answer without a Connect body (other than a timeout, an in-flight or a paid status) is no answer of
         Connect's endpoint: nothing was paid, it isn't resent, and a 404 or 405 says this Connect has no chat
         endpoint."""
-        key = uuid.uuid4().hex
+        key = self.last_key = uuid.uuid4().hex  # the agent's timing log names it (Connect's completion id ends with it)
         body = json.dumps({"model": self.model, "messages": messages}).encode()  # no `stop`: the chat mech ignores it
         try:
             req = self._request(body, key)
@@ -518,6 +524,7 @@ class ConnectModel:
         return self._count_unknown()[0], "unknown"
 
     def query(self, messages: list[dict], on_token: Callable[[str], None] | None = None) -> dict:
+        self.last_key = None  # a call refused here, before any key, names none (never the previous call's)
         if refusal := expired(self.expires_at, ConnectClient.clock()):
             raise ModelError(f"Connect's model call failed: {explain(refusal)}")
         if self.budget is not None and self.spent >= self.budget:

@@ -284,6 +284,11 @@ def test_flags_reach_the_runtime(connect_ws, mock, monkeypatch, tmp_path):
     assert cli.main([*_args(connect_ws, tmp_path, *flags), "-p", "hi"]) == 0
     assert seen["caps"].allow_sign_message is True and seen["trusted_skills"] == {"ab" * 32}
     assert seen["caps"].enabled is False and seen["caps"].native_per_session == "auto"
+    sid = "connect-0b7c4a52-9f1e-4d1a-8f43-2a6a0c1d9e10"
+    flags = ["--session-id", sid, "--log-dir", str(tmp_path / "ocb")]
+    assert cli.main([*_args(connect_ws, tmp_path, *flags), "-p", "hi"]) == 0
+    assert seen["launch_session_id"] == sid and seen["log_dir"] == tmp_path / "ocb"
+    assert (tmp_path / "ocb" / "ocb.log").read_text().count(f"[session={sid}]") >= 2
 
 
 def test_the_old_usd_flags_inf_still_mean_no_cap_with_a_warning(connect_ws, mock, monkeypatch, tmp_path, capsys):
@@ -335,6 +340,16 @@ def test_sign_message_with_value_caps_refuses_to_start(connect_ws, mock, tmp_pat
     assert mock.minted == []
 
 
+def test_a_session_id_connect_would_drop_is_taken_with_one_warning(capsys):
+    sid = "connect-0b7c4a52-9f1e-4d1a-8f43-2a6a0c1d9e10"
+    assert cli._launch_id(sid) == sid
+    assert capsys.readouterr().err == ""  # Connect's own form: no warning
+    for other in ("bench-trial-7", "connect-0b7c4a52-9f1e-1d1a-8f43-2a6a0c1d9e10"):  # not a uuid4
+        assert cli._launch_id(other) == other
+        err = capsys.readouterr().err
+        assert err.count("isn't of the form connect-<uuid4>") == 1 and "Connect drops it" in err
+
+
 def test_defaults_are_unchanged(connect_ws, mock, monkeypatch):
     seen = _spy(monkeypatch)
     assert cli.main(["--dir", str(connect_ws), "--sandbox", "none", "-p", "hi"]) == 0
@@ -343,6 +358,7 @@ def test_defaults_are_unchanged(connect_ws, mock, monkeypatch):
     assert seen["sessions_dir"] is None and seen["agent_subdir"] == "ocb-agent"
     assert seen["trusted_skills"] == set() and seen["shell_env"] == {}
     assert seen["model"] == "connect:chat"
+    assert seen["launch_session_id"] is None and seen["log_dir"] is None
 
 
 @pytest.mark.parametrize(
@@ -379,6 +395,10 @@ def test_defaults_are_unchanged(connect_ws, mock, monkeypatch):
         *(["-p", "x", "--turn-seconds", v] for v in ("0", "nan", "-3")),
         ["-p", "x", "--trusted-skill-hash", "ab" * 31],  # too short
         ["-p", "x", "--trusted-skill-hash", "zz" * 32],  # not hex
+        *(
+            ["-p", "x", "--session-id", v]
+            for v in ("", "has space", "line\nbreak", "x" * 129, "café", "x] [session=y", "a=b", "[x")
+        ),
         ["-p", "x", "--shell-env", "NOVALUE"],
         ["-p", "x", "--shell-env", "=v"],
         *(

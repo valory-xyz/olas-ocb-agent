@@ -15,13 +15,15 @@ import urllib.request
 import pytest
 from mock_connect.server import LLM_MECH, MockConnect, MockState
 
+from olas_ocb_agent import agent as agent_mod
 from olas_ocb_agent import cli
 from olas_ocb_agent import model as model_mod
-from olas_ocb_agent.agent import UI, Agent, Session
+from olas_ocb_agent.agent import UI, Agent, AgentConfig, Session
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError
 from olas_ocb_agent.model import (
     CONNECT_BACKOFF_S,
     CONNECT_RETRIES,
+    AnswerUnusable,
     ConnectModel,
     ConnectRefusal,
     ContextTooLarge,
@@ -1209,7 +1211,392 @@ def test_an_expired_model_token_is_refused_here_with_the_hint(base_mock, monkeyp
     model = make_model("connect:chat@base", client, 0.05)
     model.slept, model.sleep = [], lambda s: None
     assert model.expires_at == 1_060 and model.query(MSGS)["cost_source"] == "billed"
+    assert model.last_key == base_mock.s.completion_requests[0]["key"]
     now[0] = 1_060.0
     with pytest.raises(ModelError, match=r"rule 'token-expired'.*not sent to Connect.*the user can restart"):
         model.query(MSGS)
+    assert len(base_mock.s.completion_requests) == 1
+    assert model.last_key is None  # refused before any key: the timing log names none, not the previous call's
+
+
+def _priced_agent(m, budget=0.05, **config):
+    """An agent on the mock's chat mech, its charged answers priced (so the budget isn't spent by one)."""
+    model = make_model("connect:chat@base", ConnectClient(m.url, m.token), budget, lambda units, c, mech: units / 1e6)
+    model.sleep = lambda s: None
+    compactions = []
+    agent = Agent(model=model, shell=None, system_prompt="sys", config=AgentConfig(**config))
+    real = agent.compact
+    agent.compact = lambda ui=None, tail=0, **kw: (compactions.append(tail), real(ui, tail, **kw))[1]
+    return agent, compactions
+
+
+def _with_history(agent):
+    """A first task and five commands with 4 KB outputs before the turn: something for a summary to shorten."""
+    agent._add({"role": "user", "content": "first task"})
+    for i in range(5):
+        agent._add({"role": "assistant", "content": f"```bash\nstep {i}\n```"})
+        agent._add({"role": "user", "content": f"<output>{i}" + "o" * 4_000 + "</output>", "observation": True})
+    return agent
+
+
+def _after_summary(m, faults: list):
+    """The mock's chat mech answers "All done."; each summary request queues `faults` for the requests after it
+    (a fault queued up front would hit the summary itself)."""
+
+    def backend(messages):
+        if messages[-1]["content"] == agent_mod.SUMMARY_PROMPT:
+            m.s.completion_faults.extend(faults)
+        return "All done."
+
+    m.s.llm_backend = backend
+
+
+def _asked(m) -> list[str]:
+    """The last message of each request the mock got: the turn's, or the summary prompt."""
+    return [r["body"]["messages"][-1]["content"] for r in m.s.completion_requests]
+
+
+def test_an_unusable_answer_is_asked_again_once_after_compaction(base_mock):
+    """A paid call that answered no text: the history is compacted, then one new call under a new key; all are
+    counted."""
+    _after_summary(base_mock, [])
+    base_mock.s.completion_faults.append("unusable")
+    agent, compactions = _priced_agent(base_mock)
+    _with_history(agent)
+    infos = []
+    assert agent.send("hi", UI(on_info=infos.append)) == "All done."
+    keys = [r["key"] for r in base_mock.s.completion_requests]
+    assert len(keys) == 3 and len(set(keys)) == 3  # a new call, never a resend under the first key
+    assert _asked(base_mock) == ["hi", agent_mod.SUMMARY_PROMPT, "hi"]
+    assert len(compactions) == 1 and "to ask once more" in infos[0]
+    price = base_mock.s.mechs[LLM_MECH]["price"] / 10**6
+    assert agent.n_calls == 3 and agent.cost == pytest.approx(3 * price) and agent.model.spent == agent.cost
+    assert agent.cost_sources == {"priced": 1, "billed": 2}
+
+
+def test_the_second_attempt_sends_the_compacted_history(base_mock):
+    _after_summary(base_mock, [])
+    agent, _ = _priced_agent(base_mock)
+    _with_history(agent)
+    base_mock.s.completion_faults.append("unusable")
+    assert agent.send("hi") == "All done."
+    first, _summary, second = [r["body"]["messages"] for r in base_mock.s.completion_requests]
+    assert any(m["content"].startswith(agent_mod.SUMMARY_HEAD) for m in second)
+    assert agent_mod.size(second) < 0.75 * agent_mod.size(first)
+
+
+def test_a_summary_that_just_failed_is_not_paid_for_again(base_mock):
+    agent, _ = _priced_agent(base_mock)
+    agent._add({"role": "user", "content": "first task"})
+    while agent_mod.size(agent.messages) < agent.model.target_bytes:
+        agent._add({"role": "assistant", "content": "a" * 5_000})
+        agent._add({"role": "user", "content": "go on"})
+    base_mock.s.completion_faults += ["unusable"] * 9
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi")
+    assert sum(a == agent_mod.SUMMARY_PROMPT for a in _asked(base_mock)) == 1
+
+
+def test_a_connect_outage_during_the_retrys_summary_ends_the_turn_as_one(base_mock):
+    """The retry's summary hits a Connect outage: the turn ends on that ConnectUnavailable (a provider failure, so
+    `-p --output json` says provider), not on the first no-text answer, which would read as a model error."""
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    _with_history(agent)
+    real = agent._query
+
+    def query(messages, **kw):
+        if messages[-1]["content"] == agent_mod.SUMMARY_PROMPT:
+            raise model_mod.ConnectUnavailable("Connect unreachable")
+        return real(messages, **kw)
+
+    agent._query = query
+    with pytest.raises(model_mod.ConnectUnavailable, match="Connect unreachable"):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 1  # the summary was never sent, nor a second call
+
+
+@pytest.mark.parametrize("closed_during", ["the first call", "the summary"])
+def test_a_session_closed_under_the_turn_pays_for_no_more_calls(base_mock, closed_during):
+    """--turn-seconds or SIGTERM closes the session while a call is in flight, and that call answers no text: no
+    summary (closed during the first call) and no second call (closed during the summary) is paid for, and the turn
+    stops as at any step once the session is closed (SHELL_CLOSED, not a model error)."""
+    _after_summary(base_mock, [])
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    _with_history(agent)
+    agent.shell = types.SimpleNamespace(closed=False, cwd="/w")
+    real = agent._query
+
+    def query(messages, **kw):
+        summary = messages[-1]["content"] == agent_mod.SUMMARY_PROMPT
+        if summary == (closed_during == "the summary"):
+            agent.shell.closed = True
+        return real(messages, **kw)
+
+    agent._query = query
+    assert agent.send("hi") == agent_mod.SHELL_CLOSED
+    asked = _asked(base_mock)
+    assert asked == (["hi"] if closed_during == "the first call" else ["hi", agent_mod.SUMMARY_PROMPT])
+
+
+def test_a_retry_tail_never_starts_on_the_previous_summarys_reply():
+    """The newest assistant message is a previous summary's CONTINUED reply: the kept tail starts after it (the
+    `lo` bound), so the old summary and its reply are both summarised, not the reply left orphaned in the tail."""
+    agent = Agent(model=ScriptedModel([]), shell=None, system_prompt="sys", config=AgentConfig())
+    agent._add({"role": "user", "content": "first task"})
+    agent._add({"role": "user", "content": f"{agent_mod.SUMMARY_HEAD}\nearlier"})
+    agent._add(dict(agent_mod.CONTINUED))
+    agent._add({"role": "user", "content": "<output>x</output>", "observation": True})
+    _, _, k, covered = agent._split(0, keep_from=3)
+    assert k == 4 and covered == [2, 3]
+
+
+def test_a_command_kept_right_after_a_summary_is_not_pinned_as_its_reply():
+    """After a retry's compaction kept the model's command right after the summary (no CONTINUED reply), that
+    command is no summary reply: it isn't budgeted as fixed (so it can be cut), and the room check doesn't count it
+    as the latest summary when it refuses or admits a message."""
+    config = AgentConfig(context_bytes=100_000, compact_at=0.9, output_bytes=12_000)  # target 90k, floor 28k
+    agent = Agent(model=ScriptedModel([]), shell=None, system_prompt="sys", config=config)
+    agent._add({"role": "user", "content": "first task"})
+    agent._add({"role": "user", "content": f"{agent_mod.SUMMARY_HEAD}\nwhat happened"})
+    agent._add({"role": "assistant", "content": "```bash\ncat <<'EOF' > big\n" + "h" * 40_000 + "\nEOF\n```"})
+    agent._add({"role": "user", "content": "<output></output>", "observation": True})
+    assert 3 not in agent._fixed() and 2 in agent._fixed()
+    agent._check_room({"role": "user", "content": "u" * 30_000})  # 40 KB more counted as the summary would refuse it
+    agent.messages.insert(3, dict(agent_mod.CONTINUED))  # with the summary's own reply, that one is pinned
+    assert {2, 3} <= agent._fixed() and 4 not in agent._fixed()
+
+
+@pytest.mark.parametrize("earlier", [0, 3])
+def test_mid_turn_the_retry_keeps_the_newest_output(base_mock, earlier):
+    """Mid-turn, the newest command printed 9 KB (more than half the history) and the next call answered no text.
+    The retry keeps that command and its output verbatim, so the request still ends on the output the model hasn't
+    read (the tx hash), not on the summary's reply; with nothing before it to summarise, it isn't asked again."""
+    base_mock.s.llm_backend = lambda messages: (
+        "a stub summary without the hash" if messages[-1]["content"] == agent_mod.SUMMARY_PROMPT else "All done."
+    )
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    agent._add({"role": "user", "content": "send the tx"})
+    for i in range(earlier):
+        agent._add({"role": "assistant", "content": f"```bash\nstep {i}\n```"})
+        agent._add({"role": "user", "content": f"<output>{i}" + "o" * 1_500 + "</output>", "observation": True})
+    agent._add({"role": "assistant", "content": "```bash\nsend\n```"})
+    agent._add({"role": "user", "content": "<output>tx 0xfeed" + "x" * 9_000 + "</output>", "observation": True})
+    if not earlier:
+        with pytest.raises(AnswerUnusable):
+            agent._ask([], UI(), last=False)
+        assert len(base_mock.s.completion_requests) == 1  # nothing to summarise: no summary, no retry
+        return
+    reply, _ = agent._ask([], UI(), last=False)
+    assert reply["content"] == "All done." and _asked(base_mock)[1] == agent_mod.SUMMARY_PROMPT
+    sent = base_mock.s.completion_requests[-1]["body"]["messages"]
+    assert sent[-1]["role"] == "user" and "tx 0xfeed" in sent[-1]["content"]
+    assert sent[-2] == {"role": "assistant", "content": "```bash\nsend\n```"}
+    assert sent[-3]["role"] == "user" and sent[-3]["content"].startswith(agent_mod.SUMMARY_HEAD)
+    assert agent_mod.CONTINUED not in agent.messages  # the command follows the summary: roles still alternate
+
+
+def test_no_summary_is_bought_when_even_none_couldnt_reach_90_percent(base_mock):
+    """A 30 KB system prompt and a short history: dropping every covered message still leaves the request over 90%
+    of the first, so the summary isn't paid for, and the turn isn't asked again."""
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    agent.messages[0] = {"role": "system", "content": "s" * 30_000}
+    _small_history(agent)
+    infos = []
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi", UI(on_info=infos.append))
+    assert _asked(base_mock) == ["hi"] and agent.n_calls == 1
+    assert any("none bought" in i for i in infos)
+
+
+def test_a_step_that_already_summarised_buys_no_second_summary(base_mock):
+    """The step's own summary (the history was over budget) succeeds, then the turn's call answers no text: no
+    second summary, and so no request clearly shorter to ask again with; two paid calls in all."""
+    _after_summary(base_mock, ["unusable"])
+    agent, _ = _priced_agent(base_mock)
+    agent._add({"role": "user", "content": "first task"})
+    while agent_mod.size(agent.messages) < agent.model.target_bytes:
+        agent._add({"role": "assistant", "content": "a" * 5_000})
+        agent._add({"role": "user", "content": "go on"})
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi")
+    assert _asked(base_mock) == [agent_mod.SUMMARY_PROMPT, "hi"] and agent.n_calls == 2
+    assert agent.n_compactions == 1
+
+
+@pytest.mark.parametrize("over, asked_again", [(0, True), (1, False)])
+def test_the_request_asked_again_is_at_most_90_percent_of_the_first(base_mock, over, asked_again):
+    """A summary standing in for compact() shortens the request to exactly RETRY_SHRINK of the first one (asked
+    again), or one byte more (not applied, not asked again)."""
+    base_mock.s.llm_backend = lambda messages: "All done."
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    _with_history(agent)
+    applied = []
+
+    def summary(ui=None, tail=0, fits=None, **kw):
+        first = agent_mod.size(agent_mod._view(agent.messages))
+        target = int(agent_mod.RETRY_SHRINK * first) + over
+        big = max(range(len(agent.messages)), key=lambda i: len(agent.messages[i]["content"]))
+        new = list(agent.messages)
+        content = new[big]["content"]
+        new[big] = {**new[big], "content": content[: len(content) - (first - target)]}
+        assert agent_mod.size(agent_mod._view(new)) == target
+        if fits(new):
+            agent.messages = new
+            applied.append(True)
+
+    agent.compact = summary
+    if asked_again:
+        assert agent.send("hi") == "All done." and len(base_mock.s.completion_requests) == 2 and applied
+    else:
+        with pytest.raises(AnswerUnusable):
+            agent.send("hi")
+        assert len(base_mock.s.completion_requests) == 1 and not applied
+
+
+def test_a_history_that_cant_be_shortened_is_not_asked_again(base_mock):
+    """[system, user] on the first step: nothing to summarise, so the same request isn't paid for again."""
+    base_mock.s.completion_faults.append("unusable")
+    agent, compactions = _priced_agent(base_mock)
+    infos = []
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi", UI(on_info=infos.append))
+    assert len(base_mock.s.completion_requests) == 1 and agent.n_calls == 1 and len(compactions) == 1
+    assert "couldn't be shortened: not asked again" in infos[-1]
+
+
+def _small_history(agent):
+    """A first task and two commands with 1.5 KB outputs: a long summary would make it longer."""
+    agent._add({"role": "user", "content": "first task"})
+    for i in range(2):
+        agent._add({"role": "assistant", "content": f"```bash\nstep {i}\n```"})
+        agent._add({"role": "user", "content": f"<output>{i}" + "o" * 1_500 + "</output>", "observation": True})
+    return agent
+
+
+def test_a_summary_that_would_lengthen_the_history_is_not_applied(base_mock, tmp_path):
+    """The summary call answers (and is counted), but its 6 KB summary would grow the history: the history stays as
+    it was, no compaction is logged (nothing carries into later turns or --resume), and the turn isn't asked again."""
+
+    def backend(messages):
+        return "S" * 6_000 if messages[-1]["content"] == agent_mod.SUMMARY_PROMPT else "All done."
+
+    base_mock.s.llm_backend = backend
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    agent.session = Session(tmp_path / "s.jsonl")
+    _small_history(agent)
+    infos = []
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi", UI(on_info=infos.append))
+    kept = list(agent.messages)
+    assert _asked(base_mock) == ["hi", agent_mod.SUMMARY_PROMPT]  # the summary was paid, nothing after it
+    assert agent.n_calls == 2 and agent.n_compactions == 0
+    assert not [e for e in agent.session.events() if e["type"] == "compaction"]
+    assert Session(tmp_path / "s.jsonl").replay()[0] == kept[1:]  # (logged after the system prompt)
+    assert agent.messages[-1]["content"] == "hi" and agent_mod.size(kept) < 7_000
+    assert any("didn't shorten the history enough" in i for i in infos)
+    # the rejected summary isn't bought again at once: the usual wait after a failed one
+    assert agent._summary_after == agent.n_calls + agent_mod.SUMMARY_RETRY
+
+
+def test_two_unusable_answers_become_the_steps_observation(base_mock):
+    _after_summary(base_mock, ["unusable"])
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock)
+    _with_history(agent)
+    infos = []
+    assert agent.send("hi", UI(on_info=infos.append)) == "All done."  # the turn went on, and answered
+    assert len(base_mock.s.completion_requests) == 4 and agent.n_calls == 4
+    note = agent.messages[-2]
+    assert note["role"] == "user" and note["content"].startswith(agent_mod.UNUSABLE_HEAD)
+    assert "no completion" in note["content"] and not agent_mod.is_request(note)
+    assert [m["content"] for m in agent.messages if agent_mod.is_request(m)] == ["first task", "hi"]
+    assert agent_mod.count_turns([note]) == 0 and note["content"].startswith(agent_mod.HARNESS_HEADS)
+    assert any("the second attempt answered no text too" in i for i in infos)  # the user hears of it too
+
+
+def test_the_turn_asks_again_once_then_a_later_unusable_answer_ends_it(base_mock):
+    """Once per turn: after the second attempt's failure became an observation, the next unusable answer ends the
+    turn (one summary and three paid calls with no text, not two per step); the next turn may ask again."""
+    queued = ["unusable", "unusable"]
+    _after_summary(base_mock, queued)
+    base_mock.s.completion_faults.append("unusable")
+    agent, compactions = _priced_agent(base_mock)
+    _with_history(agent)
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 4 and agent.n_calls == 4 and len(compactions) == 1
+    queued.clear()
+    base_mock.s.completion_faults.append("unusable")
+    assert agent.send("again") == "All done."  # a new turn: asked again once (after a summary), then answered
+    assert len(base_mock.s.completion_requests) == 7 and len(compactions) == 2
+
+
+def test_a_retry_on_the_last_step_keeps_the_last_step_note(base_mock):
+    _after_summary(base_mock, [])
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock, step_limit=1)
+    _with_history(agent)
+    assert agent.send("hi") == "All done."
+    assert _asked(base_mock) == [agent_mod.LAST_STEP, agent_mod.SUMMARY_PROMPT, agent_mod.LAST_STEP]
+
+
+def test_two_unusable_answers_on_the_last_step_end_the_turn(base_mock):
+    _after_summary(base_mock, ["unusable"])
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock, step_limit=1)
+    _with_history(agent)
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 3 and agent.n_calls == 3
+
+
+def test_an_unusable_answer_is_not_asked_again_once_the_budget_is_spent(base_mock):
+    base_mock.s.completion_charge_names = False  # unpriced: counted as the rest of the budget
+    base_mock.s.completion_faults.append("unusable")
+    agent, compactions = _priced_agent(base_mock)
+    with pytest.raises(AnswerUnusable, match="counted as the rest of the model budget"):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 1 and not compactions and agent.cost == 0.05
+
+
+def test_an_unusable_answer_is_not_asked_again_once_the_cost_limit_is_reached(base_mock):
+    """--cost-limit on its own (the model budget has room): the paid no-text call reached it, so no summary is
+    bought, though the history could be summarised."""
+    base_mock.s.completion_faults.append("unusable")
+    agent, compactions = _priced_agent(base_mock, budget=10.0, cost_limit=1e-9)
+    _with_history(agent)
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 1 and not compactions
+    assert agent.cost > 0 and agent.model.spent < agent.model.budget
+
+
+def test_an_unusable_answer_is_not_asked_again_once_the_summary_spent_the_rest(base_mock):
+    base_mock.s.completion_faults.append("unusable")
+    agent, _ = _priced_agent(base_mock, cost_limit=1.0)
+    _with_history(agent)
+
+    def summary_spent_the_rest(ui=None, tail=0, **kw):  # it shortened the history, and reached --cost-limit
+        agent.messages[1:-1] = []
+        agent.cost = 1.0
+
+    agent.compact = summary_spent_the_rest
+    with pytest.raises(AnswerUnusable):
+        agent.send("hi")
+    assert len(base_mock.s.completion_requests) == 1
+
+
+@pytest.mark.parametrize("fault", ["pending", "possibly"])
+def test_other_paid_errors_are_never_asked_again(base_mock, fault):
+    base_mock.s.completion_faults.append(fault)
+    agent, compactions = _priced_agent(base_mock)
+    with pytest.raises(ModelError) as e:
+        agent.send("hi")
+    assert not isinstance(e.value, AnswerUnusable) and not compactions
     assert len(base_mock.s.completion_requests) == 1

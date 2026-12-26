@@ -410,6 +410,23 @@ def _sha256(v: str) -> str:
     return v.lower()
 
 
+def _launch_id(v: str) -> str:
+    """--session-id: 1 to 128 of letters, digits and . _ : - (it goes on log lines as it is, inside [session=...])."""
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", v):
+        raise argparse.ArgumentTypeError(f"expected an id of 1 to 128 letters, digits, '.', '_', ':' or '-', got {v!r}")
+    if not CONNECT_SESSION_ID.fullmatch(v):
+        print(
+            f"ocb-agent: warning: --session-id {v} isn't of the form connect-<uuid4>: it is recorded here, and Connect "
+            "drops it from its own lines",
+            file=sys.stderr,
+        )
+    return v
+
+
+# the only session ids Connect keeps (it drops any other from its timing lines)
+CONNECT_SESSION_ID = re.compile(r"connect-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
 # What --shell-env may not set: the harness's own shell setup (Workspace.install_bin's variables, PATH first, so
 # `pearl` stays the harness's), HOME, and what makes bash or the loader run other code.
 SHELL_ENV_RESERVED = {"PATH", "HOME", "BASH_ENV", "ENV", "PAGER", "GIT_PAGER", "PIP_NO_INPUT"}
@@ -714,7 +731,8 @@ def main(argv=None) -> int:
     headless.add_argument(
         "--agent-subdir", default="ocb-agent", help="the agent's working directory inside a Connect workspace"
     )
-    headless.add_argument(
+    launcher = ap.add_argument_group("launcher settings (a launcher such as Pearl passes these; REPL and -p alike)")
+    launcher.add_argument(
         "--trusted-skill-hash",
         type=_sha256,
         action="append",
@@ -722,6 +740,20 @@ def main(argv=None) -> int:
         metavar="SHA256",
         help="treat a workspace skill file with this SHA-256 as instructions, this session only (repeatable); "
         "a launcher such as Pearl passes one for each skill it ships",
+    )
+    launcher.add_argument(
+        "--session-id",
+        type=_launch_id,
+        metavar="ID",
+        help="the launcher's session id (Pearl Connect passes its own): recorded in the session log and the timing "
+        "log, and sent to Connect with each mech_request. Connect keeps only ids of the form connect-<uuid4>; "
+        "another is accepted here, with a warning",
+    )
+    launcher.add_argument(
+        "--log-dir",
+        type=Path,
+        metavar="DIR",
+        help="write the timing log, ocb.log (one line per model call and per command), into DIR",
     )
     headless.add_argument(
         "--shell-env",
@@ -893,6 +925,8 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
             shell_env=dict(a.shell_env),
             allow_brief_edits=a.allow_brief_edits,
             token_ttl=token_ttl(a),
+            launch_session_id=a.session_id,
+            log_dir=a.log_dir,
         )
     except Exception as e:  # a bad --resume, a sandbox that can't start: JSON mode still reports
         if isinstance(e, SessionNotFound):  # what there is to resume (stderr, in either mode)
