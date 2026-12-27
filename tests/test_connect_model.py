@@ -1659,12 +1659,55 @@ def test_the_first_failed_run_with_an_error_is_shown():
         ("InternalServerError: upstream", True),
         ("ServiceUnavailable: try later", True),
         ("APIError: the model is unavailable", True),
+        ("HTTPError: 500 Server Error: Internal Server Error for url: https://api.example/v1", True),
+        ("HTTPError: 502 Server Error: Bad Gateway for url: https://api.example/v1", True),
+        ("HTTPError: 504 Server Error: Gateway Timeout for url: https://api.example/v1", True),
+        ("HTTPError: 429 Client Error: Too Many Requests for url: https://api.example/v1", True),
+        ("ApiException: status_code: 502", True),
+        ("APIError: status_code=500", True),
+        ("APIError: Internal Server Error", True),
+        ("APIError: Bad Gateway", True),
+        ("APIError: Gateway Timeout", True),
+        ("APIError: gateway time-out", True),
         ("TruncatedCompletionError: max_tokens 512", False),
+        ("TruncatedCompletionError: the reply hit max_tokens; usage unavailable", False),
         ("ValueError: 503 characters of garbage", False),
     ],
 )
 def test_provider_failures_are_told_from_other_failed_runs(error, provider):
     assert bool(model_mod.PROVIDER_FAILURE.search(error)) is provider
+
+
+def _clean(text: str) -> bool:
+    return "\x1b" not in text and "\n" not in text and "\x07" not in text
+
+
+@pytest.mark.parametrize("head, kind", [("ValueError: bad", AnswerUnusable), ("HTTPError: x", None)])
+def test_the_mechs_text_is_shown_cleaned_and_classified_whole(head, kind):
+    """A 200 KB error with an escape and a newline: shown as one capped line, and a provider marker past the first
+    200 characters still makes it a provider failure."""
+    raw = head + "\x1b[31m red\x1b[0m\n[ocb-agent] fake line " + "y" * 300 + ("" if kind else " HTTP 503")
+    body = {"failed_runs": {"a": {"error": raw}}}
+    refusal = ConnectRefusal(model_mod.CHARGED, "mech-answer-unusable", "m", None, body)
+    err = refusal.error()
+    assert type(err) is (kind or model_mod.ConnectUnavailable)
+    shown = str(err).split("reported: " if kind else "provider failed: ")[1].split(" (")[0].split("; it ")[0]
+    assert _clean(str(err)) and len(shown) <= 200 and "red [ocb-agent] fake line" in shown
+    assert len(str(err)) < 600
+
+
+def test_a_dirty_failed_run_is_stored_cleaned_after_two_unusable_answers(base_mock):
+    """The mech's text reaches the session and the model (the UNUSABLE observation) only cleaned: no escape, no line
+    of its own, capped, so it can't fake a harness line or force a summary by its size."""
+    _after_summary(base_mock, ["unusable-dirty"])
+    base_mock.s.completion_faults.append("unusable-dirty")
+    agent, _ = _priced_agent(base_mock)
+    _with_history(agent)
+    infos = []
+    assert agent.send("hi", UI(on_info=infos.append)) == "All done."
+    note = agent.messages[-2]["content"]
+    assert note.startswith(agent_mod.UNUSABLE_HEAD) and "TruncatedCompletionError: cut" in note
+    assert _clean(note) and len(note) < 1_000 and all(_clean(i) and len(i) < 1_000 for i in infos)
 
 
 def test_a_failed_run_on_another_paid_error_is_ignored():

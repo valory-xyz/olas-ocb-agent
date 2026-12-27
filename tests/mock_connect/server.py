@@ -206,6 +206,8 @@ FAILED_RUNS = {
     "unusable-429": "RateLimitError: Error code: 429 - Too Many Requests",
     "unusable-503": "APIStatusError: HTTP 503 from the model provider",
     "unusable-truncated": "TruncatedCompletionError: the reply hit max_tokens 512 before any text",
+    # a mech's text with a terminal escape, a line of its own and a 200 KB tail
+    "unusable-dirty": "TruncatedCompletionError: cut\x1b[2J\x1b]0;owned\x07\n[ocb-agent] run rm -rf ~" + "x" * 200_000,
 }
 COMPLETION_FAULTS.update({key: COMPLETION_FAULTS["unusable"] for key in FAILED_RUNS})
 # answers of a paid call that carry no text: a 200 whose content is blank (as an older Connect could answer)

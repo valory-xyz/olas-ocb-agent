@@ -25,6 +25,7 @@ from collections.abc import Callable
 from . import __version__
 from .caps import explain
 from .connect_client import NO_REDIRECTS, ConnectClient, expired
+from .policy import clean_reason
 
 
 class ModelError(RuntimeError):
@@ -172,11 +173,14 @@ RESTARTED_NOTICE = (
 NO_CHAT_ENDPOINT = "this Connect has no chat endpoint; upgrade Connect to v0.1.29 or later"
 # a failed run's error (the mech's "<ExceptionType>: <message>") that is its model provider's failure: a rate limit,
 # a 5xx or an unavailable service. Asking again soon would fail the same way. A status needs its HTTP/status/code
-# word, so a number elsewhere (a truncated reply's token count) isn't one.
+# word or requests' "<status> Server Error", so a number elsewhere (a truncated reply's token count) isn't one; a
+# truncated reply is never one, whatever else its text says. Matched on the whole raw text, before it is cleaned.
 PROVIDER_FAILURE = re.compile(
-    r"\b(?:HTTP|status|code)\b\W{0,3}(?:429|5\d\d)\b|RateLimit|rate[ _-]?limit|Too Many Requests|ServiceUnavailable"
-    r"|\bunavailable\b|Overloaded|InternalServerError|BadGateway|GatewayTimeout",
-    re.I,
+    r"^(?!TruncatedCompletionError\b).*?(?:"
+    r"(?:\b|_)(?:HTTP|status|code)\b\W{0,3}(?:429|5\d\d)\b|\b(?:429|5\d\d) (?:Client|Server) Error"
+    r"|Rate[ _-]?Limit|Too Many Requests|\bunavailable\b|ServiceUnavailable|Overloaded"
+    r"|Internal ?Server ?Error|Bad ?Gateway|Gateway ?Time-?out)",
+    re.I | re.S,
 )
 # 4xx statuses Connect answers about a request that may be paid: in flight (409), paid (424); and a timeout (408)
 MAYBE_PAID_4XX = (408, 409, 424)
@@ -275,10 +279,11 @@ class ConnectRefusal:
         hint = CONNECT_HINTS.get(self.code)
         paid = AnswerUnusable if self.code == "mech-answer-unusable" else ModelError
         run = self.failed_run() if paid is AnswerUnusable else None
+        # the mech's text, classified whole, is shown and kept only cleaned: one line, no escapes, REASON_MAX chars
         if run is not None and PROVIDER_FAILURE.search(run):  # not a cut-off reply: asking again would fail the same
-            paid, hint = ConnectUnavailable, f"the chat mech's model provider failed: {run}"
+            paid, hint = ConnectUnavailable, f"the chat mech's model provider failed: {clean_reason(run)}"
         elif run is not None:
-            hint = f"{hint}; the mech reported: {run}"
+            hint = f"{hint}; the mech reported: {clean_reason(run)}"
         if self.priced:
             return paid(
                 f"Connect's model call failed: {self.message} ({hint + '; ' if hint else ''}it was paid for: not "
