@@ -200,6 +200,14 @@ COMPLETION_FAULTS = {
     "pending": (424, CHARGED, "mech-answer-pending", "the mech was paid and did not deliver in time"),
     "unusable": (424, CHARGED, "mech-answer-unusable", "the mech was paid but its delivery holds no completion"),
 }
+# `unusable` answers whose every run the mech failed: Connect adds `failed_runs` ({request id: {error, fault}}),
+# each error the mech's "<ExceptionType>: <message>"
+FAILED_RUNS = {
+    "unusable-429": "RateLimitError: Error code: 429 - Too Many Requests",
+    "unusable-503": "APIStatusError: HTTP 503 from the model provider",
+    "unusable-truncated": "TruncatedCompletionError: the reply hit max_tokens 512 before any text",
+}
+COMPLETION_FAULTS.update({key: COMPLETION_FAULTS["unusable"] for key in FAILED_RUNS})
 # answers of a paid call that carry no text: a 200 whose content is blank (as an older Connect could answer)
 ANSWER_FAULTS = ("empty",)
 
@@ -1250,6 +1258,8 @@ class MockConnect:
             extra = {"connect": {"request_id": out["request_ids"][0], "idempotency_key": key, **used}}
             if COMPLETION_FAULTS[fault][1] == CHARGED:
                 extra.update(request_ids=out["request_ids"], payment=out["payment"])
+            if fault in FAILED_RUNS:
+                extra["failed_runs"] = {out["request_ids"][0]: {"error": FAILED_RUNS[fault], "fault": "mech"}}
             lost = CompletionError(*COMPLETION_FAULTS[fault], extra=extra)
             if key is not None:
                 self.s.completion_keys[(token, key)] = (merged, lost)

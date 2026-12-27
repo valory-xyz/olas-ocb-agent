@@ -112,7 +112,8 @@ ocb-agent --version
   key still running (`request-in-flight`), which may yet be paid: the resend under the same key gets that request's
   answer; a charged or possibly-charged answer is never resent (a charged one is priced from the payment it names).
   One exception: after a paid answer with no text (`mech-answer-unusable`) the agent may compact the history and ask
-  once more, as a new call (once per turn; the rule is in [docs/DESIGN.md](https://github.com/valory-xyz/olas-ocb-agent/blob/main/docs/DESIGN.md), Models).
+  once more, as a new call (once per turn, and not when the mech reports its model provider failed, such as a
+  429 or a 5xx, which ends the turn as a provider failure; the rule is in [docs/DESIGN.md](https://github.com/valory-xyz/olas-ocb-agent/blob/main/docs/DESIGN.md), Models).
   Only a refused connection or a host name that doesn't resolve counts as never sent. Connect remembers a key in
   memory only, so once an attempt may have reached it, a sign that Connect restarted (a refused connection, or a
   changed `x-connect-boot-id`, read before the first call and kept across calls) stops the call, counted as unknown,

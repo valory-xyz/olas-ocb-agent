@@ -155,7 +155,12 @@ and the observation says so.
     mech the `connect` block names (cost source `priced`; without both names, unknown).
     A `connect_charged` error (424: the answer pending, or a delivery with no completion) is priced the same way
     from its `payment` and its `connect` block's `chain` and `mech`, and is unknown without them. A
-    `mech-answer-unusable` one (paid, no text) is the only paid error the agent asks again after: it compacts the
+    `mech-answer-unusable` one (paid, no text) is the only paid error the agent asks again after, and the error
+    shows the reason of the first run its `failed_runs` names, if any. When that reason is the mech's model
+    provider failing (a rate limit, a 5xx, a service unavailable), it isn't asked again: the call ends as a
+    provider failure (`ConnectUnavailable`; `provider` in `-p --output json`), since a summary and a second call
+    would fail the same way. A reply cut off before any text (`TruncatedCompletionError`) and an empty delivery are
+    asked again. To ask again, it compacts the
     history (the usual summary, keeping a tail of half the current history, and always the newest command with its
     output, which the model hasn't read yet, so the request still ends on it) and
     sends one new call, with the same last-step note if any, under a new `Idempotency-Key`. Not when

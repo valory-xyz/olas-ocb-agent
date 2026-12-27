@@ -1600,3 +1600,74 @@ def test_other_paid_errors_are_never_asked_again(base_mock, fault):
         agent.send("hi")
     assert not isinstance(e.value, AnswerUnusable) and not compactions
     assert len(base_mock.s.completion_requests) == 1
+
+
+@pytest.mark.parametrize("fault, shown", [("unusable-429", "429 - Too Many Requests"), ("unusable-503", "HTTP 503")])
+def test_a_provider_failure_in_failed_runs_is_not_asked_again(base_mock, fault, shown):
+    """The mech failed every run on its model provider's rate limit or 5xx: no summary and no second call (they would
+    fail the same way), the provider's error is shown, and it ends the turn as a provider failure, counted."""
+    _after_summary(base_mock, [])
+    base_mock.s.completion_faults.append(fault)
+    agent, compactions = _priced_agent(base_mock)
+    _with_history(agent)
+    with pytest.raises(model_mod.ConnectUnavailable) as e:
+        agent.send("hi")
+    assert not isinstance(e.value, AnswerUnusable) and shown in str(e.value) and "cut off" not in str(e.value)
+    assert "model provider failed" in str(e.value) and "it was paid for: not resent" in str(e.value)
+    assert _asked(base_mock) == ["hi"] and not compactions and agent.n_calls == 1 and agent.cost > 0
+    assert cli.may_have_paid(e.value)
+
+
+def test_a_truncated_reply_in_failed_runs_is_still_asked_again(base_mock):
+    """A reply cut off before any text arrives as a failed run too: that is what the retry is for, so the history is
+    compacted and the call asked again once, and the mech's reason is shown."""
+    _after_summary(base_mock, [])
+    base_mock.s.completion_faults.append("unusable-truncated")
+    agent, compactions = _priced_agent(base_mock)
+    _with_history(agent)
+    infos = []
+    assert agent.send("hi", UI(on_info=infos.append)) == "All done."
+    assert _asked(base_mock) == ["hi", agent_mod.SUMMARY_PROMPT, "hi"] and len(compactions) == 1
+    assert "the mech reported: TruncatedCompletionError" in infos[0] and "cut off" in infos[0]
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [None, "not a map", {"0xa": "not a run"}, {"0xa": {"error": None}}, {"0xa": {"error": "  "}}],
+)
+def test_no_usable_failed_run_keeps_the_plain_unusable_answer(runs):
+    """An empty delivery (no `failed_runs`) or entries without an error: the plain no-text answer, asked again."""
+    body = {"code": "mech-answer-unusable"} | ({} if runs is None else {"failed_runs": runs})
+    refusal = model_mod.ConnectRefusal(model_mod.CHARGED, "mech-answer-unusable", "no completion", "false", body)
+    assert refusal.failed_run() is None
+    err = refusal.error()
+    assert type(err) is AnswerUnusable and "cut off" in str(err) and "reported" not in str(err)
+
+
+def test_the_first_failed_run_with_an_error_is_shown():
+    runs = {"0xa": {"fault": "mech"}, "0xb": {"error": "HTTPError: HTTP 429", "fault": "mech"}, "0xc": {"error": "x"}}
+    refusal = model_mod.ConnectRefusal(model_mod.CHARGED, "mech-answer-unusable", "m", None, {"failed_runs": runs})
+    assert refusal.failed_run() == "HTTPError: HTTP 429"
+    assert type(refusal.error()) is model_mod.ConnectUnavailable
+
+
+@pytest.mark.parametrize(
+    "error, provider",
+    [
+        ("RateLimitError: rate limit reached", True),
+        ("HTTPError: status 500", True),
+        ("InternalServerError: upstream", True),
+        ("ServiceUnavailable: try later", True),
+        ("APIError: the model is unavailable", True),
+        ("TruncatedCompletionError: max_tokens 512", False),
+        ("ValueError: 503 characters of garbage", False),
+    ],
+)
+def test_provider_failures_are_told_from_other_failed_runs(error, provider):
+    assert bool(model_mod.PROVIDER_FAILURE.search(error)) is provider
+
+
+def test_a_failed_run_on_another_paid_error_is_ignored():
+    body = {"failed_runs": {"0xa": {"error": "HTTPError: HTTP 429"}}}
+    err = model_mod.ConnectRefusal(model_mod.CHARGED, "mech-answer-pending", "late", None, body).error()
+    assert type(err) is ModelError
