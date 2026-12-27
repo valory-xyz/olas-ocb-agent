@@ -13,6 +13,7 @@ import contextlib
 import importlib.util
 import json
 import math
+import re
 import socket
 import sys
 import time
@@ -24,6 +25,7 @@ from collections.abc import Callable
 from . import __version__
 from .caps import explain
 from .connect_client import NO_REDIRECTS, ConnectClient, expired
+from .policy import clean_reason
 
 
 class ModelError(RuntimeError):
@@ -35,7 +37,12 @@ class ContextTooLarge(ModelError):
 
 
 class ConnectUnavailable(ModelError):
-    """Connect itself failed: unreachable, gone or restarted, or no answer after the retries (a provider failure)."""
+    """Connect itself failed: unreachable, gone or restarted, or no answer after the retries; or the mech's own model
+    provider failed every run (a rate limit or a 5xx in `failed_runs`). A provider failure: never asked again."""
+
+
+class AnswerUnusable(ModelError):
+    """Connect's `mech-answer-unusable`: paid, no text; never resent (the agent's rule: docs/DESIGN.md, Models)."""
 
 
 def boot_id(headers) -> str | None:
@@ -164,6 +171,17 @@ RESTARTED_NOTICE = (
     "may also have been paid)"
 )
 NO_CHAT_ENDPOINT = "this Connect has no chat endpoint; upgrade Connect to v0.1.29 or later"
+# a failed run's error (the mech's "<ExceptionType>: <message>") that is its model provider's failure: a rate limit,
+# a 5xx or an unavailable service. Asking again soon would fail the same way. A status needs its HTTP/status/code
+# word or requests' "<status> Server Error", so a number elsewhere (a truncated reply's token count) isn't one; a
+# truncated reply is never one, whatever else its text says. Matched on the whole raw text, before it is cleaned.
+PROVIDER_FAILURE = re.compile(
+    r"^(?!TruncatedCompletionError\b).*?(?:"
+    r"(?:\b|_)(?:HTTP|status|code)\b\W{0,3}(?:429|5\d\d)\b|\b(?:429|5\d\d) (?:Client|Server) Error"
+    r"|Rate[ _-]?Limit|Too Many Requests|\bunavailable\b|ServiceUnavailable|Overloaded"
+    r"|Internal ?Server ?Error|Bad ?Gateway|Gateway ?Time-?out)",
+    re.I | re.S,
+)
 # 4xx statuses Connect answers about a request that may be paid: in flight (409), paid (424); and a timeout (408)
 MAYBE_PAID_4XX = (408, 409, 424)
 # the error types that prove nothing was paid: Connect's not-charged, and OpenAI's refusals before any work
@@ -224,6 +242,16 @@ class ConnectRefusal:
             return None
         return payment, chain, mech
 
+    def failed_run(self) -> str | None:
+        """The first error a `mech-answer-unusable` answer's `failed_runs` names ({request id: {error, fault}}, the
+        mech failing every run), or None: a delivery that held no text, or no usable entry."""
+        runs = self.body.get("failed_runs")
+        for run in runs.values() if isinstance(runs, dict) else ():
+            error = run.get("error") if isinstance(run, dict) else None
+            if isinstance(error, str) and error.strip():
+                return error.strip()
+        return None
+
     def retryable(self) -> bool:
         """Never after a paid or possibly paid answer; a not-charged refusal a retry may clear (whatever the header
         says: an older Connect sends `x-should-retry: false` on every one), or the server's `x-should-retry: true`.
@@ -249,13 +277,20 @@ class ConnectRefusal:
         if self.code == "context_length_exceeded":
             return ContextTooLarge(f"{self.message}; /compact, or start a new session")
         hint = CONNECT_HINTS.get(self.code)
+        paid = AnswerUnusable if self.code == "mech-answer-unusable" else ModelError
+        run = self.failed_run() if paid is AnswerUnusable else None
+        # the mech's text, classified whole, is shown and kept only cleaned: one line, no escapes, REASON_MAX chars
+        if run is not None and PROVIDER_FAILURE.search(run):  # not a cut-off reply: asking again would fail the same
+            paid, hint = ConnectUnavailable, f"the chat mech's model provider failed: {clean_reason(run)}"
+        elif run is not None:
+            hint = f"{hint}; the mech reported: {clean_reason(run)}"
         if self.priced:
-            return ModelError(
+            return paid(
                 f"Connect's model call failed: {self.message} ({hint + '; ' if hint else ''}it was paid for: not "
                 f"resent; {self.counted})"
             )
         if self.counts_unknown():
-            return ModelError(
+            return paid(
                 f"Connect's model call failed: {self.message} ({hint + '; ' if hint else ''}it may have been paid "
                 f"for: not resent; its cost is unknown, {self.counted})"
             )
@@ -309,6 +344,7 @@ class ConnectModel:
     connect = True  # a marketplace model Connect pays for: its spend is in USD, against --model-budget
     sleep = staticmethod(time.sleep)  # between attempts (tests replace it)
     timeout = CONNECT_TIMEOUT_S
+    last_key: str | None = None  # the Idempotency-Key of the latest call
 
     # The chat mech's request limit is 100,000 bytes: it refuses a longer prompt and still charges for it. The request
     # is the messages as JSON, which is the agent's own measure of the history: it keeps the history under 90,000
@@ -378,7 +414,7 @@ class ConnectModel:
         A 4xx answer without a Connect body (other than a timeout, an in-flight or a paid status) is no answer of
         Connect's endpoint: nothing was paid, it isn't resent, and a 404 or 405 says this Connect has no chat
         endpoint."""
-        key = uuid.uuid4().hex
+        key = self.last_key = uuid.uuid4().hex  # the agent's timing log names it (Connect's completion id ends with it)
         body = json.dumps({"model": self.model, "messages": messages}).encode()  # no `stop`: the chat mech ignores it
         try:
             req = self._request(body, key)
@@ -518,6 +554,7 @@ class ConnectModel:
         return self._count_unknown()[0], "unknown"
 
     def query(self, messages: list[dict], on_token: Callable[[str], None] | None = None) -> dict:
+        self.last_key = None  # a call refused here, before any key, names none (never the previous call's)
         if refusal := expired(self.expires_at, ConnectClient.clock()):
             raise ModelError(f"Connect's model call failed: {explain(refusal)}")
         if self.budget is not None and self.spent >= self.budget:

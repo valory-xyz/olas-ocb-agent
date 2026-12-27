@@ -109,6 +109,7 @@ class Broker:
         self.on_refusal = None  # called (tool, args, rule) when policy refuses a call; the eval logs these
         self.on_list = None  # called (tools) when the agent lists tools: the eval records what it saw
         self.connect_refusals: list[dict] = []  # Connect's refusals under the session token's caps (for /cost)
+        self.session_id: str | None = None
         broker = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -217,9 +218,10 @@ class Broker:
                         if not d.allowed:
                             broker.refused(name, args, d.rule)
                             return ok({"content": [{"type": "text", "text": d.rule}], "isError": True})
+                        sent = broker.tagged(name, args)
                         try:
                             forwarded, res = broker._forward(
-                                ticket, name, args, lambda: broker.upstream.call_tool_raw(name, args)
+                                ticket, name, args, lambda: broker.upstream.call_tool_raw(name, sent)
                             )
                         except ConnectError as e:
                             text = broker.connect_refused(name, args, str(e))
@@ -246,6 +248,14 @@ class Broker:
         self.server.daemon_threads = True
         self.url = f"http://{host}:{self.server.server_address[1]}/mcp/"
         self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def tagged(self, name: str, args) -> object:
+        """The arguments a tool call is forwarded with: a `mech_request` carries the launch's session id as Connect's
+        `session_id` (which Connect puts on its timing lines), whatever the agent sent in it; anything else as it
+        came. The policy checks the call as the agent made it."""
+        if name == "mech_request" and self.session_id and isinstance(args, dict):
+            return {**args, "session_id": self.session_id}
+        return args
 
     def refused(self, tool: str, args: dict, rule: str) -> None:
         if self.on_refusal is not None:
