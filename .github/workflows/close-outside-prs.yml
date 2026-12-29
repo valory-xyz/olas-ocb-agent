@@ -8,10 +8,10 @@ permissions:
   pull-requests: write
 jobs:
   close:
-    # members and collaborators, plus Valory's coding-agent account (it is neither)
+    # members and collaborators, plus Valory's coding-agent accounts (they are neither)
     if: >-
       ${{ !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
-      && !contains(fromJSON('["valory-coding-agent"]'), github.event.pull_request.user.login) }}
+      && !contains(fromJSON('["valory-coding-agent", "pearl-success-agent[bot]"]'), github.event.pull_request.user.login) }}
     runs-on: ubuntu-latest
     steps:
       - env:
