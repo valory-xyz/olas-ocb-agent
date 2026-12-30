@@ -241,12 +241,12 @@ class Policy:
         return Decision(True, "", "user", view, shown)
 
     def unsent(self, tool: str, args: dict, surface: Surface, rule: str, by: str) -> None:
-        """An allowed call that wasn't sent after all: a refusal of its own in the log, after the approval."""
-        with self._lock:
-            self.log.append({"tool": tool, "args": args, "allowed": False, "rule": rule})
-            if self.on_decision is not None:
-                with contextlib.suppress(Exception):  # as in check
-                    self.on_decision(self.event(tool, args, surface, Decision(False, rule, by), 0.0))
+        """An allowed call that wasn't sent after all: a refusal of its own in the log, after the approval. Without
+        the lock, which another call's open question may hold."""
+        self.log.append({"tool": tool, "args": args, "allowed": False, "rule": rule})
+        if self.on_decision is not None:
+            with contextlib.suppress(Exception):  # as in check
+                self.on_decision(self.event(tool, args, surface, Decision(False, rule, by), 0.0))
 
     def _view(self, tool: str, args: dict, surface: Surface, **lookups) -> CallView:
         prices = self.native_prices
