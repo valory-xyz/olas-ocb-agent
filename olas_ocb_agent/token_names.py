@@ -23,9 +23,8 @@ from .connect_client import NO_REDIRECTS
 LISTS_URL = "https://tokens.coingecko.com/{slug}/all.json"
 LOOKUP_WAIT_S = 5.0  # how long a prompt waits for a token's name and decimals
 DOWNLOAD_S = 120.0  # how long a list's download may take: a later prompt finds it done
-STALLED_S = 10.0  # how long the download may go without an answer: a dead connection makes way for a new one
+STALLED_S = 10.0  # how long a read may go without an answer: a dead connection makes way for a new one
 MAX_BYTES = 10 * 1024 * 1024
-RPC_TIMEOUT_S = 5.0
 DECIMALS = "0x313ce567"  # decimals()
 MAX_DECIMALS = 77  # 10**77 is the largest power of ten in a uint256
 AGENT = "olas-ocb-agent"
@@ -118,15 +117,14 @@ class TokenNames:
     def __call__(self, chain: str, address: str) -> TokenName:
         chain, key = chain.lower(), address.lower()
         slug = info.token_list if (info := OLAS_EVM_CHAINS.get(chain)) else None
-        listed = self._known.get(chain, {}).get(key) or self._read.get(slug, {}).get(key)
-        if not listed:
-            end = time.monotonic() + self._wait  # one wait for both reads, so they run side by side
-            if has_rpc := chain in self._chains:  # any other name is only the agent's text
-                self._start((chain, key), lambda: read_decimals(self._chains[chain]["rpc"], address, RPC_TIMEOUT_S))
-            tokens = self._list(slug, end) if slug else None
-            listed = (tokens or {}).get(key)
-        if listed:
+        if listed := self._known.get(chain, {}).get(key) or self._read.get(slug, {}).get(key):
             return replace(listed, address=address)  # as the call gives it
+        end = time.monotonic() + self._wait  # one wait for both reads, so they run side by side
+        if has_rpc := chain in self._chains:  # any other name is only the agent's text
+            self._start((chain, key), lambda: read_decimals(self._chains[chain]["rpc"], address, STALLED_S))
+        tokens = self._list(slug, end) if slug else None
+        if listed := (tokens or {}).get(key):
+            return replace(listed, address=address)
         what = f"a token's decimals through the RPC of {chain}"
         decimals = self._result((chain, key), what, end) if has_rpc else None
         return TokenName("unchecked" if tokens is None else "unlisted", address, decimals=decimals)

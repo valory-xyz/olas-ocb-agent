@@ -6,6 +6,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from mock_connect.server import EOA, PRED_MECH, USDC, MockConnect, MockState
@@ -636,23 +637,46 @@ def test_a_slow_list_is_waited_for_once_and_used_when_it_arrives(decimals, capsy
 
 
 def test_the_list_and_the_decimals_share_one_wait(monkeypatch, capsys):
+    clock = [100.0]
+
+    class Stalled:
+        """A read that never ends, on a clock that only a wait moves."""
+
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def join(self, timeout):
+            clock[0] += timeout
+
+        def is_alive(self):
+            return True
+
+    monkeypatch.setattr(token_names, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(token_names, "threading", SimpleNamespace(Thread=Stalled))
+    assert names(wait=token_names.LOOKUP_WAIT_S)("gnosis", A) == TokenName("unchecked", A)
+    assert clock[0] == 105.0
+    err = capsys.readouterr().err
+    assert "token list for xdai (not here after 5 " in err and "decimals through the RPC of gnosis (not here" in err
+
+
+def test_a_later_prompt_uses_the_decimals_of_a_slow_rpc(monkeypatch):
     release, asked = threading.Event(), []
 
-    def eth_call(rpc, to, data, timeout):
+    def eth_call(rpc, to, data, timeout):  # answers a second after a prompt stops waiting
         asked.append(to)
+        if timeout < token_names.LOOKUP_WAIT_S + 1:
+            raise TimeoutError
         release.wait(10)
         return hex(6)
 
     monkeypatch.setattr(token_names, "eth_call", eth_call)
-    look = names(fetch=lambda slug: release.wait(10) and listing(), wait=1)
-    start = time.monotonic()
-    assert look("gnosis", A) == TokenName("unchecked", A)
-    assert time.monotonic() - start < 1.8  # one wait after the other takes 2
-    err = capsys.readouterr().err
-    assert "token list for xdai (not here after 1 " in err and "decimals through the RPC of gnosis (not here" in err
+    look = names(wait=0.2)
+    assert look("gnosis", A).decimals is None
     release.set()
-    for thread in look._reading.values():
-        thread.join(5)
+    look._reading["gnosis", A.lower()].join(5)
     assert look("gnosis", A) == TokenName("unlisted", A, decimals=6) and asked == [A]
 
 
@@ -667,8 +691,7 @@ def test_the_decimals_are_read_while_the_list_loads(monkeypatch, capsys):
 
     monkeypatch.setattr(token_names, "eth_call", eth_call)
     look = names(fetch=lambda slug: started.wait(10) and listing((A, USDCE), (B, USDCE)), wait=5)
-    start = time.monotonic()
-    assert look("gnosis", A).status == "listed" and time.monotonic() - start < 4  # needs no decimals of its own
+    assert look("gnosis", A).status == "listed"  # needs no decimals of its own
     assert look("gnosis", B).status == "listed" and asked == [A]  # the list is here: the RPC isn't asked
     assert capsys.readouterr().err == ""
     release.set()
@@ -843,7 +866,7 @@ def test_a_tokens_decimals_are_read_once(monkeypatch):
     monkeypatch.setattr(token_names, "eth_call", lambda *a: calls.append(a) or "0x6")
     look = names(rpc="http://rpc")
     assert look("gnosis", A).decimals == look("gnosis", A.lower()).decimals == 6
-    assert calls == [("http://rpc", A, "0x313ce567", 5.0)]
+    assert calls == [("http://rpc", A, "0x313ce567", token_names.STALLED_S)]
 
 
 # ---- text and the log -------------------------------------------------------------------------------------------
