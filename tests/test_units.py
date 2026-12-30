@@ -463,7 +463,7 @@ def test_policy_refusal_paths():
     p = Policy(mode="auto")
     assert all(decide(p, "safe_transaction", {**tx, "chain": "x"}).allowed for _ in range(30))
     assert "unknown tool" in decide(Policy(mode="auto"), "weird_tool", {}).rule
-    assert not decide(Policy(mode="ask"), "safe_transaction", tx).allowed  # no approver: declined
+    assert not decide(Policy(mode="ask"), "safe_transaction", tx).allowed  # no approver: refused
 
 
 def test_read_only_tools_come_from_connect():

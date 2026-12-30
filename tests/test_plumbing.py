@@ -400,8 +400,11 @@ def test_runtime_reads_read_only_flags_from_connect(connect_ws, mock, monkeypatc
 
     monkeypatch.setattr(ConnectClient, "list_tools", once)
     waits = []
-    assert real(ConnectClient(mock.url, mock.token), waits.append) == mock_tools
+    client = ConnectClient(mock.url, mock.token)
+    assert real(client, waits.append) == (READ_ONLY, runtime.arguments_from(mock_tools))
     assert waits == [1.0] and "warning" not in capsys.readouterr().err  # the retry read it: nothing to say
+    monkeypatch.setattr(ConnectClient, "list_tools", lambda self: [{"title": "no name"}])
+    assert real(client, waits.append) is None and "Connect's tool list failed (KeyError" in capsys.readouterr().err
 
 
 def test_a_failed_paid_model_call_is_saved(connect_ws, mock):

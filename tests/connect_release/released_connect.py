@@ -1,11 +1,6 @@
 """The approval prompt against the released Connect: what it says is what Connect's signer or mech sender gets.
 
-Not part of the normal suite (its name isn't test_*.py): it needs Python 3.11+ and an environment with `olas-connect`
-beside this checkout. scripts/check_released_connect.sh makes one and runs it.
-
-Every call goes through the real broker and policy to the real Connect server, whose signer and mech sender are
-replaced by recorders. The keys are Connect's own throwaway test keys, its chain answers nothing real, and nothing is
-signed or sent.
+Run by scripts/check_released_connect.sh, not with the normal suite.
 """
 
 import json
@@ -80,8 +75,9 @@ DATA = [
     "0x1",
     " ab",
 ]
-SEND = {"chain": ["gnosis", "Gnosis", "nowhere"], "value": VALUES, "data": DATA, "request_id": ["r1", "", None]}
-INTENT = [{"recipients": [A]}, None]
+REQUEST_IDS = ["r1", "", None, "null", " null ", '"r1"', "5", "true", "[1]", "{}"]
+SEND = {"chain": ["gnosis", "Gnosis", "nowhere"], "value": VALUES, "data": DATA, "request_id": REQUEST_IDS}
+INTENT = [{"recipients": [A]}, None, json.dumps({"recipients": [A]}), "null", "[]", "{"]
 # every argument Connect takes, by surface and tool, with the values to try
 CASES = {
     ("mcp", "safe_transaction"): {
@@ -95,15 +91,15 @@ CASES = {
     ("mcp", "send_transaction"): {**SEND, "to": [B, "", None, "0x12"]},
     ("mcp", "sign_message"): {"digest": [DIGEST, DIGEST[2:], "0x11", ""]},
     ("mcp", "mech_request"): {
-        "prompt": ["will it rain?"],
-        "tool": ["a-tool"],
-        "chain": ["gnosis"],
-        "priority_mech": [B],
+        "prompt": ["will it rain?", "null", "[]"],
+        "tool": ["a-tool", "null"],
+        "chain": ["gnosis", '"gnosis"', "true"],
+        "priority_mech": [B, "null"],
         "auto_deposit": [True, False, None],
         "timeout": [30],
         "max_payment": [None, "", *(v for v in VALUES if v not in (None, ""))],
-        "request_id": ["r1", None],
-        "session_id": [SESSION],
+        "request_id": REQUEST_IDS,
+        "session_id": [SESSION, "null"],
     },
     ("rest", "safe_transaction"): {
         **SEND,
@@ -272,6 +268,26 @@ def test_prompt_matches_connect(rig, surface, tool, name, value):
         assert (d.view.kind, d.view.recipient, d.view.amount, d.view.token.address) == ("transfer", B, 25, A)
     if name == "data" and value and value[-8:] == TRANSFER_FROM[-8:]:
         assert (d.view.kind, d.view.owner, d.view.recipient, d.view.amount) == ("transferFrom", C, B, 7)
+
+
+@pytest.mark.parametrize("tool", ["safe_transaction", "send_transaction", "mech_request"])
+@pytest.mark.parametrize("request_id", REQUEST_IDS)
+def test_a_repeat_goes_unasked_only_with_an_id_connect_reads(rig, tool, request_id):
+    args = BASE[tool] | {"request_id": request_id}
+    _, record, _ = ask(rig, "mcp", tool, args)
+    rig.policy.sent(tool, args)
+    repeat = rig.policy.check(tool, args, turn=rig.policy.current_turn(), surface="mcp")
+    if repeat.by == "approved-before" and record:
+        assert got(record)["request_id"] == request_id
+    else:
+        assert repeat.by == "user"
+
+
+def test_a_mech_request_without_a_chain_is_refused(rig):
+    """Connect would pick one itself."""
+    for chain in ("null", None, ""):
+        d, record, _ = ask(rig, "mcp", "mech_request", BASE["mech_request"] | {"chain": chain})
+        assert d.by == "missing-chain" and record is None
 
 
 def test_every_argument_has_a_case(rig):

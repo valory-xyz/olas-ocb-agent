@@ -30,7 +30,7 @@ from pathlib import Path
 
 from . import __version__
 from .agent import UI, AgentConfig
-from .call_view import clean
+from .call_view import clean, is_address
 from .caps import AUTO, DEFAULT_MECH_PER_SESSION, SESSION_TOKEN_TTL_S, SessionCaps
 from .chains import NATIVE_ERC20_FACES, fmt_usd, parse_prices
 from .connect_client import SHIM_ENV
@@ -61,9 +61,7 @@ def palette(on: bool) -> tuple[str, str, str, str, str]:
 
 
 def approver(prompt: str, closed: Closed, timeout: float = APPROVAL_TIMEOUT_S) -> bool | str:
-    """True (yes), False (the user said no), or a policy rule when nobody answered: no terminal (or end of input),
-    the timeout, or what `closed` names once the question may not stay open (its turn ended, a Ctrl-C). What was
-    typed before the question, or is left of a line when it closes, is thrown away."""
+    """True (yes), False (no), or the policy's rule when nobody answered."""
     _, bold, yel, _, rst = palette(sys.stdout.isatty())
     print(f"{rst}\n{yel}{bold}approve?{rst}{yel} {prompt}{rst}")  # rst first: whatever a command's output left on
     if not sys.stdin.isatty():
@@ -104,17 +102,15 @@ if os.name == "posix":
         with contextlib.suppress(termios.error):  # the terminal is gone: nothing left to drop
             termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
 
-else:  # pragma: no cover - native Windows isn't supported here (README)
+else:  # pragma: no cover - Windows only
 
     def _drop_typed() -> None:
-        """Nothing: Windows has no such call."""
+        """Not done on Windows: what was typed ahead stays."""
 
 
 def _read_line(question: str, end: float, closed: Closed, tick: float = 0.1):
-    """One line typed after `question` is shown; "" at end of input, None when the time is up, CLOSED once `closed`
-    names a rule. POSIX polls with select and reads what is there, so nothing is left reading the keyboard afterwards
-    (a reader thread would swallow the user's next line). Windows can't select on stdin, so it falls back to a reader
-    thread, which a closed question leaves behind."""
+    """One line typed after `question`, "" at end of input, None when the time is up, or CLOSED. Polled: a reader
+    thread, as on Windows, would swallow the user's next line."""
     sys.stdout.write(question)
     sys.stdout.flush()
     if os.name != "posix":
@@ -330,7 +326,7 @@ def _token_cap(v: str) -> tuple[str, int | None]:
     """--max-token-per-*: <ERC-20 address>=<base units or inf>."""
     token, sep, amount = v.partition("=")
     token = token.strip()
-    if not sep or not re.fullmatch(r"0x[0-9a-fA-F]{40}", token):
+    if not sep or not is_address(token):
         raise argparse.ArgumentTypeError(f"expected <ERC-20 address>=<base units>, got {v!r}")
     for chain, face in NATIVE_ERC20_FACES.items():
         if token.lower() == face:  # Connect books it as the native coin: a cap on it is the "native" cap
@@ -696,8 +692,8 @@ def main(argv=None) -> int:
         "--native-usd",
         action="append",
         metavar="CHAIN=PRICE",
-        help="USD price of a chain's native token (any EVM chain; repeatable), for the approval prompt's amounts and "
-        "the default native cap; overrides olas_ocb_agent/chains.py",
+        help="USD price of a chain's native token (any EVM chain; repeatable), for the approval prompt's native "
+        "amounts and the default native cap; overrides olas_ocb_agent/chains.py",
     )
     ap.add_argument(
         "--model-budget",
@@ -876,6 +872,10 @@ def _turn(rt, a: argparse.Namespace, ui: UI) -> tuple[str, str | None, str | Non
         stopped.set()
         rt.policy.end_turn()
         return "[terminated] the turn was stopped by SIGTERM", "terminated", "SIGTERM", True
+    except KeyboardInterrupt:  # it lands here, not in the worker's turn
+        stopped.set()
+        rt.policy.end_turn(APPROVAL_CANCELLED)
+        raise
     finally:
         if main:
             signal.signal(signal.SIGTERM, old)

@@ -18,7 +18,18 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 
-from .call_view import CallView, MechTerms, Surface, TokenName, one_line, refusal, refusal_text, render, view_call
+from .call_view import (
+    CallView,
+    MechTerms,
+    Surface,
+    TokenName,
+    one_line,
+    read_argument,
+    refusal,
+    refusal_text,
+    render,
+    view_call,
+)
 from .caps import SessionCaps
 
 # One deadline for a broker call: an unanswered approval is refused when it passes; the agent's shell
@@ -153,12 +164,12 @@ class Policy:
                 return TURN_ENDED
             return self._end_rule
 
-    def _ask(self, prompt: str, turn: int | None) -> bool | str:
-        """The approver's answer, or the rule that closed the question: before it was asked, while it was open, or
-        after the answer but before it could count."""
+    def _ask(self, prompt: str, turn: int | None) -> tuple[bool | str, bool]:
+        """(the approver's answer, or the rule that closed the question: before it was asked, while it was open, or
+        after the answer but before it could count; whether it was asked)."""
         with self._turns:
             if self.closed(turn):  # never asked: whatever ended the turn, this call only came too late
-                return TURN_ENDED
+                return TURN_ENDED, False
             self._asking = True  # in one step with the check: end_turn sees the question, or the question its end
         try:
             answer = self.approver(prompt, lambda: self.closed(turn)) if self.approver else NO_APPROVER
@@ -166,7 +177,7 @@ class Policy:
             with self._turns:
                 self._asking = False
                 self._turns.notify_all()
-        return self.closed(turn) or answer
+        return self.closed(turn) or answer, answer != NO_APPROVER
 
     # ---- decisions -----------------------------------------------------------------------------------------------
     def check(
@@ -206,7 +217,7 @@ class Policy:
             return Decision(False, "broker: value calls disabled for this session (approval mode 'deny')", "mode-deny")
         if tool == "sign_message" and not self.caps.allow_sign_message:
             return Decision(False, "broker: raw digest signing is off for this session", "signing-off")
-        if args.get("request_id") and _args_hash(tool, args) in self.approved:
+        if _repeatable(tool, args) and _args_hash(tool, args) in self.approved:
             # idempotent retry of something Connect was already sent: it draws no new spend
             return Decision(True, by="approved-before")
         if self.mode != "ask":
@@ -221,13 +232,21 @@ class Policy:
         view = self._view(tool, args, surface, token=self.token_name, mech=self.mech_terms)
         caps = self.caps.describe(args.get("chain") or self.default_chain) if self.token_capped else ""
         prompt = render(view, f"{caps} (Connect enforces them)" if caps else "no session caps", reason)
-        answer = self._ask(prompt, turn)
-        shown = None if answer == NO_APPROVER else prompt
+        answer, asked = self._ask(prompt, turn)
+        shown = prompt if asked else None
         if isinstance(answer, str) and answer in UNANSWERED:  # nobody answered: not the same as a no
             return Decision(False, UNANSWERED[answer], answer, view, shown)
         if isinstance(answer, str) or not answer:
             return Decision(False, DECLINED, "declined", view, shown)
         return Decision(True, "", "user", view, shown)
+
+    def unsent(self, tool: str, args: dict, surface: Surface, rule: str, by: str) -> None:
+        """An allowed call that wasn't sent after all: a refusal of its own in the log, after the approval."""
+        with self._lock:
+            self.log.append({"tool": tool, "args": args, "allowed": False, "rule": rule})
+            if self.on_decision is not None:
+                with contextlib.suppress(Exception):  # as in check
+                    self.on_decision(self.event(tool, args, surface, Decision(False, rule, by), 0.0))
 
     def _view(self, tool: str, args: dict, surface: Surface, **lookups) -> CallView:
         prices = self.native_prices
@@ -236,8 +255,14 @@ class Policy:
     def sent(self, tool: str, args: dict) -> None:
         """Connect sent an allowed call, or may have: a repeat with the same request_id and arguments isn't asked
         about."""
-        if args.get("request_id"):
+        if _repeatable(tool, args):
             self.approved.add(_args_hash(tool, args))
+
+
+def _repeatable(tool: str, args: dict) -> bool:
+    """Whether Connect will know a repeat of the call by its request_id."""
+    rid = read_argument(tool, "request_id", args.get("request_id"))
+    return isinstance(rid, str) and rid != ""
 
 
 def _args_hash(tool: str, args: dict) -> str:

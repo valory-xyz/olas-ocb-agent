@@ -6,16 +6,16 @@ are kept in memory only. A chain's whole list is downloaded, so the request says
 
 from __future__ import annotations
 
-import contextlib
 import http.client
 import json
+import sys
 import threading
 import time
 import urllib.request
 from dataclasses import replace
 
 from . import __version__
-from .call_view import TokenName, is_address
+from .call_view import TokenName, clean, is_address
 from .connect_client import NO_REDIRECTS
 
 LISTS_URL = "https://tokens.coingecko.com/{slug}/all.json"
@@ -33,6 +33,7 @@ SLUGS = {  # CoinGecko's name for each chain
 LIST_WAIT_S = 5.0  # how long a prompt waits for a list
 LIST_MAX_BYTES = 10 * 1024 * 1024
 RPC_TIMEOUT_S = 5.0
+DECIMALS = "0x313ce567"  # decimals()
 MAX_DECIMALS = 77  # 10**77 is the largest power of ten in a uint256
 AGENT = "olas-ocb-agent"
 
@@ -90,6 +91,7 @@ class TokenNames:
         self._lists: dict[str, dict[str, TokenName]] = {}  # by slug, once loaded
         self._loading: dict[str, threading.Thread] = {}
         self._decimals: dict[tuple[str, str], int] = {}
+        self._warned: set[str] = set()  # slugs whose failure was reported
 
     def __call__(self, chain: str, address: str) -> TokenName:
         chain, key = chain.lower(), address.lower()
@@ -114,8 +116,13 @@ class TokenNames:
         return self._lists.get(slug)
 
     def _load(self, slug: str) -> None:
-        with contextlib.suppress(Exception):  # down, slow, too large or not a list: the prompt says it is unchecked
+        try:
             self._lists[slug] = parse_list(self._fetch(slug))
+        except Exception as e:  # noqa: BLE001 - down, slow, too large or not a list: the prompt says it is unchecked
+            if slug not in self._warned:
+                self._warned.add(slug)
+                why = f"CoinGecko's token list for {slug} couldn't be loaded ({type(e).__name__}: {clean(e)})"
+                print(f"ocb-agent: warning: {why}; the next prompt that needs it tries again", file=sys.stderr)
 
     def _read_decimals(self, chain: str, address: str) -> int | None:
         """The token's own decimals(), read once; None when it can't be read (the next prompt tries again)."""
@@ -123,7 +130,7 @@ class TokenNames:
         if key not in self._decimals:
             entry = next((e for c, e in self._chains.items() if c.lower() == chain), {})
             try:  # a TypeError: the RPC answered {"result": null}
-                n = int(eth_call(entry["rpc"], address, "0x313ce567", RPC_TIMEOUT_S), 16)
+                n = int(eth_call(entry["rpc"], address, DECIMALS, RPC_TIMEOUT_S), 16)
             except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
                 return None
             if not _valid_decimals(n):

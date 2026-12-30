@@ -101,8 +101,7 @@ Connect tokens would), stablecoin symbol spoofing, other processes on the same s
   session file got it only after the command (or the model reply). A crash in between restored older counters on
   `--resume`, so the session could spend past its caps. **Fix:** the policy saved the moment
   it counted (it no longer counts: Connect does), and a model call that fails after paying saves before the error goes up
-  (`Agent._query`). Tests: `test_broker_spend_is_saved_at_once_and_survives_a_crash`,
-  `test_a_failed_paid_model_call_is_saved`. Regression module: `save_after_command`.
+  (`Agent._query`). Test: `test_a_failed_paid_model_call_is_saved`. Regression module: `save_after_command`.
 - **F2 (fixed): a killed command's call could still be sent.** The capped hold (F9's fix) lets the shell
   kill a command while a second broker call still waits for approval; a later "y" sent it.
   **Fix:** the shell tells the broker when it kills a command (`Broker.command_killed`), and calls not yet sent are

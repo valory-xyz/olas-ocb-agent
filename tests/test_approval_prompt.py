@@ -5,9 +5,13 @@ import io
 import json
 import os
 import re
+import signal
+import socket
 import sys
 import threading
 import time
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 from mock_connect.server import LLM_MECH
@@ -113,21 +117,18 @@ def test_type_ahead_is_dropped(terminal):
     assert asking.result().by == "declined"
 
 
-def test_other_text_asks_again(terminal):
-    asking = Asking(Policy(), timeout=1.5)
-    t0 = time.monotonic()
+def test_other_text_asks_again(terminal, monkeypatch):
+    asking = Asking(Policy())
     terminal.wait_for("[y/N")
     terminal.type("what is this?\n")
     terminal.wait_for("[y/N", times=2)
     assert "[not an answer: type y or n]" in terminal.out()
     terminal.type("y\n")
     assert asking.result().allowed
-    asking = Asking(Policy(), timeout=1.5)
-    t0 = time.monotonic()
-    terminal.wait_for("[y/N", times=3)
-    time.sleep(0.8)
-    terminal.type("hm\n")
-    assert asking.result().by == APPROVAL_TIMEOUT and time.monotonic() - t0 < 2.2  # the time didn't start again
+    ends, answers = [], ["hm\n", None]
+    monkeypatch.setattr(cli, "_read_line", lambda question, end, closed: ends.append(end) or answers.pop(0))
+    assert Asking(Policy()).result().by == APPROVAL_TIMEOUT
+    assert len(ends) == 2 and ends[0] == ends[1]  # the time didn't start again
 
 
 def test_pasted_lines_do_not_approve(terminal):
@@ -186,6 +187,7 @@ def test_turn_end_closes_prompt(terminal):
     assert terminal.next_line() == "the next message\n"
     d = asking.result()
     assert d.by == TURN_ENDED and d.rule == UNANSWERED[TURN_ENDED] and CLOSED_NOTICE in terminal.out()
+    assert d.prompt and d.prompt in terminal.out()
 
 
 def test_partial_line_is_dropped(terminal):
@@ -235,13 +237,64 @@ def test_call_of_an_old_turn(terminal):
     time.sleep(0.1)
     p.end_turn()
     p.begin_turn()
-    assert asking.result().by == TURN_ENDED and "approve?" not in terminal.out()
+    d = asking.result()
+    assert d.by == TURN_ENDED and d.prompt is None and "approve?" not in terminal.out()
     late = Asking(p, turn=first)  # one that only gets its place in the queue now
     assert late.result().by == TURN_ENDED and "approve?" not in terminal.out()
 
 
 def _broker_call(rt, args):
     return ConnectClient(rt.broker.url, rt.broker.token).call_tool_raw("safe_transaction", args)
+
+
+def test_a_calls_turn_is_noted_when_it_arrives(asked_ws):
+    """Its body, still on the way when its turn ends, doesn't make it the next turn's."""
+    rt, asked = asked_ws
+    params = {"name": "safe_transaction", "arguments": TX}
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}).encode()
+    host = urlsplit(rt.broker.url)
+    with socket.create_connection((host.hostname, host.port), timeout=10) as s:
+        head = f"POST /mcp HTTP/1.0\r\nAuthorization: Bearer {rt.broker.token}\r\nContent-Length: {len(body)}\r\n\r\n"
+        s.sendall(head.encode())
+        end = time.monotonic() + 10
+        while not rt.broker.in_flight and time.monotonic() < end:
+            time.sleep(0.01)
+        rt.policy.end_turn()
+        rt.policy.begin_turn()
+        s.sendall(body)
+        answer = b"".join(iter(lambda: s.recv(4096), b""))
+    assert b"rule 'turn-ended'" in answer and not asked
+
+
+def test_the_turn_a_call_arrived_in_is_the_one_it_is_judged_by(asked_ws, monkeypatch):
+    rt, asked = asked_ws
+    ticket = rt.broker.ticket
+
+    def slow():
+        t = ticket()
+        rt.policy.end_turn()
+        rt.policy.begin_turn()
+        return t
+
+    monkeypatch.setattr(rt.broker, "ticket", slow)
+    assert "rule 'turn-ended'" in _broker_call(rt, TX)["content"][0]["text"] and not asked
+
+
+def test_the_order_of_the_rules():
+    """A call that meets two rules gets the first one's answer."""
+    looked = []
+    p = Policy(token_name=lambda chain, address: looked.append(address) or TokenName("unlisted", address))
+    p.sent("safe_transaction", TX)
+    two = {**TX, "to": "0x" + "cd" * 20, "data": "0x095ea7b3" + ("cd" * 20).rjust(64, "0") + "1".rjust(64, "0")}
+
+    def by(policy, tool, args):
+        return policy.check(tool, args, turn=None, surface="mcp").by
+
+    assert by(p, "safe_transaction", TX) == "approved-before"  # a repeat, between turns
+    assert by(p, "safe_transaction", two) == TURN_ENDED and not looked  # a second address, between turns
+    assert by(p, "sign_message", {"digest": "0x11"}) == "signing-off"
+    assert by(Policy(mode="deny"), "sign_message", {"digest": "0x11"}) == "mode-deny"
+    assert by(Policy(mode="deny", read_only={"wallet_info"}), "wallet_info", {}) == "read-only"
 
 
 def test_call_between_turns(connect_ws, mock):
@@ -281,7 +334,8 @@ def test_an_approved_call_still_queued_when_its_turn_ends_is_not_sent(connect_ws
     rt = build(connect_ws, model=object(), approval="ask", approver=lambda prompt, closed: True, sandbox="none")
     try:
         rt.policy.begin_turn()
-        got = []
+        got, told = [], []
+        rt.broker.on_refusal = lambda tool, args, rule: told.append(rule)
         with rt.broker._lock:  # a slow send ahead of it
             t = threading.Thread(target=lambda: got.append(_broker_call(rt, TX)))
             t.start()
@@ -290,7 +344,9 @@ def test_an_approved_call_still_queued_when_its_turn_ends_is_not_sent(connect_ws
                 time.sleep(0.01)
             rt.policy.end_turn()
         t.join(10)
-        assert "rule 'turn-ended'" in got[0]["content"][0]["text"]
+        assert "rule 'turn-ended'" in got[0]["content"][0]["text"] and told == [UNANSWERED[TURN_ENDED]]
+        events = [e for e in rt.agent.session.events() if e["type"] == "approval"]
+        assert [(e["allowed"], e["by"]) for e in events] == [(True, "user"), (False, TURN_ENDED)]
         assert not [e for e in mock.s.ledger if e["kind"] == "tx"]
     finally:
         rt.close()
@@ -455,3 +511,30 @@ def test_a_prompt_starts_with_plain_colours(terminal, monkeypatch):
         terminal.type("n\n")
     asking.result()
     assert re.search(r"\x1b\[0m\n\x1b\[33m\x1b\[1mapprove\?", terminal.out())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGINT to the own process: POSIX")
+def test_ctrl_c_in_a_timed_turn_closes_its_prompt():
+    """With --turn-seconds the turn runs in a worker thread, and Ctrl-C lands in the main one."""
+    p = Policy()
+
+    def send(text, ui):
+        with p.turn():
+            os.kill(os.getpid(), signal.SIGINT)
+            while p.closed(1) is None:
+                time.sleep(0.01)
+
+    rt = SimpleNamespace(policy=p, agent=SimpleNamespace(send=send))
+    args = SimpleNamespace(output="text", turn_seconds=20, prompt="go")
+    with pytest.raises(KeyboardInterrupt):
+        cli._turn(rt, args, cli.UI())
+    assert p.closed(1) == APPROVAL_CANCELLED
+
+
+def test_the_blocked_note_is_one_clean_line(asked_ws, capsys):
+    rt, _ = asked_ws
+    args = SimpleNamespace(approval="ask", resume=None)
+    cli._announce(rt, args)
+    capsys.readouterr()
+    rt.broker.refused("x\n[ok]\x1b[2J", {}, "a\nrule")
+    assert capsys.readouterr().err.count("\n") == 1

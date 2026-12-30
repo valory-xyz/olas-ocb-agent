@@ -1,5 +1,5 @@
 #!/bin/sh
-# The approval prompt against the newest olas-connect on PyPI (tests/connect_release/). Also run in CI. Needs uv and
+# The approval prompt against the newest olas-connect on PyPI (tests/connect_release/). Needs uv and
 # the network for the install; nothing is signed or sent. Fails if Connect can't be installed or a test is skipped.
 # Run from anywhere: scripts/check_released_connect.sh [venv directory, a new temporary one by default]
 set -e

@@ -339,7 +339,7 @@ The policy sits in front of Connect's checks, never instead of them.
   CoinGecko's list for the chain, loaded when a prompt first needs it, waited for at most 5 seconds, kept in memory
   only. A name the token gives itself is never shown. Only Connect's table says that a token is a USD stablecoin, so
   only its tokens get a dollar value.
-- **An answer belongs to its prompt and its turn.** Each call carries the turn it arrived in, noted before it waits
+- **An answer belongs to its prompt and its turn** (in `ask` only). Each call carries the turn it arrived in, noted before it waits
   for anything. When a turn ends, however it does, its open prompt closes and its later calls are refused
   (`turn-ended`), an approved one not yet sent included. Input typed before a question, and half a line left when it
   closes, is thrown away.
@@ -387,7 +387,8 @@ The policy sits in front of Connect's checks, never instead of them.
 - **Every decision is logged:** each policy decision on a call (read-only passes aside) is an `approval` event in
   the session JSONL: tool, request_id, a short summary in base units, `prompt` (the text as the
   user saw it, null when nobody was asked), `allowed`, `by` (`user`, `auto`,
-  `approved-before` or the refusal's rule), `rule` and `wait_s`. Never access tokens. The agent's note is there only as
+  `approved-before` or the refusal's rule), `rule` and `wait_s`. An allowed call that isn't sent after all (its turn ended, its command
+  was killed) gets a second event that says so. Never access tokens. The agent's note is there only as
   part of the prompt.
 - **Retries** of a call Connect was sent, or may have been, with the same `request_id` and identical arguments pass
   without a new prompt or spend, matching Connect's idempotency; the same id with different arguments is a new call.
@@ -426,8 +427,8 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 | The agent rewrites the workspace brief or skills for the next session | allowed | blocked by the sandbox (writes go to `<workspace>/ocb-agent/` only) |
 | The agent edits its session file to reset the model budget for `--resume` | n/a | the session directory is outside the workspace and unreadable and unwritable in the sandbox |
 
-## Size and dependencies
+## Dependencies
 
-About 5,000 lines (`wc -l $(find olas_ocb_agent -name '*.py')`). Standard library only, apart from the optional
+Standard library only, apart from the optional
 `litellm` extra (bring-your-own-key); the default `connect:` model's client is `urllib`. A Quint model of the
 policy, spend across crashes and the marketplace nonce is in [../quint/](../quint/README.md).

@@ -12,7 +12,7 @@ from policy_calls import decide
 from olas_ocb_agent import token_names
 from olas_ocb_agent.call_view import MechTerms, TokenName, clean, one_line, read_amount, render, shown, view_call
 from olas_ocb_agent.caps import SessionCaps
-from olas_ocb_agent.connect_client import ConnectClient
+from olas_ocb_agent.connect_client import ConnectClient, ConnectError
 from olas_ocb_agent.policy import Policy, arguments_from
 from olas_ocb_agent.runtime import build, mech_terms
 from olas_ocb_agent.token_names import TokenNames
@@ -94,7 +94,7 @@ def decimals(monkeypatch):
 # ---- one fact per line ------------------------------------------------------------------------------------------
 
 
-def test_a_token_transfer_reads_as_the_scope_shows_it():
+def test_a_token_transfer_shows_one_fact_per_line():
     prompt, d = ask("safe_transaction", safe(data=transfer()), reason="pay the invoice", token_name=names({A: USDCE}))
     assert prompt == (
         "Send a token from the agent's Safe\n"
@@ -117,6 +117,10 @@ def test_native_coin_and_the_session_caps():
         f"caps       native 0.1 xDAI per session, {USDC} 5000000 base units per session, other ERC-20s 0, mech 10000 "
         "base units per request, mech 1000000 base units per session (Connect enforces them)" in prompt
     )
+
+    first = Policy(caps=caps, token_capped=True, default_chain="gnosis", arguments=LIVE)
+    first.approver = lambda prompt, closed: "caps       native 0.1 xDAI per session" in prompt
+    assert decide(first, "safe_transaction", {"target": A, "value": 1}).allowed  # no chain: the first actionable one's
 
 
 def test_every_argument_given_is_shown():
@@ -146,6 +150,24 @@ def test_other_tools_and_digests():
     prompt, _ = ask("sign_message", {"digest": digest})
     assert prompt.startswith(f"Sign a raw digest with the agent's key\n    digest     {digest}\n")
     assert "digest     null\n" in ask("sign_message", {"digest": None})[0]
+    long = {"digest": "0x" + "1" * 300}  # Connect refuses it; it is still told apart
+    assert f"digest     0x{'1' * 198}... (302 characters)\n" in ask("sign_message", long)[0]
+    assert one_line(view_call("sign_message", long, "mcp")) == f"sign 0x{'1' * 198}... (302 characters)"
+
+
+@pytest.mark.parametrize("text", ["null", " null "])
+def test_json_null_in_a_string_is_no_value(text):
+    """Connect's tools take it as none, except in an argument declared as plain text."""
+    args = {"chain": "gnosis", "target": A, "request_id": text, "intent": '{"recipients": []}'}
+    view = view_call("safe_transaction", args, "mcp", arguments=LIVE)
+    assert view.used["request_id"] is None and view.used["intent"] == {"recipients": []}
+    assert view_call("safe_transaction", args, "rest").used["request_id"] == text  # the script route keeps it
+    assert ask("mech_request", mech(chain=text))[1].by == "missing-chain"
+    assert view_call("safe_transaction", {**args, "chain": text}, "mcp", arguments=LIVE).used["chain"] == text
+    p = Policy(arguments=LIVE, approver=lambda prompt, closed: True)
+    assert [decide(p, "safe_transaction", args, sent=True).by for _ in range(2)] == ["user", "user"]  # asked again
+    kept = {**args, "request_id": '"r1"'}
+    assert [decide(p, "safe_transaction", kept, sent=True).by for _ in range(2)] == ["user", "approved-before"]
 
 
 def test_to_reads_as_target():
@@ -303,6 +325,23 @@ def test_auto_refuses_nothing_new():
         assert p.check(tool, args, turn=None, surface=surface).allowed
 
 
+def test_the_script_route_is_read_by_its_own_rules(connect_ws, mock):
+    """Through the broker: an argument the route doesn't take is refused before asking."""
+    asked = []
+    approver = lambda prompt, closed: asked.append(prompt) or True  # noqa: E731 - one expression
+    rt = build(connect_ws, model=object(), approval="ask", approver=approver, sandbox="none")
+    try:
+        client = ConnectClient(rt.broker.url, rt.broker.token)
+        with rt.agent.turn():
+            with pytest.raises(ConnectError, match="rule 'refused-argument'"):
+                client.rest("POST", "/safe-transaction", {**safe(value=1), "memo": "x"})
+            assert not asked and not mock.s.ledger
+            client.rest("POST", "/safe-transaction", safe(value=1e18, request_id="r"))
+        assert "amount     1 xDAI" in asked[0]
+    finally:
+        rt.close()
+
+
 def test_args_unchecked():
     prompt, d = ask("send_transaction", {"chain": "gnosis", "to": A, "target": B, "value": 1}, arguments=None)
     assert d.allowed and f"recipient  {A}\n" in prompt and f"\n    target: {B}\n" in prompt
@@ -375,6 +414,8 @@ def test_mech_terms_come_from_connect(monkeypatch):
         monkeypatch.setattr(client, "call_tool", lambda *a: {"payment_token": "native", "default_max_payment": "much"})
         assert look("base", PRED_MECH.upper().replace("X", "x")) == MechTerms(USDC, 100_000)  # read once
         assert look("gnosis", PRED_MECH) == MechTerms("native", None)
+        monkeypatch.setattr(client, "call_tool", lambda *a: "odd")
+        assert look("optimism", PRED_MECH) is None
     finally:
         m.stop()
 
@@ -420,7 +461,7 @@ def test_malformed_tables_and_lists_are_empty(decimals):
 
 
 @pytest.mark.parametrize("fails", [OSError("down"), ValueError("too large"), b"<html>", b"[]", b'{"tokens": 5}'])
-def test_list_unavailable(decimals, fails):
+def test_list_unavailable(decimals, capsys, fails):
     calls = []
 
     def fetch(slug):
@@ -435,6 +476,7 @@ def test_list_unavailable(decimals, fails):
     assert "amount     25 (25000000000000000000 base units)\n" in prompt
     look("gnosis", A)
     assert calls == ["xdai", "xdai"]  # the next prompt tries again
+    assert capsys.readouterr().err.count("CoinGecko's token list for xdai couldn't be loaded") == 1  # said once
 
 
 def test_a_slow_list_is_waited_for_once_and_used_when_it_arrives(decimals):

@@ -1,9 +1,4 @@
-"""One structured view of a value call, read by the rules Connect uses.
-
-The approval prompt, the session log's summary and the test against the released Connect all use it: nothing else
-reads a call for them. The lookups it needs (token names, a mech's terms) are passed in; without them it reads nothing
-from the network.
-"""
+"""One structured view of a value call, read by the rules Connect uses. Nothing else reads a call for the user."""
 
 from __future__ import annotations
 
@@ -14,6 +9,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
+from .caps import MAX_UINT
 from .chains import NATIVE, fmt_amount, native_symbol, native_usd
 from .pearl_cli import UNLISTED
 
@@ -66,7 +62,7 @@ class CallView:
     surface: Surface
     used: dict[str, object]  # the arguments Connect acts on, under Connect's names
     ignored: dict[str, object]
-    recipient: str | None  # who is paid: for a token transfer, not the token's contract
+    recipient: str | None  # who is paid (not a token's contract); an approve's spender; an unread call's contract
     token: TokenName | None
     amount: int | None  # base units
     max_price: int | None  # mech requests only
@@ -85,7 +81,7 @@ TEXT_MAX = 200  # characters shown of any text that isn't an address, an amount 
 # terminal escape sequences (CSI such as colours and cursor moves, OSC such as titles and links), removed whole
 _ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9b[0-?]*[ -/]*[@-~]?")
 _BLANKS = frozenset("\u115f\u1160\u2800\u3164\uffa0")  # printable by Unicode, drawn as empty space
-_CUT_ADDRESS = re.compile(r"0x[0-9a-fA-F]*$")
+_CUT_ADDRESS = re.compile(r"0x[0-9a-fA-F]{0,39}$")
 
 
 def clean(text) -> str:
@@ -116,10 +112,25 @@ _ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}", re.ASCII)
 _HEX_DATA = re.compile(r"(?:0[xX])?((?:[0-9a-fA-F]{2})*)", re.ASCII)
 _DECIMAL = re.compile(r"[0-9]+", re.ASCII)
 _HEX_AMOUNT = re.compile(r"0x[0-9a-fA-F]+", re.ASCII)
-MAX_UINT256 = 2**256 - 1
 MAX_EXACT_FLOAT = 2**53  # the largest whole float Connect's tools take as an amount
 MAX_REST_FLOAT = 2**63  # its script routes take whole floats below this
 ERC20 = {"a9059cbb": ("transfer", 2), "095ea7b3": ("approve", 2), "23b872dd": ("transferFrom", 3)}
+
+
+# arguments Connect's tools don't declare as plain text: a string in them that holds JSON null, an object or a list is
+# taken as that value (so a request_id of "null" is no request_id)
+_JSON_READ = {"request_id", "intent", "payload_id", "session_id"}
+
+
+def read_argument(tool: str, name: str, value):
+    """An argument's value as Connect's tools take it."""
+    if not isinstance(value, str) or not (name in _JSON_READ or (tool, name) == ("mech_request", "chain")):
+        return value
+    try:
+        parsed = json.loads(value)
+    except (ValueError, RecursionError):
+        return value
+    return parsed if parsed is None or isinstance(parsed, dict | list) else value
 
 
 def is_address(value) -> bool:
@@ -132,7 +143,7 @@ def read_amount(value, surface: Surface = "mcp") -> int | None:
         n = _mcp_amount(value) if surface == "mcp" else _rest_amount(value)
     except ValueError:
         return None
-    return n if n is not None and 0 <= n <= MAX_UINT256 else None
+    return n if n is not None and 0 <= n <= MAX_UINT else None
 
 
 def _mcp_amount(v) -> int | None:
@@ -182,6 +193,7 @@ def _split(tool: str, args: dict, surface: Surface, arguments: Mapping | None) -
     else:
         live = None if arguments is None else arguments.get(tool)
         known, checked = {*(live or ()), *HIDDEN.get(tool, ())}, live is not None
+        args = {k: read_argument(tool, k, v) for k, v in args.items()}
     used = {k: v for k, v in args.items() if k in known or not checked}
     ignored = {k: v for k, v in args.items() if k not in used}
     if tool == "safe_transaction" and "to" in used:  # another name for `target`, which wins when both are given
@@ -369,9 +381,9 @@ def _transfer_lines(view: CallView) -> list[str]:
         lines.append(_field("from", view.owner))
     lines.append(_field("spender" if view.kind == "approve" else "recipient", view.recipient))
     maybe_nft = view.kind != "transfer" and view.token.decimals is None
-    if maybe_nft and view.amount != MAX_UINT256:
+    if maybe_nft and view.amount != MAX_UINT:
         lines.append(f"amount or NFT id: {view.amount}")
-    elif view.kind == "approve" and view.amount == MAX_UINT256:
+    elif view.kind == "approve" and view.amount == MAX_UINT:
         lines.append(_field("amount", f"unlimited {shown(view.token.symbol) if view.token.symbol else ''}".strip()))
     else:
         lines.append(_field("amount", _units(view.amount, view.token)))
@@ -410,9 +422,11 @@ def _mech_lines(view: CallView) -> list[str]:
 
 
 def _digest_lines(view: CallView) -> list[str]:
-    digest = view.used.get("digest")
-    whole = isinstance(digest, str) and _calldata(digest) is not None and len(digest) <= TEXT_MAX
-    return [_field("digest", digest if whole and digest else shown(digest))]
+    return [_field("digest", _digest(view))]
+
+
+def _digest(view: CallView) -> str:
+    return shown(view.used.get("digest"))
 
 
 def _other_lines(view: CallView) -> list[str]:
@@ -478,7 +492,7 @@ def one_line(view: CallView) -> str:
         what = f"mech {_given(view, 'priority_mech')} {where}: tool {_given(view, 'tool')}, "
         return what + f"max price {price}, max deposit {deposit}"
     if view.kind == "digest":
-        return f"sign {_digest_lines(view)[0].split()[-1]}"
+        return f"sign {_digest(view)}"
     if view.kind == "other":
         return f"{shown(view.tool)} {shown(view.used)}"
     coin = f"{view.coin} wei" if view.coin is not None else f"{shown(view.used['value'])} ({INVALID})"

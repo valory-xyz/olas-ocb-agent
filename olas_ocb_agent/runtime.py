@@ -27,7 +27,7 @@ from .policy import CALL_DEADLINE_S, Policy, arguments_from, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
 from .shell import PersistentShell
-from .token_names import TokenNames, eth_call
+from .token_names import DECIMALS, TokenNames, eth_call
 from .workspace import Workspace, build_system_prompt
 
 
@@ -38,6 +38,8 @@ def state_dir() -> Path:
 
 
 STATE_DIR = state_dir()
+TERMS_TIMEOUT_S = 10.0  # how long a prompt waits for Connect's answer on a mech's terms
+PRICING_TIMEOUT_S = 20.0  # an RPC read that prices the model's spend
 
 
 def default_sessions_dir(root: Path) -> Path:
@@ -270,6 +272,7 @@ def build(
         if ws.connect:
             url, root = ws.upstream_mcp()
             setup = ConnectClient(url, root)
+            asking = ConnectClient(url, root, timeout=TERMS_TIMEOUT_S)  # for a prompt, which waits for the answer
             why = ""
             try:  # the chain that calls omitting `chain` act on, and the chains the default native cap covers
                 chains = setup.rest("GET", "/wallet").get("chains") or {}
@@ -279,7 +282,7 @@ def build(
                 why = f" (Connect's GET /wallet failed: {type(e).__name__}: {e})"  # for the errors that need it
             policy.caps = policy.caps.resolved(chains, policy.native_prices)
             policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
-            policy.token_name, policy.mech_terms = TokenNames(chains), mech_terms(setup)
+            policy.token_name, policy.mech_terms = TokenNames(chains), mech_terms(asking)
             if model == "connect:chat":  # no address: the safe chain's chat mech
                 if policy.default_chain not in CHAT_MECHS:
                     raise ValueError(
@@ -289,7 +292,7 @@ def build(
             # a resumed model spend in another unit stops the start before the mint
             check_spend_unit(saved, spend_unit(kind))
             if (tools := tool_list(setup)) is not None:
-                policy.read_only, policy.arguments = read_only_from(tools), arguments_from(tools)
+                policy.read_only, policy.arguments = tools
             if kind == "connect":  # Connect's boot id, and a Connect without the chat endpoint stops the start here
                 try:
                     boot = probe_connect(setup.base_url, root)
@@ -302,7 +305,8 @@ def build(
             policy.token_capped = tokens is not None
             agent_token, model_token = tokens or (root, root)
             expires_at = tokens.expires_at if tokens else None  # past it, calls are refused here, not sent
-            setup.token, setup.expires_at = agent_token, expires_at  # the lookups above keep this client
+            for client in (setup, asking):  # the lookups above keep these clients
+                client.token, client.expires_at = agent_token, expires_at
             del root
     except BaseException:
         unlock_workspace(lock_fd)
@@ -437,9 +441,7 @@ def list_sessions(root: Path, sessions_dir: Path | None = None) -> list[dict]:
 
 
 class SpendLedger:
-    """What the session spent outside the agent (the model budget), saved in the session's JSONL so `--resume`
-    continues it. Approvals aren't saved, and those an older version saved are ignored: a resumed session asks again.
-    The session caps are Connect's, on the session token: a new process mints a new token, whose caps start over."""
+    """The model's spend, saved in the session's JSONL so `--resume` continues it."""
 
     MODEL = ("spent",)
 
@@ -486,13 +488,14 @@ def spend_unit(kind: str) -> str | None:
     return USD if kind == "connect" else None
 
 
-def tool_list(setup: ConnectClient, sleep=time.sleep) -> list[dict] | None:
-    """Connect's tools, with their read-only flags and arguments. Tried twice; None if the list still fails: no tool
-    then counts as read-only (fail closed: every call needs approval, or is refused without a user), and stderr says
-    why."""
+def tool_list(setup: ConnectClient, sleep=time.sleep) -> tuple[set, dict[str, frozenset[str]]] | None:
+    """(the tools Connect flags read-only, each tool's arguments), from its live list. Tried twice; None if it still
+    fails: no tool then counts as read-only (fail closed: every call needs approval, or is refused without a user), and
+    stderr says why."""
     for attempt in range(2):
         try:
-            return setup.list_tools()
+            tools = setup.list_tools()
+            return read_only_from(tools), arguments_from(tools)
         except Exception as e:  # noqa: BLE001 - any failure: fail closed, and say so
             if attempt:
                 print(
@@ -529,6 +532,8 @@ def mech_terms(upstream: ConnectClient):
             try:
                 info = upstream.call_tool("mech_tools", {"chain": chain, "priority_mech": mech})
             except ConnectError:
+                return None
+            if not isinstance(info, dict):
                 return None
             token, default = info.get("payment_token"), info.get("default_max_payment")
             valid = isinstance(default, int) and not isinstance(default, bool) and default >= 0
@@ -580,8 +585,8 @@ def token_lookup(chains: dict):
         if not rpc:
             return None
         try:
-            decimals = int(eth_call(rpc, token, "0x313ce567", 20), 16)  # decimals()
-            symbol = _decode_symbol(eth_call(rpc, token, "0x95d89b41", 20))  # symbol()
+            decimals = int(eth_call(rpc, token, DECIMALS, PRICING_TIMEOUT_S), 16)
+            symbol = _decode_symbol(eth_call(rpc, token, "0x95d89b41", PRICING_TIMEOUT_S))  # symbol()
         except (OSError, ValueError, KeyError, TypeError):  # TypeError: an RPC that answered {"result": null}
             return None
         return decimals, symbol, (1.0 if symbol.upper() in STABLE_SYMBOLS else None)

@@ -23,6 +23,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from . import __version__
+from .call_view import Surface
 from .caps import cap_rule, explain
 from .connect_client import ConnectClient, ConnectError, decode_tool_result
 from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, TURN_ENDED, UNANSWERED, VALUE_TOOLS, Decision, Policy
@@ -184,7 +185,7 @@ class Broker:
                     return self._send(404, {"detail": f"broker: route {path} not exposed"})
                 try:
                     unsent, res = broker._forward(
-                        ticket, d, tool, body, lambda: broker.upstream.rest("POST", path, body)
+                        ticket, d, tool, body, "rest", lambda: broker.upstream.rest("POST", path, body)
                     )
                     if unsent:
                         return self._send(400, {"detail": unsent})
@@ -230,7 +231,7 @@ class Broker:
                         sent = broker.tagged(name, args)
                         try:
                             unsent, res = broker._forward(
-                                ticket, d, name, args, lambda: broker.upstream.call_tool_raw(name, sent)
+                                ticket, d, name, args, "mcp", lambda: broker.upstream.call_tool_raw(name, sent)
                             )
                         except ConnectError as e:
                             text = broker.connect_refused(name, args, str(e))
@@ -308,13 +309,19 @@ class Broker:
         with self._count_lock:
             return Ticket(self.epoch, self._command, turn)
 
-    def _forward(self, ticket: Ticket, d: Decision, name: str, args: dict, call) -> tuple[str | None, object]:
-        """Send a value call upstream (MCP or REST): (None, call()) under the upstream lock, or (why it wasn't sent,
-        None) if the command that made it was killed since it arrived, or the turn the user approved it in is over.
-        Both are checked here, right before the send: the call may have waited on an approval or a slow call ahead of
-        it. The policy is told of a value call that was sent, or may have been. While the call is being sent, a kill
-        reports it (command_killed); once sent, a value call Connect didn't refuse (or whose outcome is unknown) is
-        kept for the kill note of the command it arrived under."""
+    def _forward(
+        self, ticket: Ticket, d: Decision, name: str, args: dict, surface: Surface, call
+    ) -> tuple[str | None, object]:
+        """(None, Connect's answer), or (why the call wasn't sent, None): the kill and the turn are checked under the
+        upstream lock, right before the send."""
+        unsent, res = self._send_upstream(ticket, d, name, args, call)
+        if unsent:  # outside the lock: the policy has its own
+            by = TURN_ENDED if unsent == UNANSWERED[TURN_ENDED] else "command-killed"
+            self.policy.unsent(name, args, surface, unsent, by)
+            self.refused(name, args, unsent)
+        return unsent, res
+
+    def _send_upstream(self, ticket: Ticket, d: Decision, name: str, args: dict, call) -> tuple[str | None, object]:
         epoch, command, turn = ticket
         rid = args.get("request_id") if isinstance(args, dict) else None
         with self._lock:
