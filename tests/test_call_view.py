@@ -1,0 +1,587 @@
+"""How a value call is read and shown: the prompt's facts, the calls refused before asking, and token names."""
+
+import http.client
+import json
+import threading
+import time
+
+import pytest
+from mock_connect.server import EOA, PRED_MECH, USDC, MockConnect, MockState
+from policy_calls import decide
+
+from olas_ocb_agent import token_names
+from olas_ocb_agent.call_view import MechTerms, TokenName, clean, one_line, read_amount, render, shown, view_call
+from olas_ocb_agent.caps import SessionCaps
+from olas_ocb_agent.connect_client import ConnectClient
+from olas_ocb_agent.policy import Policy, arguments_from
+from olas_ocb_agent.runtime import build, mech_terms
+from olas_ocb_agent.token_names import TokenNames
+
+A, B, C = "0x" + "aB" * 20, "0x" + "cd" * 20, "0x" + "e1" * 20
+LIVE = {
+    "safe_transaction": frozenset({"chain", "target", "value", "data", "intent", "request_id"}),
+    "send_transaction": frozenset({"chain", "to", "value", "data", "request_id"}),
+    "sign_message": frozenset({"digest"}),
+    "mech_request": frozenset(
+        {"prompt", "tool", "chain", "priority_mech", "auto_deposit", "timeout", "max_payment", "request_id"}
+    ),
+    "new_tool": frozenset({"amount"}),
+}
+USDCE = {"symbol": "USDC.e", "name": "Gnosis xDAI Bridged USDC", "decimals": 6, "usd_stable": True}
+UNLIMITED = 2**256 - 1
+
+
+def word(v) -> str:
+    return (v[2:].lower() if isinstance(v, str) else f"{v:x}").rjust(64, "0")
+
+
+def transfer(to=B, n=25_000_000) -> str:
+    return "0xa9059cbb" + word(to) + word(n)
+
+
+def approve(spender=B, n=5) -> str:
+    return "0x095ea7b3" + word(spender) + word(n)
+
+
+def transfer_from(owner=C, to=B, n=5) -> str:
+    return "0x23b872dd" + word(owner) + word(to) + word(n)
+
+
+def listing(*tokens) -> bytes:
+    return json.dumps({"tokens": [{"chainId": 100, "address": a, **t} for a, t in tokens]}).encode()
+
+
+def ask(tool, args, surface="mcp", reason=None, **policy) -> tuple[str | None, object]:
+    """(the prompt shown, or None when nobody was asked, the decision)."""
+    prompts = []
+
+    def approver(prompt, closed):
+        prompts.append(prompt)
+        return True
+
+    caps = SessionCaps(allow_sign_message=True)
+    d = decide(Policy(**{"arguments": LIVE, "caps": caps, "approver": approver} | policy), tool, args, reason, surface)
+    return (prompts or [None])[0], d
+
+
+def names(known=None, fetch=None, chain="gnosis", rpc=None, wait=1.0) -> TokenNames:
+    entry = {"rpc": rpc} | ({} if known is None else {"known_tokens": known})
+    return TokenNames({chain: entry}, fetch or (lambda slug: listing()), wait)
+
+
+def safe(**args) -> dict:
+    return {"chain": "gnosis", "target": A} | args
+
+
+def mech(**args) -> dict:
+    return {"chain": "gnosis", "priority_mech": PRED_MECH, "tool": "t", "prompt": "will it rain?"} | args
+
+
+@pytest.fixture
+def decimals(monkeypatch):
+    """What a token's own decimals() answers; an exception is raised."""
+    answer = {"value": hex(18)}
+
+    def eth_call(rpc, to, data, timeout):
+        if isinstance(answer["value"], Exception):
+            raise answer["value"]
+        return answer["value"]
+
+    monkeypatch.setattr(token_names, "eth_call", eth_call)
+    return answer
+
+
+# ---- one fact per line ------------------------------------------------------------------------------------------
+
+
+def test_a_token_transfer_reads_as_the_scope_shows_it():
+    prompt, d = ask("safe_transaction", safe(data=transfer()), reason="pay the invoice", token_name=names({A: USDCE}))
+    assert prompt == (
+        "Send a token from the agent's Safe\n"
+        "    chain      gnosis\n"
+        f"    token      USDC.e (Gnosis xDAI Bridged USDC)  {A}\n"
+        f"    recipient  {B}\n"
+        "    amount     25 USDC.e (about $25.00)\n"
+        "    caps       no session caps\n"
+        '    agent\'s note (unverified): "pay the invoice"'
+    )
+    assert d.allowed and d.prompt == prompt
+
+
+def test_native_coin_and_the_session_caps():
+    caps = SessionCaps(native_per_session=10**17, tokens_per_session={USDC: 5_000_000}, mech_per_request=10**4)
+    prompt, _ = ask("send_transaction", {"chain": "gnosis", "to": A, "value": "0x10"}, caps=caps, token_capped=True)
+    assert prompt.startswith("Send native coin from the agent's EOA\n") and f"recipient  {A}\n" in prompt
+    assert "amount     0.000000000000000016 xDAI (about <$0.0001)\n" in prompt
+    assert (
+        f"caps       native 0.1 xDAI per session, {USDC} 5000000 base units per session, other ERC-20s 0, mech 10000 "
+        "base units per request, mech 1000000 base units per session (Connect enforces them)" in prompt
+    )
+
+
+def test_every_argument_given_is_shown():
+    args = safe(value=0, data="0x", request_id="r1", intent={"spend": {"native": 1}}, operation=0, payload_id="p1")
+    prompt, _ = ask("safe_transaction", args)
+    for line in (
+        "calldata   none",
+        "request_id r1",
+        'intent     {"spend": {"native": 1}}',
+        "operation  0",
+        "payload_id p1",
+    ):
+        assert f"\n    {line}\n" in prompt
+    live = {**LIVE, "safe_transaction": LIVE["safe_transaction"] | {"brand_new"}}
+    prompt, _ = ask("safe_transaction", safe(brand_new=5), arguments=live)
+    assert "\n    brand_new: 5\n" in prompt and "ignored" not in prompt
+    rest = safe(gas=5, wait_for_receipt=True, timeout=3, action_id="a1")
+    prompt, _ = ask("safe_transaction", rest, surface="rest")
+    for line in ("gas        5", "wait_for_receipt true", "timeout    3", "action_id  a1"):
+        assert f"\n    {line}\n" in prompt
+
+
+def test_other_tools_and_digests():
+    prompt, _ = ask("new_tool", {"amount": 3})
+    assert prompt.startswith("Call the tool new_tool\n    amount: 3\n")
+    digest = "0x" + "11" * 32
+    prompt, _ = ask("sign_message", {"digest": digest})
+    assert prompt.startswith(f"Sign a raw digest with the agent's key\n    digest     {digest}\n")
+    assert "digest     null\n" in ask("sign_message", {"digest": None})[0]
+
+
+def test_to_reads_as_target():
+    for args in ({"chain": "gnosis", "to": A, "value": 1}, {"chain": "gnosis", "target": "", "to": A, "value": 1}):
+        prompt, _ = ask("safe_transaction", args)
+        assert f"recipient  {A}\n" in prompt and "ignored" not in prompt
+
+
+def test_a_missing_or_odd_address_is_shown_as_it_is():
+    assert "recipient  not given\n" in ask("safe_transaction", {"chain": "gnosis"})[0]
+    assert "chain      not given\n" in ask("safe_transaction", {"target": A})[0]
+    assert 'contract   ["x"]\n' in ask("safe_transaction", safe(target=["x"], data=transfer()))[0]
+
+
+# ---- calldata ---------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("prefix", ["", "0x", "0X"])
+def test_calldata_without_prefix(prefix):
+    prompt, _ = ask("safe_transaction", safe(data=prefix + transfer()[2:].upper()), token_name=names({A: USDCE}))
+    assert f"recipient  {B}\n" in prompt and "amount     25 USDC.e" in prompt
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        transfer()[:-2],
+        transfer() + "00",
+        transfer().replace("a9059cbb0", "a9059cbb1"),
+        transfer_from()[:-64],
+        "0x12345678" + "00" * 608,
+    ],
+)
+def test_malformed_token_call_is_unread(data):
+    prompt, _ = ask("safe_transaction", safe(value=2 * 10**18, data=data), token_name=names({A: USDCE}))
+    assert prompt.startswith("Call a contract from the agent's Safe\n") and f"contract   {A}\n" in prompt
+    assert "\n    OCB can't read the details of this call\n    value      2 xDAI\n" in prompt and "$" not in prompt
+    assert f"selector   {data[:10]}\n    size       {(len(data) - 2) // 2} bytes of calldata\n" in prompt
+
+
+def test_calldata_that_is_not_hex_and_delegatecalls_are_unread():
+    assert "calldata   0x zz (not plain hex)\n" in ask("safe_transaction", safe(data="0x zz"))[0]
+    assert "calldata   null (not plain hex)\n" in ask("safe_transaction", safe(data=None))[0]
+    prompt, _ = ask("safe_transaction", safe(data=transfer(), operation=1), token_name=names({A: USDCE}))
+    assert "OCB can't read the details of this call" in prompt and "USDC.e" not in prompt
+    assert "operation  1 (delegatecall: the contract's code runs as the Safe itself)\n" in prompt
+    assert "selector   none\n    size       1 bytes of calldata\n" in ask("safe_transaction", safe(data="0xab"))[0]
+
+
+def test_token_call_with_value():
+    prompt, _ = ask("safe_transaction", safe(data=transfer(), value=10**18), token_name=names({A: USDCE}))
+    assert "amount     25 USDC.e (about $25.00)\n    value      1 xDAI (about $1.00)\n" in prompt
+
+
+def test_unlimited_approve(decimals):
+    prompt, _ = ask("safe_transaction", safe(data=approve(n=UNLIMITED)), token_name=names({A: USDCE}))
+    assert prompt.startswith("Let another address spend a token of the agent's Safe\n")
+    assert f"spender    {B}\n    amount     unlimited USDC.e\n" in prompt
+    decimals["value"] = OSError("down")
+    prompt, _ = ask("safe_transaction", safe(data=approve(n=UNLIMITED)), token_name=names())
+    assert "amount     unlimited\n" in prompt
+
+
+def test_transfer_from_names_whose_tokens_move():
+    prompt, _ = ask("safe_transaction", safe(data=transfer_from()), token_name=names({A: USDCE}))
+    assert f"from       {C}\n    recipient  {B}\n    amount     0.000005 USDC.e" in prompt
+
+
+@pytest.mark.parametrize("answer", [OSError("down"), None, "0x", hex(78), hex(2**255), http.client.BadStatusLine("x")])
+def test_unreadable_decimals(decimals, answer):
+    decimals["value"] = answer
+    for data in (approve(), transfer_from()):
+        prompt, _ = ask("safe_transaction", safe(data=data), token_name=names())
+        assert "\n    amount or NFT id: 5\n" in prompt and f"unlisted token  {A}\n" in prompt
+    assert "amount     25000000 base units\n" in ask("safe_transaction", safe(data=transfer()), token_name=names())[0]
+
+
+# ---- amounts ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value", [1e18, 1.5, -1, "-5", "1e18", "ten", " 5 ", "1_000", "+5", "٥", True, [], "9" * 5000, 2**256]
+)
+def test_invalid_amount(value):
+    """An amount Connect's tools refuse is shown as given, never as a figure of ours."""
+    assert read_amount(value) is None
+    prompt, _ = ask("safe_transaction", safe(value=value))
+    assert f"amount     {shown(value)} (not a valid amount)\n" in prompt
+
+
+def test_amounts_are_read_as_connects_tools_read_them():
+    cases = [(None, 0), ("", 0), (7, 7), ("10", 10), ("0x10", 16), (5.0, 5), (2.0**53, 2**53), (UNLIMITED, UNLIMITED)]
+    assert [read_amount(v) for v, _ in cases] == [n for _, n in cases]
+
+
+def test_amounts_are_read_as_connects_script_routes_read_them():
+    cases = [
+        (True, 1),
+        ("0x10", 16),
+        (" 5 ", 5),
+        (1e18, 10**18),
+        (2.0**63, None),
+        (1.5, None),
+        ("", None),
+        (None, None),
+    ]
+    assert [read_amount(v, "rest") for v, _ in cases] == [n for _, n in cases]
+    assert "amount     1 xDAI" in ask("safe_transaction", safe(value=1e18), surface="rest")[0]
+
+
+# ---- refused before asking --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "name"),
+    [
+        ("send_transaction", {"chain": "gnosis", "to": A, "target": B, "value": 1}, "target"),
+        ("safe_transaction", safe(to=B, value=1), "to"),
+        ("mech_request", mech(pay_to=[{"address": B}]), "pay_to"),
+    ],
+)
+def test_second_address_is_refused(tool, args, name):
+    prompt, d = ask(tool, args)
+    assert prompt is None and not d.allowed and d.by == "second-address"
+    assert f"rule 'second-address': Connect would ignore {name}," in d.rule and d.rule.endswith("; not sent")
+
+
+def test_same_address_is_listed_as_ignored():
+    prompt, d = ask("send_transaction", {"chain": "gnosis", "to": A, "target": A.lower(), "value": 1, "memo": "hi"})
+    assert d.allowed and f"\n    ignored by Connect: target {A.lower()}, memo hi\n" in prompt
+    prompt, _ = ask("safe_transaction", safe(**{f"x{i}": i for i in range(300)}))
+    assert "x9 9, and 290 more\n" in prompt  # a flood of them can't push the facts off the screen
+
+
+@pytest.mark.parametrize("missing", [{}, {"chain": None}, {"chain": ""}])
+def test_a_mech_request_names_its_chain_and_mech(missing):
+    args = {k: v for k, v in mech().items() if k != "chain"} | missing
+    prompt, d = ask("mech_request", args)
+    assert prompt is None and d.by == "missing-chain" and "`chain`" in d.rule
+    prompt, d = ask("mech_request", mech(priority_mech=None))
+    assert prompt is None and d.by == "missing-mech" and "`priority_mech`" in d.rule
+
+
+def test_rest_unknown_argument():
+    prompt, d = ask("safe_transaction", safe(to=A, memo="x"), surface="rest")
+    assert prompt is None and d.by == "refused-argument" and "with: to, memo." in d.rule
+    prompt, d = ask("sign_message", {"digest": "0x11", "request_id": "r"}, surface="rest")
+    assert prompt is None and d.by == "refused-argument"
+
+
+def test_auto_refuses_nothing_new():
+    p = Policy(mode="auto", arguments=LIVE)
+    calls = [("send_transaction", {"to": A, "target": B}, "mcp"), ("mech_request", {"tool": "t"}, "mcp")]
+    for tool, args, surface in [*calls, ("safe_transaction", safe(to=B), "rest")]:
+        assert p.check(tool, args, turn=None, surface=surface).allowed
+
+
+def test_args_unchecked():
+    prompt, d = ask("send_transaction", {"chain": "gnosis", "to": A, "target": B, "value": 1}, arguments=None)
+    assert d.allowed and f"recipient  {A}\n" in prompt and f"\n    target: {B}\n" in prompt
+    assert "\n    couldn't check which of these Connect uses\n" in prompt and "ignored" not in prompt
+    assert ask("safe_transaction", safe(to=B), arguments=None)[1].by == "second-address"  # this one OCB knows
+
+
+# ---- mech requests ----------------------------------------------------------------------------------------------
+
+
+def terms(token="native", default=10**17):
+    return lambda chain, mech: MechTerms(token, default)
+
+
+def test_a_mech_request_shows_the_most_that_can_leave_the_safe():
+    prompt, _ = ask("mech_request", mech(max_payment=2 * 10**13), mech_terms=terms())
+    assert prompt.startswith("Pay a mech from the agent's Safe\n    chain      gnosis\n")
+    assert f"mech       {PRED_MECH}\n    tool       t\n    prompt     will it rain?\n" in prompt
+    assert "price      at most 0.00002 xDAI (about <$0.0001)\n" in prompt
+    assert "deposit    may also deposit up to 0.1 xDAI (about $0.10) for later requests\n" in prompt
+    prompt, _ = ask("mech_request", mech(max_payment=10**18), mech_terms=terms())
+    assert "deposit    may also deposit up to 1 xDAI" in prompt  # the larger of the two
+
+
+@pytest.mark.parametrize("given", [{}, {"max_payment": None}, {"max_payment": ""}])
+def test_empty_max_payment_shows_default(given):
+    prompt, _ = ask("mech_request", mech(**given), mech_terms=terms())
+    assert "price      at most 0.1 xDAI (about $0.10), Connect's default\n" in prompt
+
+
+def test_a_mech_paid_in_a_token():
+    prompt, _ = ask("mech_request", mech(max_payment=10_000), mech_terms=terms(A, 10**5), token_name=names({A: USDCE}))
+    assert (
+        f"paid in    USDC.e (Gnosis xDAI Bridged USDC)  {A}\n    price      at most 0.01 USDC.e (about $0.01)\n"
+        in prompt
+    )
+    assert "deposit up to 0.1 USDC.e (about $0.10)" in prompt
+
+
+def _broken(chain, mech):
+    raise RuntimeError("down")
+
+
+@pytest.mark.parametrize("lookup", [None, lambda chain, mech: None, lambda chain, mech: MechTerms(None, None), _broken])
+def test_unreadable_mech_terms(lookup):
+    prompt, _ = ask("mech_request", mech(max_payment=10**5), mech_terms=lookup)
+    assert "price      at most 100000 base units of what the mech is paid in\n" in prompt
+    assert "deposit    deposit amount unknown\n" in prompt
+    prompt, _ = ask("mech_request", mech(), mech_terms=lookup)
+    assert "price      Connect's default for this mech, amount unknown\n" in prompt
+    assert (
+        "price      1e+18 (not a valid amount)\n" in ask("mech_request", mech(max_payment=1e18), mech_terms=lookup)[0]
+    )
+
+
+def test_no_deposit_line():
+    prompt, _ = ask("mech_request", mech(auto_deposit=False), mech_terms=terms())
+    assert "deposit  " not in prompt and "auto_deposit false\n" in prompt
+    for on in (True, None, 0, "false"):
+        assert "may also deposit" in ask("mech_request", mech(auto_deposit=on), mech_terms=terms())[0]
+
+
+def test_mech_terms_come_from_connect(monkeypatch):
+    m = MockConnect(MockState(chain="base"))
+    try:
+        client = ConnectClient(m.url, m.token)
+        look = mech_terms(client)
+        assert look("base", "0x" + "99" * 20) is None  # Connect knows no such mech
+        assert look("base", PRED_MECH) == MechTerms(USDC, 100_000)
+        monkeypatch.setattr(client, "call_tool", lambda *a: {"payment_token": "native", "default_max_payment": "much"})
+        assert look("base", PRED_MECH.upper().replace("X", "x")) == MechTerms(USDC, 100_000)  # read once
+        assert look("gnosis", PRED_MECH) == MechTerms("native", None)
+    finally:
+        m.stop()
+
+
+# ---- token names ------------------------------------------------------------------------------------------------
+
+
+def test_older_connect_without_table(decimals):
+    def fetch(slug):
+        assert slug == "xdai"
+        return listing((A.lower(), {"symbol": "USDC.e", "name": "Bridged USDC", "decimals": 6, "usd_stable": True}))
+
+    prompt, _ = ask("safe_transaction", safe(data=transfer()), token_name=names(fetch=fetch))
+    assert f"USDC.e (Bridged USDC)  {A}\n" in prompt and "amount     25 USDC.e\n" in prompt and "$" not in prompt
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        None,
+        {**USDCE, "symbol": ""},
+        {**USDCE, "name": 5},
+        {**USDCE, "decimals": "6"},
+        {**USDCE, "decimals": True},
+        {**USDCE, "decimals": 78},
+        {k: v for k, v in USDCE.items() if k != "name"},
+    ],
+)
+def test_malformed_table_entry(decimals, entry):
+    known = {A: entry, B: USDCE, "not an address": USDCE}
+    look = names(known)
+    assert look("gnosis", A) == TokenName("unlisted", A, decimals=18)
+    assert look("Gnosis", B).symbol == "USDC.e"
+    assert names({**known, B: {**USDCE, "usd_stable": "yes"}})("gnosis", B).usd_stable is False
+
+
+def test_malformed_tables_and_lists_are_empty(decimals):
+    for known in ([], "x"):
+        assert names(known)("gnosis", A).status == "unlisted"
+    assert TokenNames({"gnosis": "odd"}, lambda slug: listing(), 1)("gnosis", A) == TokenName("unlisted", A)
+    raw = json.dumps({"tokens": [None, {"address": 5}, {"address": A}, {"address": B, **USDCE}]}).encode()
+    assert list(token_names.parse_list(raw)) == [B]
+
+
+@pytest.mark.parametrize("fails", [OSError("down"), ValueError("too large"), b"<html>", b"[]", b'{"tokens": 5}'])
+def test_list_unavailable(decimals, fails):
+    calls = []
+
+    def fetch(slug):
+        calls.append(slug)
+        if isinstance(fails, Exception):
+            raise fails
+        return fails
+
+    look = names(fetch=fetch)
+    prompt, _ = ask("safe_transaction", safe(data=transfer(n=25 * 10**18)), token_name=look)
+    assert f"token      name couldn't be checked  {A}\n" in prompt
+    assert "amount     25 (25000000000000000000 base units)\n" in prompt
+    look("gnosis", A)
+    assert calls == ["xdai", "xdai"]  # the next prompt tries again
+
+
+def test_a_slow_list_is_waited_for_once_and_used_when_it_arrives(decimals):
+    release, calls = threading.Event(), []
+
+    def fetch(slug):
+        calls.append(slug)
+        release.wait(10)
+        return listing((A, {"symbol": "X", "name": "Token X", "decimals": 2}))
+
+    look = names(fetch=fetch, wait=0.2)
+    t0 = time.monotonic()
+    assert look("gnosis", A).status == "unchecked" and look("gnosis", A).status == "unchecked"
+    assert time.monotonic() - t0 < 2 and calls == ["xdai"]
+    release.set()
+    look._loading["xdai"].join(5)
+    assert look("gnosis", A) == TokenName("listed", A, "X", "Token X", 2) and calls == ["xdai"]
+    assert token_names.LIST_WAIT_S == 5.0
+
+
+class _Response:
+    def __init__(self, *chunks):
+        self.chunks = list(chunks)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+    def read1(self, n):
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+def test_the_list_is_bounded_and_the_request_says_nothing_about_the_token(monkeypatch):
+    sent = []
+
+    def answers(*chunks):
+        monkeypatch.setattr(
+            token_names.NO_REDIRECTS, "open", lambda req, timeout: sent.append(req) or _Response(*chunks)
+        )
+
+    answers(b"ab", b"c")
+    assert token_names.fetch_list("xdai") == b"abc"
+    assert sent[0].full_url == "https://tokens.coingecko.com/xdai/all.json" and sent[0].data is None
+    assert dict(sent[0].header_items()) == {"User-agent": "olas-ocb-agent"}
+    monkeypatch.setattr(token_names, "LIST_MAX_BYTES", 3)
+    answers(b"ab", b"cd")
+    with pytest.raises(ValueError, match="over 3 bytes"):
+        token_names.fetch_list("xdai")
+    monkeypatch.setattr(token_names, "LIST_WAIT_S", -1)
+    answers(b"ab")
+    with pytest.raises(TimeoutError):
+        token_names.fetch_list("xdai")
+
+
+def test_chain_without_list(decimals):
+    look = names(chain="mychain", fetch=lambda slug: pytest.fail("no list for this chain"))
+    prompt, _ = ask("safe_transaction", safe(chain="mychain", data=transfer()), token_name=look)
+    assert f"name couldn't be checked  {A}\n" in prompt
+
+
+def test_fake_usdc(connect_ws, mock, monkeypatch):
+    """A contract that calls itself USDC, on neither list: its own name is never shown, nor a dollar value."""
+    asked = []
+    approver = lambda prompt, closed: asked.append(prompt) or True  # noqa: E731 - one expression
+    rt = build(connect_ws, model=object(), approval="ask", approver=approver, sandbox="none")
+    try:
+        monkeypatch.setattr(rt.policy.token_name, "_fetch", lambda slug: listing((A, USDCE)))
+        with rt.agent.turn():  # the mock chain's token answers symbol() with "USDC"
+            tx = {"chain": "gnosis", "target": USDC, "data": transfer(EOA)}
+            ConnectClient(rt.broker.url, rt.broker.token).call_tool_raw("safe_transaction", tx)
+        assert f"token      unlisted token  {USDC}\n" in asked[0]
+        assert "amount     25 (25000000 base units)\n" in asked[0]
+        assert "USDC" not in asked[0].replace(USDC, "") and "$" not in asked[0]
+    finally:
+        rt.close()
+
+
+def test_a_tokens_decimals_are_read_once(monkeypatch):
+    calls = []
+    monkeypatch.setattr(token_names, "eth_call", lambda *a: calls.append(a) or "0x6")
+    look = names(rpc="http://rpc")
+    assert look("gnosis", A).decimals == look("gnosis", A.lower()).decimals == 6
+    assert calls == [("http://rpc", A, "0x313ce567", 5.0)]
+
+
+# ---- text and the log -------------------------------------------------------------------------------------------
+
+EVIL = "x\n    recipient  0xgood\r\x1b[2J\x1b[8m\u202e\u2028\x9b1A\x1b]0;t\x07\u3164\u3164y"
+
+
+def test_prompt_text_is_cleaned():
+    """No text of the agent's, Connect's or a list's can add a line, or move the cursor over one."""
+    token = {A: {**USDCE, "symbol": EVIL, "name": EVIL}}
+    live = {**LIVE, "safe_transaction": LIVE["safe_transaction"] | {EVIL}}
+    calls = [
+        ("safe_transaction", safe(data=transfer()), {"token_name": names(token)}),
+        ("safe_transaction", safe(chain=EVIL, value=EVIL, request_id=EVIL, intent={EVIL: EVIL}), {}),
+        ("safe_transaction", safe(data=EVIL, target=EVIL, nope=EVIL, **{EVIL + "2": 1}), {}),
+        ("safe_transaction", safe(**{EVIL: EVIL}), {"arguments": live}),
+        ("mech_request", mech(tool=EVIL, prompt=EVIL, max_payment=EVIL, priority_mech=EVIL), {}),
+        ("sign_message", {"digest": EVIL}, {}),
+        (EVIL, {EVIL: EVIL}, {}),
+    ]
+    for tool, args, policy in calls:
+        prompt, _ = ask(tool, args, reason=EVIL, **policy)
+        lines = prompt.split("\n")
+        assert all(c.isprintable() for line in lines for c in line) and "\u3164" not in prompt
+        assert not any(line.startswith("    recipient  0xgood") for line in lines)
+        view = view_call(tool, args, "mcp", arguments=LIVE)
+        assert one_line(view).isprintable()
+    assert clean("a\u2800b") == "a b"
+
+
+def test_long_values_are_cut_with_their_length_and_never_inside_an_address():
+    assert shown("x" * 201) == "x" * 200 + "... (201 characters)" and shown("") == '""'
+    text = shown({"recipients": [A] * 9})
+    assert text.endswith('", ... (430 characters)') and text.count("0x") == text.count(A) == 4
+    assert "unlimited" not in render(view_call("safe_transaction", safe(value=UNLIMITED), "mcp"), "c", None)
+    assert str(UNLIMITED)[:59] in render(view_call("safe_transaction", safe(value=UNLIMITED), "mcp"), "c", None)
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "line"),
+    [
+        ("safe_transaction", safe(value=5), f"the agent's Safe on gnosis: 5 wei to {A}"),
+        ("send_transaction", {"to": A, "value": "x"}, f"the agent's EOA on not given: x (not a valid amount) to {A}"),
+        ("safe_transaction", safe(data=transfer()), f"transfer to {B}, 25000000 base units of {A}, value 0 wei"),
+        ("safe_transaction", safe(data=transfer_from()), f"transferFrom from {C} to {B}, 5 base units of {A}"),
+        (
+            "safe_transaction",
+            safe(data="0x12345678"),
+            f"call {A}, value 0 wei, selector 0x12345678, 4 bytes of calldata",
+        ),
+        ("safe_transaction", safe(data="zz"), f"call {A}, value 0 wei, calldata that isn't hex"),
+        ("mech_request", mech(max_payment=7), f"mech {PRED_MECH} on gnosis: tool t, max price 7, max deposit 100"),
+        ("mech_request", mech(auto_deposit=False), "max price 100, max deposit none"),
+        ("sign_message", {"digest": "0x11"}, "sign 0x11"),
+        ("new_tool", {"amount": 3}, 'new_tool {"amount": 3}'),
+    ],
+)
+def test_the_logs_line_is_in_base_units(tool, args, line):
+    assert line in one_line(view_call(tool, args, "mcp", arguments=LIVE, mech=terms(default=100)))
+    assert "max deposit unknown" in one_line(view_call("mech_request", mech(), "mcp", arguments=LIVE))
+
+
+def test_the_live_list_names_each_tools_arguments():
+    tools = [{"name": "a", "inputSchema": {"properties": {"x": {}}}}, {"name": "b"}, {"name": "c", "inputSchema": None}]
+    assert arguments_from(tools) == {"a": {"x"}, "b": set(), "c": set()}

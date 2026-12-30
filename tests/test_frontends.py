@@ -113,109 +113,6 @@ def test_pearl_cli_commands(connect_ws, mock, monkeypatch, capsys):
 # ---- the olas-ocb-agent REPL ------------------------------------------------------------------
 
 
-class _TTY:
-    """A terminal stdin whose lines are typed in advance; select sees it ready while lines remain."""
-
-    def __init__(self, *lines):
-        self.lines = list(lines)
-
-    def isatty(self):
-        return True
-
-    def readline(self):
-        return self.lines.pop(0) if self.lines else ""
-
-
-def _tty(monkeypatch, *lines):
-    stdin = _TTY(*lines)
-    monkeypatch.setattr(cli.os, "name", "posix")
-    monkeypatch.setattr(cli.sys, "stdin", stdin)
-    monkeypatch.setattr(cli.select, "select", lambda r, w, x, t: (r, [], []) if stdin.lines else ([], [], []))
-    return stdin
-
-
-def test_approver_answers(monkeypatch, capsys):
-    from olas_ocb_agent.policy import INPUT_CLOSED, UNANSWERED
-
-    _tty(monkeypatch, "yes\n", "n\n", "\n")
-    assert cli.approver("x") is True
-    assert cli.approver("x") is False and cli.approver("x") is False  # no, and a bare Enter: the user declined
-    _tty(monkeypatch)  # Ctrl-D at a real terminal: this call has no answer, but a later one can be asked
-    monkeypatch.setattr(cli.select, "select", lambda r, w, x, t: (r, [], []))
-    assert cli.approver("x") == INPUT_CLOSED
-    assert "end of input: refused, not declined" in capsys.readouterr().out
-    assert "Ctrl-D" in UNANSWERED[INPUT_CLOSED] and "nobody can approve" not in UNANSWERED[INPUT_CLOSED]
-
-
-def test_approver_without_a_terminal_says_nobody_can_answer(monkeypatch, capsys):
-    """stdin isn't a terminal (`-p ... < /dev/null`, a pipe): refused as 'no-approver' at once, never 'declined'."""
-    from olas_ocb_agent.policy import NO_APPROVER, UNANSWERED, Policy
-
-    monkeypatch.setattr(cli.sys, "stdin", __import__("io").StringIO("y\n"))
-    assert cli.approver("pay 1 wei") == NO_APPROVER
-    assert "stdin is not a terminal" in capsys.readouterr().out
-    d = Policy(mode="ask", approver=cli.approver).check("safe_transaction", {"chain": "gnosis", "value": 1})
-    assert not d.allowed and d.rule == UNANSWERED[NO_APPROVER] and "declined it" in d.rule and "nobody" in d.rule
-    assert "the user declined" not in d.rule
-
-
-def test_ctrl_c_at_an_approval_prompt_gives_stdin_back(monkeypatch, capsys):
-    """The prompt runs in the broker's thread; Ctrl-C reaches the main thread. cancel_prompt() makes the prompt
-    stop reading and returns only once it has, so the REPL's next line goes to the REPL, not to a dead prompt."""
-    import threading
-    import time
-
-    from olas_ocb_agent.policy import APPROVAL_CANCELLED
-
-    stdin = _tty(monkeypatch)  # nothing typed yet
-    out = []
-    t = threading.Thread(target=lambda: out.append(cli.approver("pay", timeout=30)))
-    t.start()
-    for _ in range(100):  # wait until the prompt is up
-        if cli._prompt_lock.locked():
-            break
-        time.sleep(0.01)
-    t0 = time.monotonic()
-    cli.cancel_prompt()
-    assert not cli._prompt_lock.locked() and time.monotonic() - t0 < 1  # it has stopped reading
-    t.join(1)
-    assert out == [APPROVAL_CANCELLED] and "[approval cancelled]" in capsys.readouterr().out
-    stdin.lines.append("first line\n")  # typed afterwards: still there for the REPL
-    assert stdin.readline() == "first line\n"
-    # a prompt the stopped turn opens after the Ctrl-C (its summary was still being built) is cancelled at once,
-    # without reading stdin, until the REPL starts the next turn
-    stdin.lines.append("y\n")
-    assert cli.approver("late", timeout=30) == APPROVAL_CANCELLED and stdin.lines == ["y\n"]
-    cli.new_turn()
-    assert cli.approver("next turn", timeout=30) is True
-    t0 = time.monotonic()
-    cli.cancel_prompt()  # with no prompt up, it returns at once
-    assert time.monotonic() - t0 < 1 and cli._cancel.is_set()
-    cli.new_turn()
-
-
-def test_the_repl_starts_each_turn_with_prompts_allowed(connect_ws, mock, monkeypatch):
-    """A Ctrl-C cancels the stopped turn's prompts, not the next turn's: the REPL clears the cancel before each send."""
-    seen = []
-    monkeypatch.setattr(
-        cli.build.__globals__["Agent"], "send", lambda self, text, ui=None: (seen.append(cli._cancel.is_set()), "ok")[1]
-    )
-    cli._cancel.set()
-    replies = iter(["hello", "/exit"])
-    monkeypatch.setattr("builtins.input", lambda *a: next(replies))
-    assert cli.main(["--dir", str(connect_ws), "--sandbox", "none", "--model", f"connect:chat@{LLM_MECH}"]) == 0
-    assert seen == [False]
-
-
-def test_approver_timeout_is_not_a_decline(monkeypatch, capsys):
-    from olas_ocb_agent.policy import APPROVAL_TIMEOUT, UNANSWERED
-
-    _tty(monkeypatch)
-    assert cli.approver("pay", timeout=0.2) == APPROVAL_TIMEOUT
-    assert "no answer in time: refused, not declined" in capsys.readouterr().out
-    assert "nobody answered" in UNANSWERED[APPROVAL_TIMEOUT] and "10 minutes" in UNANSWERED[APPROVAL_TIMEOUT]
-
-
 def test_console_ui_prints(capsys):
     ui = cli.console_ui()
     ui.on_token("t")
@@ -267,21 +164,6 @@ def test_cli_main_paths(connect_ws, mock, monkeypatch, capsys):
     assert "model: " in out and "[model] budget exhausted" in out and "[interrupted]" in out
     monkeypatch.setattr("builtins.input", lambda *a: (_ for _ in ()).throw(EOFError()))
     assert cli.main(args) == 0  # end of input ends the REPL
-
-
-def test_read_line_select_path(monkeypatch):
-    import io
-
-    class TTY(io.StringIO):
-        def isatty(self):
-            return True
-
-    monkeypatch.setattr(cli.os, "name", "posix")
-    monkeypatch.setattr(cli.sys, "stdin", TTY("yes\n"))
-    monkeypatch.setattr(cli.select, "select", lambda r, w, x, t: (r, [], []))
-    assert cli._read_line("> ", 1) == "yes\n"
-    monkeypatch.setattr(cli.select, "select", lambda r, w, x, t: ([], [], []))  # nothing typed in time
-    assert cli._read_line("> ", 0.3) is None
 
 
 def test_headless_model_error_exits_cleanly(connect_ws, mock, monkeypatch, capsys):

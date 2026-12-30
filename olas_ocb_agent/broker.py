@@ -19,14 +19,23 @@ import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from . import __version__
 from .caps import cap_rule, explain
 from .connect_client import ConnectClient, ConnectError, decode_tool_result
-from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, VALUE_TOOLS, Policy
+from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, TURN_ENDED, UNANSWERED, VALUE_TOOLS, Decision, Policy
 
 KILLED = "broker: the command that made this call was stopped (timed out) before it was sent; not sent"
+
+
+class Ticket(NamedTuple):
+    """What a call arrived under."""
+
+    epoch: int  # the kill epoch
+    command: int  # the shell command
+    turn: int | None  # the turn; None between turns
 
 
 def tx_hash_of(res) -> str | None:
@@ -150,39 +159,40 @@ class Broker:
                         self._send(400, {"detail": explain(str(e))})
 
             def do_POST(self):
+                ticket = broker.ticket()  # before anything the call can wait for, its own body included
                 with broker.counting():
                     try:
-                        self._post()
+                        self._post(ticket)
                     except Exception as e:  # noqa: BLE001 - a malformed body or a crash: a JSON-RPC error back
                         with contextlib.suppress(OSError):  # unless the client is gone
                             self._send(200, {"jsonrpc": "2.0", "id": None, "error": rpc_error(e)})
 
-            def _post(self):
+            def _post(self, ticket: Ticket):
                 if not self._authed():
                     return
                 path = urlsplit(self.path).path.rstrip("/")
                 body = self._body()
                 if path == "/mcp":
-                    return self._mcp(body)
+                    return self._mcp(body, ticket)
                 if path in REST_VALUE_ROUTES:
-                    tool, ticket = REST_VALUE_ROUTES[path], broker.ticket()
-                    d = broker.policy.check(tool, body)
+                    tool = REST_VALUE_ROUTES[path]
+                    d = broker.policy.check(tool, body, turn=ticket.turn, surface="rest")
                     if not d.allowed:
                         broker.refused(tool, body, d.rule)
                         return self._send(400, {"detail": d.rule})
                 else:  # reads are GET-only (/wallet); nothing else is forwarded
                     return self._send(404, {"detail": f"broker: route {path} not exposed"})
                 try:
-                    forwarded, res = broker._forward(
-                        ticket, tool, body, lambda: broker.upstream.rest("POST", path, body)
+                    unsent, res = broker._forward(
+                        ticket, d, tool, body, lambda: broker.upstream.rest("POST", path, body)
                     )
-                    if not forwarded:
-                        return self._send(400, {"detail": KILLED})
+                    if unsent:
+                        return self._send(400, {"detail": unsent})
                     self._send(200, res)
                 except ConnectError as e:
                     self._send(400, {"detail": broker.connect_refused(tool, body, str(e))})
 
-            def _mcp(self, msg: dict):
+            def _mcp(self, msg: dict, ticket: Ticket):
                 mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
                 sid = {"Mcp-Session-Id": "ocb-agent-broker"}
                 if mid is None:  # notification
@@ -211,23 +221,22 @@ class Broker:
                         return ok({"tools": tools})
                     if method == "tools/call":
                         name, args = params.get("name", ""), params.get("arguments") or {}
-                        ticket = broker.ticket()
                         meta = params.get("_meta")  # the agent's reason, for the approval prompt; never forwarded
                         reason = meta.get("reason") if isinstance(meta, dict) else None
-                        d = broker.policy.check(name, args, reason)
+                        d = broker.policy.check(name, args, reason, turn=ticket.turn, surface="mcp")
                         if not d.allowed:
                             broker.refused(name, args, d.rule)
                             return ok({"content": [{"type": "text", "text": d.rule}], "isError": True})
                         sent = broker.tagged(name, args)
                         try:
-                            forwarded, res = broker._forward(
-                                ticket, name, args, lambda: broker.upstream.call_tool_raw(name, sent)
+                            unsent, res = broker._forward(
+                                ticket, d, name, args, lambda: broker.upstream.call_tool_raw(name, sent)
                             )
                         except ConnectError as e:
                             text = broker.connect_refused(name, args, str(e))
                             return ok({"content": [{"type": "text", "text": text}], "isError": True})
-                        if not forwarded:  # killed since it arrived: nothing was sent
-                            return ok({"content": [{"type": "text", "text": KILLED}], "isError": True})
+                        if unsent:  # killed, or its turn ended, since it was allowed
+                            return ok({"content": [{"type": "text", "text": unsent}], "isError": True})
                         if isinstance(res, dict) and res.get("isError"):
                             text = decode_tool_result(res)
                             told = broker.connect_refused(name, args, text) if isinstance(text, str) else text
@@ -293,26 +302,30 @@ class Broker:
                 if self.in_flight == 0:
                     self._held += time.monotonic() - self._busy_since
 
-    def ticket(self) -> tuple[int, int]:
-        """Taken when a call arrives: the kill epoch and the shell command it came under."""
+    def ticket(self) -> Ticket:
+        """Taken when a call arrives."""
+        turn = self.policy.current_turn()
         with self._count_lock:
-            return self.epoch, self._command
+            return Ticket(self.epoch, self._command, turn)
 
-    def _forward(self, ticket: tuple[int, int], name: str, args: dict, call) -> tuple[bool, object]:
-        """Send a value call upstream (MCP or REST): (True, call()) under the upstream lock, or (False, None) if the
-        command that made it was killed since it arrived. The kill is checked here, right before the send: the call
-        may have waited on an approval or a slow call ahead of it. While the call is being sent, a kill reports it
-        (command_killed); once sent, a value call Connect didn't refuse (or whose outcome is unknown) is kept for the
-        kill note of the command it arrived under."""
-        epoch, command = ticket
+    def _forward(self, ticket: Ticket, d: Decision, name: str, args: dict, call) -> tuple[str | None, object]:
+        """Send a value call upstream (MCP or REST): (None, call()) under the upstream lock, or (why it wasn't sent,
+        None) if the command that made it was killed since it arrived, or the turn the user approved it in is over.
+        Both are checked here, right before the send: the call may have waited on an approval or a slow call ahead of
+        it. The policy is told of a value call that was sent, or may have been. While the call is being sent, a kill
+        reports it (command_killed); once sent, a value call Connect didn't refuse (or whose outcome is unknown) is
+        kept for the kill note of the command it arrived under."""
+        epoch, command, turn = ticket
         rid = args.get("request_id") if isinstance(args, dict) else None
         with self._lock:
+            if d.by == "user" and self.policy.closed(turn):
+                return UNANSWERED[TURN_ENDED], None
             with self._count_lock:
                 killed = self.epoch != epoch
                 if not killed:
                     self._sending = (name, rid, command)
             if killed:
-                return False, None
+                return KILLED, None
             res, ok, lost, tx = None, False, False, None
             try:
                 res = call()
@@ -327,6 +340,8 @@ class Broker:
                 tx = hash_in(str(e)) if lost else None
                 raise
             finally:
+                if ok or lost:
+                    self.policy.sent(name, args)
                 self._after_send()  # a test's hook: between the answer and the bookkeeping below
                 with self._count_lock:  # one step: the call is never in neither place for a kill to miss
                     self._sending = None
@@ -335,7 +350,7 @@ class Broker:
                     self.value_sends += ok or lost
                     if (ok or lost) and self._command == command:
                         self._sent.append((name, rid, tx, ok))
-            return True, res
+            return None, res
 
     def _after_send(self) -> None:
         """Nothing; tests replace it to land a kill between Connect's answer and the bookkeeping."""

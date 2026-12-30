@@ -5,12 +5,10 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
-import json
 import math
 import os
 import sys
 import time
-import urllib.request
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -19,15 +17,17 @@ from pathlib import Path, PurePath
 from . import __version__
 from .agent import Agent, AgentConfig, Session, TimingLog, append_nofollow, count_turns
 from .broker import Broker
+from .call_view import MechTerms
 from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
 from .model import ConnectModel, LitellmModel, ModelError, import_litellm, probe_connect
 from .pearl_cli import PAYLOADS_ENV
-from .policy import CALL_DEADLINE_S, Policy, read_only_from
+from .policy import CALL_DEADLINE_S, Policy, arguments_from, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
 from .shell import PersistentShell
+from .token_names import TokenNames, eth_call
 from .workspace import Workspace, build_system_prompt
 
 
@@ -279,7 +279,7 @@ def build(
                 why = f" (Connect's GET /wallet failed: {type(e).__name__}: {e})"  # for the errors that need it
             policy.caps = policy.caps.resolved(chains, policy.native_prices)
             policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
-            policy.token_lookup = token_lookup(chains)  # the approval prompt's ERC-20 amounts
+            policy.token_name, policy.mech_terms = TokenNames(chains), mech_terms(setup)
             if model == "connect:chat":  # no address: the safe chain's chat mech
                 if policy.default_chain not in CHAT_MECHS:
                     raise ValueError(
@@ -288,7 +288,8 @@ def build(
                 model = f"connect:chat@{CHAT_MECHS[policy.default_chain]}"
             # a resumed model spend in another unit stops the start before the mint
             check_spend_unit(saved, spend_unit(kind))
-            policy.read_only = read_only_tools(setup)
+            if (tools := tool_list(setup)) is not None:
+                policy.read_only, policy.arguments = read_only_from(tools), arguments_from(tools)
             if kind == "connect":  # Connect's boot id, and a Connect without the chat endpoint stops the start here
                 try:
                     boot = probe_connect(setup.base_url, root)
@@ -335,7 +336,7 @@ def build(
         )
         # a connect: model bills in USD; a payment Connect doesn't bill is priced through the mech's payment asset
         m = make_model(model, upstream, model_budget, connect_pricer(policy), boot)
-        ledger = SpendLedger(policy, m)
+        ledger = SpendLedger(m)
         if path is not None:
             agent = Agent.resume(Session(path), m, shell, system, config, ledger=ledger)
         else:
@@ -362,8 +363,8 @@ def build(
                 file=sys.stderr,
             )
         raise
-    policy.on_record = agent._save_state  # a call the broker approved is saved at once
-    policy.on_decision = agent.log_approval  # and every decision on a call, in the session log
+    policy.on_decision = agent.log_approval  # every decision on a call, in the session log
+    agent.turn = policy.turn
     if launch_session_id is not None or log_dir is not None:
         agent.launch_session_id = launch_session_id
         if broker is not None:
@@ -436,30 +437,27 @@ def list_sessions(root: Path, sessions_dir: Path | None = None) -> list[dict]:
 
 
 class SpendLedger:
-    """What the session spent and approved outside the agent (the model budget, the approved calls), saved in the
-    session's JSONL so `--resume` continues them. The session caps are Connect's, on the session token: a new
-    process mints a new token, whose caps start over."""
+    """What the session spent outside the agent (the model budget), saved in the session's JSONL so `--resume`
+    continues it. Approvals aren't saved, and those an older version saved are ignored: a resumed session asks again.
+    The session caps are Connect's, on the session token: a new process mints a new token, whose caps start over."""
 
     MODEL = ("spent",)
 
     CARRIED = ("model_spent", "model_unit", "model_usd")  # kept through a model that counts no spend of its own
 
-    def __init__(self, policy: Policy, model):
-        self.policy, self.model = policy, model
+    def __init__(self, model):
+        self.model = model
         self.carried: dict = {}
 
     def snapshot(self) -> dict:
-        # the approved (request_id, arguments hash) pairs, so a retry after --resume isn't asked about again
-        out = {"approved": sorted(map(list, self.policy.approved.copy()))}  # copy: the broker thread may add one
         if not hasattr(self.model, "spent"):  # a litellm: model: an earlier model's spend, kept for a later resume
-            return out | self.carried
-        out.update({f"model_{k}": getattr(self.model, k) for k in self.MODEL})
+            return dict(self.carried)
+        out = {f"model_{k}": getattr(self.model, k) for k in self.MODEL}
         # its unit (Connect bills in USD), so --resume never reads a spend in another unit as USD
         out["model_unit"], out["model_usd"] = USD, self.model.spent
         return out
 
     def restore(self, state: dict) -> None:
-        self.policy.approved = {tuple(x) for x in state.get("approved") or []}
         if not hasattr(self.model, "spent"):
             self.carried = {k: state[k] for k in self.CARRIED if k in state}
         for k in self.MODEL:
@@ -488,12 +486,13 @@ def spend_unit(kind: str) -> str | None:
     return USD if kind == "connect" else None
 
 
-def read_only_tools(setup: ConnectClient, sleep=time.sleep) -> set:
-    """The tools Connect flags read-only (MCP readOnlyHint). Tried twice; if Connect's tool list still fails, none
-    is (fail closed: every call needs approval, or is refused without a user), and stderr says why."""
+def tool_list(setup: ConnectClient, sleep=time.sleep) -> list[dict] | None:
+    """Connect's tools, with their read-only flags and arguments. Tried twice; None if the list still fails: no tool
+    then counts as read-only (fail closed: every call needs approval, or is refused without a user), and stderr says
+    why."""
     for attempt in range(2):
         try:
-            return read_only_from(setup.list_tools())
+            return setup.list_tools()
         except Exception as e:  # noqa: BLE001 - any failure: fail closed, and say so
             if attempt:
                 print(
@@ -503,7 +502,7 @@ def read_only_tools(setup: ConnectClient, sleep=time.sleep) -> set:
                 )
             else:
                 sleep(1.0)
-    return set()
+    return None
 
 
 def check_spend_unit(state: dict, unit: str | None) -> None:
@@ -519,8 +518,29 @@ def check_spend_unit(state: dict, unit: str | None) -> None:
         )
 
 
+def mech_terms(upstream: ConnectClient):
+    """(chain, mech) -> its MechTerms, from Connect's `mech_tools`; None when they can't be read (asked again next
+    time)."""
+    cache: dict = {}
+
+    def lookup(chain: str, mech: str) -> MechTerms | None:
+        key = (chain, mech.lower())
+        if key not in cache:
+            try:
+                info = upstream.call_tool("mech_tools", {"chain": chain, "priority_mech": mech})
+            except ConnectError:
+                return None
+            token, default = info.get("payment_token"), info.get("default_max_payment")
+            valid = isinstance(default, int) and not isinstance(default, bool) and default >= 0
+            cache[key] = MechTerms(token, default if valid else None)
+        return cache[key]
+
+    return lookup
+
+
 def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict):
-    """(chain, mech) -> (decimals, USD price) of the mech's payment asset, read through Connect and the chain.
+    """(chain, mech) -> (decimals, USD price) of the mech's payment asset, read through Connect and the chain: prices
+    a connect: model's payments, never the approval prompt's amounts.
 
     `payment_token` comes from Connect's `mech_tools`; a token's decimals and symbol are read on-chain via
     the chain's RPC from Connect's /wallet. Stablecoins (by symbol) count at $1; anything else is unknown.
@@ -560,8 +580,8 @@ def token_lookup(chains: dict):
         if not rpc:
             return None
         try:
-            decimals = int(_eth_call(rpc, token, "0x313ce567"), 16)  # decimals()
-            symbol = _decode_symbol(_eth_call(rpc, token, "0x95d89b41"))  # symbol()
+            decimals = int(eth_call(rpc, token, "0x313ce567", 20), 16)  # decimals()
+            symbol = _decode_symbol(eth_call(rpc, token, "0x95d89b41", 20))  # symbol()
         except (OSError, ValueError, KeyError, TypeError):  # TypeError: an RPC that answered {"result": null}
             return None
         return decimals, symbol, (1.0 if symbol.upper() in STABLE_SYMBOLS else None)
@@ -573,14 +593,6 @@ def token_lookup(chains: dict):
         return cache.get(key)
 
     return lookup
-
-
-def _eth_call(rpc: str, to: str, data: str) -> str:
-    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": to, "data": data}, "latest"]})
-    headers = {"Content-Type": "application/json", "User-Agent": f"olas-ocb-agent/{__version__}"}
-    req = urllib.request.Request(rpc, data=body.encode(), headers=headers)
-    with urllib.request.urlopen(req, timeout=20) as r:  # nosec B310 - the chain RPC Connect reports
-        return json.loads(r.read())["result"]
 
 
 def _decode_symbol(hexdata: str) -> str:

@@ -1,11 +1,13 @@
 """connect_client, broker, runtime and workspace edges, against the mock Connect server."""
 
+import hashlib
 import json
 import os
 import urllib.request
 from pathlib import Path
 
 import pytest
+from policy_calls import decide
 
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError, decode_tool_result, find_mcp_config
 from olas_ocb_agent.model import ScriptedModel
@@ -241,22 +243,26 @@ def test_a_cap_refusal_in_a_tool_result_is_explained_and_reported():
         b.stop()
 
 
-def test_an_approved_retry_after_a_resume_is_not_asked_again(connect_ws, mock):
+def test_resume_forgets_approvals(connect_ws, mock):
+    """An approved call repeated in a resumed session asks again, also when an older version saved its approval."""
     asked = []
 
-    def yes(summary):
+    def yes(summary, closed):
         asked.append(summary)
         return True
 
     rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=yes, sandbox="none")
     tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 10**15, "request_id": "r1"}
-    assert rt.policy.check("safe_transaction", tx).allowed and len(asked) == 1
+    assert decide(rt.policy, "safe_transaction", tx, sent=True).allowed
+    assert decide(rt.policy, "safe_transaction", tx).allowed and len(asked) == 1  # a repeat in the same session
+    old = hashlib.sha256(json.dumps(["safe_transaction", tx], sort_keys=True).encode()).hexdigest()
+    rt.agent.session.append({"type": "state", "state": {"approved": [["r1", old]]}})  # as older versions saved it
     sid = rt.agent.session.id
-    rt.close()  # a crash right after the approval
+    rt.close()
     rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=yes, sandbox="none", resume=sid)
-    assert rt.policy.check("safe_transaction", tx).allowed and len(asked) == 1  # the same call retried: not asked
-    assert rt.policy.check("safe_transaction", {**tx, "value": 2 * 10**15}).allowed  # same id, new arguments
-    assert len(asked) == 2
+    assert decide(rt.policy, "safe_transaction", tx).allowed and len(asked) == 2
+    rt.agent._save_state()
+    assert "approved" not in rt.agent.session.events()[-1]["state"]
     rt.close()
 
 
@@ -311,7 +317,6 @@ def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
         build(connect_ws, model="mech:other", approval="auto", sandbox="none")
     assert len(mock.minted) == minted
     sess = build(connect_ws, model=ScriptedModel(["hi"]), approval="auto", sandbox="none")
-    sess.policy.approved.add(("r1", "h"))  # a call the broker approved during the session
     sess.agent.model.spent = 7  # a model with its own budget
     sess.agent.send("x")
     sid = sess.agent.session.id
@@ -320,7 +325,7 @@ def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
     m.spent = 0
     rt = build(connect_ws, model=m, approval="auto", sandbox="none", resume="last")
     assert rt.agent.session.id == sid
-    assert (rt.policy.approved, m.spent) == ({("r1", "h")}, 7)  # approvals and the model budget continue
+    assert m.spent == 7  # the model budget continues
     rt.close()
     with pytest.raises(FileNotFoundError):
         build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", resume="nope")
@@ -370,8 +375,8 @@ def test_runtime_reads_read_only_flags_from_connect(connect_ws, mock, monkeypatc
     rt.close()
     assert "warning" not in capsys.readouterr().err
     mock_tools = ConnectClient(mock.url, mock.token).list_tools()
-    real = runtime.read_only_tools
-    monkeypatch.setattr(runtime, "read_only_tools", lambda setup: real(setup, sleep=lambda s: None))  # no 1 s wait
+    real = runtime.tool_list
+    monkeypatch.setattr(runtime, "tool_list", lambda setup: real(setup, sleep=lambda s: None))  # no 1 s wait
     calls = []
 
     def down(self):
@@ -380,7 +385,9 @@ def test_runtime_reads_read_only_flags_from_connect(connect_ws, mock, monkeypatc
 
     monkeypatch.setattr(ConnectClient, "list_tools", down)
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
-    assert rt.policy.read_only == set()  # no list, no flags: every call goes through the policy
+    assert (
+        rt.policy.read_only == set() and rt.policy.arguments is None
+    )  # no list, no flags: every call goes through the policy
     rt.close()
     err = capsys.readouterr().err
     assert len(calls) == 2 and "warning: Connect's tool list failed (ConnectError: down)" in err  # tried twice, said
@@ -393,20 +400,8 @@ def test_runtime_reads_read_only_flags_from_connect(connect_ws, mock, monkeypatc
 
     monkeypatch.setattr(ConnectClient, "list_tools", once)
     waits = []
-    assert real(ConnectClient(mock.url, mock.token), waits.append) == READ_ONLY
+    assert real(ConnectClient(mock.url, mock.token), waits.append) == mock_tools
     assert waits == [1.0] and "warning" not in capsys.readouterr().err  # the retry read it: nothing to say
-
-
-def test_a_broker_approval_is_saved_at_once_and_survives_a_crash(connect_ws, mock):
-    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
-    tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 10**15, "request_id": "r9"}
-    assert rt.policy.check("safe_transaction", tx).allowed  # mid-command, before any state event
-    assert rt.policy.check("safe_transaction", {**tx, "request_id": None}).allowed  # no id: nothing to save
-    sid = rt.agent.session.id
-    rt.close()  # the process "crashes" here: no command end, no model reply
-    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", resume=sid)
-    assert [rid for rid, _ in rt.policy.approved] == ["r9"]
-    rt.close()
 
 
 def test_a_failed_paid_model_call_is_saved(connect_ws, mock):
@@ -437,11 +432,12 @@ def test_calls_of_a_killed_command_are_not_sent(connect_ws, mock):
     rt = build(connect_ws, model=ScriptedModel([]), approval="ask", sandbox="none")
     try:
 
-        def approve_after_kill(summary):
+        def approve_after_kill(summary, closed):
             rt.shell._kill()  # the shell times the command out while the user is deciding
             return True
 
         rt.policy.approver = approve_after_kill
+        rt.policy.begin_turn()
         base, tok = rt.broker.url.removesuffix("/mcp/"), rt.broker.token
         tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 10**15}
         body = {

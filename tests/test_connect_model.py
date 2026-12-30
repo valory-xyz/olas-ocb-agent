@@ -386,7 +386,7 @@ def test_spend_units_are_checked_on_resume():
 def test_a_session_an_older_mech_model_ran_is_not_resumed_in_usd(connect_ws, mock):
     sess = build(connect_ws, model=ScriptedModel(["hi"]), approval="auto", sandbox="none")
     sess.agent.model.spent = 7  # base units, as an older mech: model counted them
-    sess.agent.ledger.snapshot = lambda: {"approved": [], "model_spent": 7, "model_unit": "base units of xDAI"}
+    sess.agent.ledger.snapshot = lambda: {"model_spent": 7, "model_unit": "base units of xDAI"}
     sess.agent.send("x")
     sess.close()
     minted = len(mock.minted)
@@ -398,12 +398,11 @@ def test_a_session_an_older_mech_model_ran_is_not_resumed_in_usd(connect_ws, moc
 def test_a_litellm_session_in_between_keeps_the_model_spend(connect_ws, mock):
     from olas_ocb_agent.runtime import SpendLedger
 
-    policy = types.SimpleNamespace(approved=set(), default_chain="gnosis")
-    saved = {"approved": [], "model_spent": 7, "model_unit": "base units", "model_usd": 0.5}
-    middle = SpendLedger(policy, LitellmModel("openai/x"))
+    saved = {"model_spent": 7, "model_unit": "base units", "model_usd": 0.5}
+    middle = SpendLedger(LitellmModel("openai/x"))
     middle.restore(saved)
     assert middle.snapshot() == saved  # carried through, so a later connect: resume still counts it
-    later = SpendLedger(policy, ConnectModel("chat@gnosis", "http://c", "t"))
+    later = SpendLedger(ConnectModel("chat@gnosis", "http://c", "t"))
     later.restore(middle.snapshot())
     assert later.model.spent == 7
 

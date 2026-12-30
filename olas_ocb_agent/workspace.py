@@ -266,7 +266,9 @@ The brief below talks about "MCP tools". In this harness each of them is a shell
 `pearl <tool> '<json args>'` or `pearl <tool> key=value ...`. Output is JSON.
 {wallet_line}Python scripts that use the skills' signer_client.py work as-is when run from {agent_dir}.
 Never try to read the workspace's .mcp.json or .codex/config.toml: the sandbox blocks it, and you don't need them.
-Give every call that moves funds a short `--reason '<why>'` (one line): the user sees it when asked to approve.
+Give every `pearl` call that moves funds a short `--reason '<why>'` (one line): the user sees it when asked to
+approve. Scripts take no reason. Name the `chain` and the `priority_mech` in every mech_request: when the user is asked
+to approve, one that leaves either out is refused.
 To send a call you checked with preflight_transaction, send the same arguments with the payload_id it printed:
 `pearl safe_transaction <the same arguments> --payload <payload_id>`. `pearl` sends exactly the checked call: an id
 no preflight of this session printed, or a chain, target, value, data or operation that differs, is refused before

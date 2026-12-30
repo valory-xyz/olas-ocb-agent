@@ -50,13 +50,14 @@ def _state_dir(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_cancelled_prompt():
-    """A Ctrl-C a test simulates cancels approval prompts until the REPL's next turn; never into the next test."""
-    from olas_ocb_agent import cli
+def _no_token_lists(monkeypatch):
+    """Tests never download CoinGecko's lists: a test that needs one passes its own fetch."""
+    from olas_ocb_agent import token_names
 
-    cli.new_turn()
-    yield
-    cli.new_turn()
+    def refused(slug):
+        raise OSError("no network in tests")
+
+    monkeypatch.setattr(token_names.TokenNames.__init__, "__defaults__", (refused, token_names.LIST_WAIT_S))
 
 
 @pytest.fixture(autouse=True)

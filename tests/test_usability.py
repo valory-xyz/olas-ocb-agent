@@ -20,7 +20,7 @@ from olas_ocb_agent.caps import PROBE_TTL_S, auto_native_cap, session_tokens
 from olas_ocb_agent.chains import fmt_amount, fmt_usd, native_symbol, parse_prices
 from olas_ocb_agent.connect_client import ConnectClient
 from olas_ocb_agent.model import LitellmModel, ModelError, ScriptedModel
-from olas_ocb_agent.policy import Policy, SessionCaps, summarize
+from olas_ocb_agent.policy import SessionCaps
 from olas_ocb_agent.runtime import SessionNotFound, build, list_sessions, session_started, token_lookup
 from olas_ocb_agent.shell import PersistentShell
 from olas_ocb_agent.workspace import Workspace, build_system_prompt
@@ -118,13 +118,13 @@ def test_amounts_read_like_money():
 
 
 def test_the_agents_reason_is_one_bounded_line_without_terminal_escapes():
-    from olas_ocb_agent.policy import REASON_MAX, clean_reason
+    from olas_ocb_agent.call_view import TEXT_MAX, clean_reason
 
     assert clean_reason(None) == "" and clean_reason("  ") == ""
     assert clean_reason("pay\nthe\tmech\x07 \x1b[2J\x1b[31mnow\x1b[0m") == "pay the mech now"
     assert clean_reason("a\x1b]0;title\x07b \x9b31mc ‮evil") == "ab c evil"  # OSC, C1 CSI, bidi override
     long = clean_reason("x" * 500)
-    assert len(long) == REASON_MAX and long.endswith("...")
+    assert len(long) == TEXT_MAX and long.endswith("...")
 
 
 def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monkeypatch, capsys):
@@ -134,65 +134,30 @@ def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monk
 
     asked = []
     rt = build(
-        connect_ws, model=ScriptedModel([]), approval="ask", approver=lambda s: asked.append(s) or True, sandbox="none"
+        connect_ws,
+        model=ScriptedModel([]),
+        approval="ask",
+        approver=lambda s, closed: asked.append(s) or True,
+        sandbox="none",
     )
     sent = []
     real = rt.broker.upstream.call_tool_raw
     monkeypatch.setattr(rt.broker.upstream, "call_tool_raw", lambda *a, **k: sent.append((a, k)) or real(*a, **k))
     try:
         monkeypatch.chdir(rt.workspace.agent_dir)  # the agent's shim .mcp.json: through the broker
+        rt.policy.begin_turn()
         call = ["safe_transaction", "chain=gnosis", f"target={EOA}", "value=1"]
         assert pearl_cli.main([*call, "--reason", "top up\nthe EOA \x1b[31mfor gas"]) == 0
-        assert asked[-1].endswith('\n  agent\'s note (unverified): "top up the EOA for gas"')  # its own line, quoted
+        assert asked[-1].endswith('\n    agent\'s note (unverified): "top up the EOA for gas"')  # its own line, quoted
         assert pearl_cli.main([*call[:-1], "value=2", "--reason=refill"]) == 0
-        assert asked[-1].endswith('\n  agent\'s note (unverified): "refill"') and asked[-1].count("\n") == 1
+        assert asked[-1].endswith('\n    agent\'s note (unverified): "refill"')
         assert pearl_cli.main([*call[:-1], "value=3"]) == 0  # no reason given: none shown
-        assert "agent's note" not in asked[-1] and "\n" not in asked[-1]
+        assert "agent's note" not in asked[-1]
         assert [k for _, k in sent] == [{}, {}, {}] and all("reason" not in json.dumps(a) for a, _ in sent)
     finally:
         rt.close()
     assert pearl_cli.pop_flag(["a=1", "--reason"], "--reason") == (["a=1", "--reason"], None)  # no text: refused later
     assert "--reason '<why>'" in build_system_prompt(Workspace.open(connect_ws), sandbox.SEATBELT, 120)  # the brief
-
-
-def test_the_approval_prompt_shows_tokens_usd_and_the_session_caps():
-    asked = []
-    caps = SessionCaps(native_per_session=10**17, tokens_per_session={USDC: 5_000_000}, mech_per_request=10**4)
-    p = Policy(
-        mode="ask",
-        caps=caps,
-        token_capped=True,
-        approver=lambda s: asked.append(s) or True,
-        default_chain="gnosis",
-        token_lookup=lambda chain, token: (6, "USDC", 1.0),
-        mech_asset_lookup=lambda chain, mech: (6, 1.0, "USDC"),
-    )
-    target = "0x" + "ab" * 20
-    assert p.check("safe_transaction", {"target": target, "value": 10**16}).allowed
-    assert "on gnosis: to 0x" in asked[-1] and "value 0.01 xDAI (about $0.01)" in asked[-1]
-    assert (
-        f"session caps (Connect enforces them): native 0.1 xDAI per session, {USDC} 5000000 base units per session, "
-        "other ERC-20s 0, mech 10000 base units per request, mech 1000000 base units per session" in asked[-1]
-    )
-    rcpt = "cd" * 20
-    tr = "0xa9059cbb" + rcpt.rjust(64, "0") + hex(3_500_000)[2:].rjust(64, "0")
-    assert p.check("safe_transaction", {"target": USDC, "data": tr}).allowed
-    assert f"recipient 0x{rcpt}, amount 3.5 USDC (about $3.50)" in asked[-1]
-    ap = "0x095ea7b3" + rcpt.rjust(64, "0") + "f" * 64
-    assert p.check("safe_transaction", {"target": USDC, "data": ap}).allowed
-    assert f"spender 0x{rcpt}, amount unlimited USDC" in asked[-1] and "selector 0x095ea7b3" in asked[-1]
-    mech = {"prompt": "q", "tool": "t", "max_payment": 10**4, "priority_mech": "0x1"}
-    assert p.check("mech_request", mech).allowed
-    assert "max_payment 0.01 USDC (about $0.01)" in asked[-1]
-
-    def broken(chain, token):
-        raise OSError("rpc down")
-
-    q = Policy(mode="ask", approver=lambda s: asked.append(s) or True, default_chain="gnosis", token_lookup=broken)
-    assert q.check("safe_transaction", {"target": USDC, "data": tr}).allowed
-    assert "amount 3500000 base units" in asked[-1] and asked[-1].endswith("; no session caps")
-    assert "value junk wei" in summarize("safe_transaction", {"value": "junk"}, native=("xDAI", 1.0))
-    assert "max_payment x" in summarize("mech_request", {"max_payment": "x"}, mech=(6, 1.0))
 
 
 def test_token_lookup_reads_decimals_and_symbol_through_the_chain_rpc(mock):
@@ -308,8 +273,7 @@ def test_no_ansi_colours_unless_stdout_is_a_terminal(tmp_path, monkeypatch, caps
 
 
 def test_the_approval_prompt_has_no_colours_in_a_pipe(capsys):
-    cli.new_turn()
-    assert cli.approver("pay 1 xDAI") == cli.NO_APPROVER  # stdin isn't a terminal under pytest
+    assert cli.approver("pay 1 xDAI", lambda: None) == cli.NO_APPROVER  # stdin isn't a terminal under pytest
     assert "\033" not in capsys.readouterr().out
 
 
@@ -424,8 +388,8 @@ def test_ask_mode_without_a_terminal_warns_at_start(connect_ws, mock, monkeypatc
 
 def test_windows_reads_with_a_thread(monkeypatch):
     monkeypatch.setattr(cli.os, "name", "nt")
-    monkeypatch.setattr(cli, "_read_line_thread", lambda end, tick: "y\n")
-    assert cli._read_line("> ", 1) == "y\n"
+    monkeypatch.setattr(cli, "_read_line_thread", lambda end, closed, tick: "y\n")
+    assert cli._read_line("> ", 1, lambda: None) == "y\n"
 
 
 def test_an_unexpected_error_in_the_repl_is_one_line(tmp_path, monkeypatch, capsys):
@@ -1279,7 +1243,7 @@ def test_a_null_rpc_result_is_an_unknown_token(monkeypatch):
     """An RPC that answers {"result": null}: the token is unknown (None), not a TypeError up the pricer."""
     from olas_ocb_agent import runtime
 
-    monkeypatch.setattr(runtime, "_eth_call", lambda rpc, to, data: None)
+    monkeypatch.setattr(runtime, "eth_call", lambda *a: None)
     assert token_lookup({"gnosis": {"rpc": "http://rpc"}})("gnosis", USDC) is None
 
 
