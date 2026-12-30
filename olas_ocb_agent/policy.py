@@ -276,8 +276,9 @@ class Policy:
 
 def _raised_in(e: Exception) -> str:
     """The last place in OCB's own code that an exception came through."""
-    frames = [f for f in traceback.extract_tb(e.__traceback__) if Path(f.filename).parent == Path(__file__).parent]
-    return f"{frames[-1].name}, {Path(frames[-1].filename).name}:{frames[-1].lineno}"
+    ours = Path(__file__).parent
+    at = [f for f in traceback.extract_tb(e.__traceback__) if Path(f.filename).parent == ours][-1]
+    return f"{at.name}, {Path(at.filename).name}:{at.lineno}"
 
 
 def _repeatable(tool: str, args: dict) -> bool:

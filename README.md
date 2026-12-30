@@ -270,7 +270,7 @@ Formal checking: a Quint model of the broker policy, spend across crashes and th
 Any EVM chain in principle, 9 EVM chains out of the box (Ethereum, Gnosis, Polygon, Arbitrum, Optimism,
 Base, Celo, Mode, Robinhood). The chain comes from Connect (`wallet_info`); `olas_ocb_agent/chains.py` holds
 each chain's native symbol, a rough USD price and CoinGecko's name for it, for the approval prompt's native amounts and
-token names and the default native cap (`--native-usd <chain>=<price>` for others). Mech payment assets are read from
+token names, a `connect:` model's budget and the default native cap (`--native-usd <chain>=<price>` for others). Mech payment assets are read from
 the mech itself.
 
 ## Headless runs (benchmarks)

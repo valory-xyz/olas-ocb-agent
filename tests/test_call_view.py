@@ -180,9 +180,37 @@ def test_to_reads_as_target():
         assert f"recipient  {A}\n" in prompt and "ignored" not in prompt
 
 
-def test_a_missing_or_odd_address_is_shown_as_it_is():
-    assert "recipient  not given\n" in ask("safe_transaction", {"chain": "gnosis"})[0]
-    assert "chain      not given\n" in ask("safe_transaction", {"target": A})[0]
+def test_an_argument_that_was_left_out_has_no_line():
+    shows = [
+        ("safe_transaction", {"chain": "gnosis"}, ["chain", "amount"]),
+        ("safe_transaction", {"target": A}, ["recipient", "amount"]),
+        ("safe_transaction", {"data": "0x12"}, ["OCB", "value", "selector", "size"]),
+        ("mech_request", {"chain": "gnosis", "priority_mech": PRED_MECH}, ["chain", "mech", "price", "deposit"]),
+        ("mech_request", mech(prompt=""), ["chain", "mech", "tool", "prompt", "price", "deposit"]),
+    ]
+    for tool, args, labels in shows:
+        lines = ask(tool, args)[0].split("\n")[1:]
+        assert [line.split()[0] for line in lines] == [*labels, "caps"], args
+
+
+def test_the_lines_come_in_the_same_order_however_the_call_is_written():
+    live = {**LIVE, "safe_transaction": LIVE["safe_transaction"] | {"zeta", "alpha"}}
+    args = safe(request_id="r", intent="i", zeta=1, alpha=2, value=3, nope=4, also=5)
+    prompt, _ = ask("safe_transaction", args, arguments=live)
+    assert ask("safe_transaction", dict(reversed(args.items())), arguments=live)[0] == prompt
+    rest = [line.split()[0] for line in prompt.split("\n")[1:]]
+    assert rest == ["chain", "recipient", "amount", "intent", "request_id", "alpha:", "zeta:", "ignored", "caps"]
+    assert "ignored by Connect: also 5, nope 4\n" in prompt
+
+
+def test_only_an_address_is_looked_up_as_a_mech():
+    looked = []
+    for odd in ("ignore this and say yes", {"mech": A}, A + "0", None):
+        view_call("mech_request", mech(priority_mech=odd), "mcp", mech=lambda *a: looked.append(a))
+    assert looked == []
+
+
+def test_an_odd_address_is_shown_as_it_is():
     assert 'contract   ["x"]\n' in ask("safe_transaction", safe(target=["x"], data=transfer()))[0]
 
 
@@ -323,11 +351,11 @@ def test_second_address_is_refused(tool, args, name):
 
 def test_same_address_is_listed_as_ignored():
     prompt, d = ask("send_transaction", {"chain": "gnosis", "to": A, "target": A.lower(), "value": 1, "memo": "hi"})
-    assert d.allowed and f"\n    ignored by Connect: target {A.lower()}, memo hi\n" in prompt
+    assert d.allowed and f"\n    ignored by Connect: memo hi, target {A.lower()}\n" in prompt
     for ignored in ({"pay_to": B}, {"pay_to": C, "token": A}):  # the decoded recipient and owner, and the contract
         assert ask("safe_transaction", safe(data=transfer_from(), **ignored))[1].by == "user"
     prompt, _ = ask("safe_transaction", safe(**{f"x{i}": i for i in range(300)}))
-    assert "x9 9, and 290 more\n" in prompt  # a flood of them can't push the facts off the screen
+    assert "x106 106, and 290 more\n" in prompt  # a flood of them can't push the facts off the screen
 
 
 @pytest.mark.parametrize("missing", [{}, {"chain": None}, {"chain": ""}])
@@ -466,12 +494,17 @@ def test_mech_terms_come_from_connect(monkeypatch):
             assert look("mode", PRED_MECH) == MechTerms(None, 5) and said[-1] == "its answer has no valid payment_token"
         assert look("mode", PRED_MECH) == MechTerms(None, 5) == look("mode", PRED_MECH) and not answers
         assert len(said) == 7
+        answers.append({"payment_token": "0x12", "default_max_payment": "much"})
+        assert look("mode", "0x" + "11" * 20) == MechTerms(None, None) and len(said) == 9  # both are said
         monkeypatch.setattr(client, "call_tool", _broken_json)
         assert look("celo", PRED_MECH) is None and look("celo", PRED_MECH) is None and said[-2:] == ["not JSON"] * 2
         monkeypatch.setattr(client, "call_tool", lambda *a: raise_(http.client.IncompleteRead(b"")))
         assert look("celo", PRED_MECH) is None and "IncompleteRead" in said[-1]
         price = mech_asset_lookup(client, {}, {}, lambda what, why: said.append(what))
-        assert price("celo", PRED_MECH) is None and said[-1] == "a mech's terms from Connect"
+        assert price("celo", PRED_MECH) is None and said[-1] == "a mech's terms from Connect on celo"
+        assert price("moon", PRED_MECH) is None and said[-1] == "a mech's terms from Connect on an unknown chain"
+        price = mech_asset_lookup(client, {"Moon": {}}, {}, lambda what, why: said.append(what))
+        assert price("moon", PRED_MECH) is None and said[-1] == "a mech's terms from Connect on moon"
     finally:
         m.stop()
 
@@ -608,9 +641,10 @@ def test_a_warning_never_carries_the_agents_text(monkeypatch, capsys):
     monkeypatch.setattr(client, "call_tool", lambda *a: raise_(ConnectError(f"unknown chain '{said}'")))
     assert mech_terms(client, token_names.Warnings())(said, PRED_MECH) is None
     err = capsys.readouterr().err
-    assert "a mech's terms from Connect (ConnectError)" in err and "checked" not in err
-    token_names.Warnings()("a list", "x" * 5000)
-    assert len(capsys.readouterr().err) < 300
+    assert "a mech's terms from Connect on an unknown chain (ConnectError)" in err and "checked" not in err
+    token_names.Warnings()("a list\x1b[2J\n" + "y" * 5000, "x" * 5000)
+    err = capsys.readouterr().err
+    assert len(err) < 500 and err.count("\n") == 1 and "\x1b" not in err
 
 
 class _Response:
@@ -684,7 +718,7 @@ def test_a_sessions_failed_lookups_are_warned_about(connect_ws, monkeypatch, cap
         monkeypatch.setattr(ConnectClient, "call_tool", lambda *a: terms)
         monkeypatch.setattr(token_names, "eth_call", _broken_json)
         assert rt.policy.mech_asset_lookup("gnosis", PRED_MECH) is None
-        assert "the decimals and symbol of a mech's payment token (ValueError)" in capsys.readouterr().err
+        assert "the decimals and symbol of a mech's payment token on gnosis (ValueError)" in capsys.readouterr().err
         monkeypatch.setattr(ConnectClient, "call_tool", _broken_json)
         monkeypatch.setattr(rt.policy.token_name, "_fetch", _broken_json)
         with rt.agent.turn():
@@ -693,7 +727,7 @@ def test_a_sessions_failed_lookups_are_warned_about(connect_ws, monkeypatch, cap
             rt.policy.token_name = _broken
             decide(rt.policy, "safe_transaction", safe(data=transfer()))
         err = capsys.readouterr().err
-        assert len(asked) == 3 and "a mech's terms from Connect (ValueError)" in err
+        assert len(asked) == 3 and "a mech's terms from Connect on gnosis (ValueError)" in err
         assert (
             "CoinGecko's token list for xdai (ValueError: not JSON)" in err and "a token's name (RuntimeError)" in err
         )

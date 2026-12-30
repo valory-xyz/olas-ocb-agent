@@ -1261,7 +1261,7 @@ def test_unreadable_decimals_are_an_unknown_token(monkeypatch, answer):
     for module in (token_names, runtime):
         monkeypatch.setattr(module, "eth_call", eth_call)
     look = token_lookup({"gnosis": {"rpc": "http://rpc"}}, lambda what, why: said.append(why))
-    assert look("gnosis", USDC) is None and isinstance(said[0], token_names.RPC_ERRORS)
+    assert look("gnosis", USDC) is None and isinstance(said[0], token_names.READ_ERRORS)
     answer = hex(77)
     assert look("gnosis", USDC) == (77, "USDC", 1.0) and len(said) == 1
 

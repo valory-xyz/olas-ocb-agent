@@ -5,12 +5,13 @@ import pytest
 from mock_connect.server import DEAR_MECH, PRED_MECH, USDC, MockConnect, MockState, chain_profile
 from policy_calls import decide, raise_
 
-from olas_ocb_agent import cli
+from olas_ocb_agent import cli, runtime
 from olas_ocb_agent.chains import CHAT_MECHS, OLAS_EVM_CHAINS, native_usd, parse_prices
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError
 from olas_ocb_agent.model import ScriptedModel
 from olas_ocb_agent.policy import Policy
 from olas_ocb_agent.runtime import _decode_symbol, build, mech_asset_lookup
+from olas_ocb_agent.token_names import Warnings
 
 # ---- chain data ------------------------------------------------------------------
 
@@ -73,7 +74,7 @@ def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
         said = []
         warn = lambda what, why: said.append(why)  # noqa: E731 - one expression
         assert mech_asset_lookup(c, {}, {}, warn)("base", PRED_MECH) is None
-        assert said.pop() == "Connect names no RPC for its chain"
+        assert said.pop() == "Connect names no RPC for that chain"
         bad = {"base": {"rpc": m.url.removesuffix("/mcp/") + "/rpc"}}
         m.s.mechs[PRED_MECH]["price"] = 1
         rpc = m.rpc
@@ -88,7 +89,9 @@ def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
         assert look("base", PRED_MECH) is None and isinstance(said[1], ConnectError)
         assert look("base", PRED_MECH) == (6, 1.0, "USDC")
         monkeypatch.setattr(c, "call_tool", lambda *a: {"payment_token": None, "default_max_payment": 5})
-        assert mech_asset_lookup(c, bad, {}, warn)("base", PRED_MECH) is None and said[2] == "Connect names no token"
+        assert (
+            mech_asset_lookup(c, bad, {}, warn)("base", PRED_MECH) is None and said[2] == "Connect names no valid token"
+        )
     finally:
         m.stop()
     g = MockConnect(MockState())  # gnosis: native xDAI
@@ -98,6 +101,28 @@ def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
     finally:
         g.stop()
     assert _decode_symbol("0x" + b"WXDAI".hex().ljust(64, "0")) == "WXDAI"  # bytes32-style symbol
+
+
+def test_a_payment_without_a_price_is_said_with_its_chain(monkeypatch, capsys):
+    c = ConnectClient("http://unused", "t")
+    token = {"value": "native"}
+    monkeypatch.setattr(c, "call_tool", lambda *a: {"payment_token": token["value"], "default_max_payment": 5})
+    look = mech_asset_lookup(c, {}, {"sun": 2.0}, Warnings())
+    assert look("moon", PRED_MECH) == (18, None, "native") and look("sun", PRED_MECH) == (18, 2.0, "native")
+    err = capsys.readouterr().err
+    assert "a mech on moon is paid in" in err and "--native-usd moon=<price>" in err and "sun" not in err
+    token["value"] = olas = "0x" + "ce" * 20
+    monkeypatch.setattr(runtime, "read_decimals", lambda *a: 18)
+    monkeypatch.setattr(runtime, "eth_call", lambda *a: "0x" + b"OLAS".hex().ljust(64, "0"))
+    look = mech_asset_lookup(c, {"base": {"rpc": "http://rpc"}}, {}, Warnings())
+    assert look("base", PRED_MECH) == (18, None, "OLAS")
+    err = capsys.readouterr().err
+    assert f"a mech on base is paid in ({olas} isn't a stablecoin OCB knows)" in err
+    monkeypatch.setattr(runtime, "read_decimals", lambda *a: raise_(OSError("down")))
+    look = mech_asset_lookup(c, {k: {"rpc": "http://rpc"} for k in ("base", "mode")}, {}, Warnings())
+    assert look("base", PRED_MECH) is None and look("mode", PRED_MECH) is None
+    err = capsys.readouterr().err
+    assert "token on base (OSError)" in err and "token on mode (OSError)" in err
 
 
 def test_the_model_budget_is_in_usd_and_native_prices_are_kept(connect_ws, mock):

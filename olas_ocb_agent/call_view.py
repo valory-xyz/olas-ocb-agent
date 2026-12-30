@@ -29,11 +29,11 @@ REST_ARGUMENTS = {
     },
     "sign_message": {"digest"},
 }
-# arguments shown under their own name; any other one the prompt has no line for is shown as `name: value`
-LABELLED = {
+# arguments shown under their own name, in this order; then any other one the prompt has no line for, as `name: value`
+LABELLED = (
     *("intent", "request_id", "payload_id", "operation", "gas", "wait_for_receipt", "timeout", "action_id"),
     *("auto_deposit", "session_id"),
-}
+)
 
 
 @dataclass(frozen=True)
@@ -103,7 +103,8 @@ def clean_reason(text) -> str:
 
 
 def shown(value) -> str:
-    """An argument's value on one line, cut when long; what can't be seen is spelled out, since Connect gets it."""
+    """An argument's value on one line, cut when long. What can't be seen is spelled out, since Connect gets it; tabs,
+    line breaks and runs of spaces are only one space."""
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
     s = " ".join("".join(c if _visible(c) or c in "\t\n\r" else _spelled(c) for c in text).split())
     if len(s) <= TEXT_MAX:
@@ -370,6 +371,11 @@ def _field(label: str, text: str) -> str:
     return f"{label:<10} {text}"
 
 
+def _argument(view: CallView, label: str, key: str) -> list[str]:
+    """An argument's line; none when the agent left it out."""
+    return [_field(label, shown(view.used[key]))] if key in view.used else []
+
+
 def _given(view: CallView, key: str) -> str:
     return shown(view.used[key]) if view.used.get(key) not in (None, "") else NOT_GIVEN
 
@@ -383,7 +389,7 @@ def render(view: CallView, caps: str, note: str | None) -> str:
     if not view.args_checked:
         lines.append(UNCHECKED_ARGS)
     if view.ignored:
-        listed = [f"{shown(str(k))} {shown(v)}" for k, v in list(view.ignored.items())[:IGNORED_MAX]]
+        listed = [f"{shown(str(k))} {shown(v)}" for k, v in sorted(view.ignored.items())[:IGNORED_MAX]]
         more = len(view.ignored) - len(listed)
         lines.append("ignored by Connect: " + ", ".join(listed) + (f", and {more} more" if more else ""))
     lines.append(_field("caps", caps))
@@ -394,9 +400,9 @@ def render(view: CallView, caps: str, note: str | None) -> str:
 
 
 def _transfer_lines(view: CallView) -> list[str]:
-    lines = [_field("chain", _given(view, "chain"))]
+    lines = _argument(view, "chain", "chain")
     if view.kind == "coin":
-        lines += [_field("recipient", _given(view, SENDS[view.tool])), _field("amount", _coin(view))]
+        lines += [*_argument(view, "recipient", SENDS[view.tool]), _field("amount", _coin(view))]
         return lines + ([_field("calldata", "none")] if "data" in view.used else [])
     lines.append(_field("token", _token(view.token)))
     if view.owner:
@@ -415,7 +421,7 @@ def _transfer_lines(view: CallView) -> list[str]:
 
 
 def _unread_lines(view: CallView) -> list[str]:
-    lines = [_field("chain", _given(view, "chain")), _field("contract", _given(view, SENDS[view.tool])), UNREAD]
+    lines = [*_argument(view, "chain", "chain"), *_argument(view, "contract", SENDS[view.tool]), UNREAD]
     lines.append(_field("value", _coin(view, usd=False)))
     if view.calldata is None:
         return [*lines, _field("calldata", f"{shown(view.used['data'])} (not plain hex)")]
@@ -425,8 +431,8 @@ def _unread_lines(view: CallView) -> list[str]:
 
 def _mech_lines(view: CallView) -> list[str]:
     used = view.used
-    lines = [_field("chain", _given(view, "chain")), _field("mech", _given(view, "priority_mech"))]
-    lines += [_field(k, _given(view, k)) for k in ("tool", "prompt")]
+    lines = [*_argument(view, "chain", "chain"), *_argument(view, "mech", "priority_mech")]
+    lines += [*_argument(view, "tool", "tool"), *_argument(view, "prompt", "prompt")]
     if view.token and view.token.address != NATIVE:
         lines.append(_field("paid in", _token(view.token)))
     if view.max_price is not None:
@@ -452,18 +458,18 @@ def _digest(view: CallView) -> str:
 
 
 def _other_lines(view: CallView) -> list[str]:
-    """Every argument Connect acts on that has no line of its own yet."""
+    """Every argument Connect acts on that has no line of its own yet, always in the same order."""
     own = {
         "digest": {"digest"},
         "mech": {"chain", "priority_mech", "tool", "prompt", "max_payment"},
         "other": set(),
     }.get(view.kind, {"chain", "value", "data", SENDS.get(view.tool)})
     lines = []
-    for k, v in view.used.items():
-        if k in own:
+    for k in [*LABELLED, *sorted(view.used.keys() - set(LABELLED))]:
+        if k in own or k not in view.used:
             continue
-        text = shown(v)
-        if k == "operation" and v == 1:
+        text = shown(view.used[k])
+        if k == "operation" and view.used[k] == 1:
             text += " (delegatecall: the contract's code runs as the Safe itself)"
         labelled = k in LABELLED and view.kind != "other"
         lines.append(_field(k, text) if labelled else f"{shown(str(k))}: {text}")

@@ -10,7 +10,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
@@ -20,7 +20,7 @@ from .agent import Agent, AgentConfig, Session, TimingLog, append_nofollow, coun
 from .broker import Broker
 from .call_view import MechTerms, is_address
 from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
-from .chains import CHAT_MECHS, NATIVE, STABLE_SYMBOLS, native_symbol, native_usd
+from .chains import CHAT_MECHS, NATIVE, OLAS_EVM_CHAINS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
 from .model import ConnectModel, LitellmModel, ModelError, import_litellm, probe_connect
 from .pearl_cli import PAYLOADS_ENV
@@ -28,7 +28,7 @@ from .policy import CALL_DEADLINE_S, Policy, arguments_from, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
 from .shell import PersistentShell
-from .token_names import RPC_ERRORS, TokenNames, Warnings, eth_call, read_decimals
+from .token_names import READ_ERRORS, TokenNames, Warnings, eth_call, read_decimals
 from .workspace import Workspace, build_system_prompt
 
 
@@ -287,7 +287,7 @@ def build(
                 why = f" (Connect's GET /wallet failed: {type(e).__name__}: {e})"  # for the errors that need it
             policy.caps = policy.caps.resolved(chains, policy.native_prices)
             policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices, warn)
-            policy.token_name, policy.mech_terms = TokenNames(chains, warn=warn), mech_terms(asking, warn)
+            policy.token_name, policy.mech_terms = TokenNames(chains, warn=warn), mech_terms(asking, warn, chains)
             policy.lookup_failed = warn
             if model == "connect:chat":  # no address: the safe chain's chat mech
                 if policy.default_chain not in CHAT_MECHS:
@@ -527,53 +527,67 @@ def check_spend_unit(state: dict, unit: str | None) -> None:
         )
 
 
-def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None):
-    """(chain, mech) -> its MechTerms from Connect's `mech_tools`, None when unreadable; only complete ones are kept."""
+def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None, chains: Iterable[str] = ()):
+    """(chain, mech) -> its MechTerms from Connect's `mech_tools`, None when unreadable; only complete ones are kept.
+    chains: Connect's own."""
     cache: dict = {}
-    what = "a mech's terms from Connect"
+    known = {*OLAS_EVM_CHAINS, *(c.lower() for c in chains)}
 
     def lookup(chain: str, mech: str) -> MechTerms | None:
         key = (chain, mech.lower())
-        if key not in cache:
-            try:
-                info = upstream.call_tool("mech_tools", {"chain": chain, "priority_mech": mech})
-            except (ConnectError, *RPC_ERRORS) as e:  # besides Connect's own: an answer cut short, or that isn't one
-                warn(what, e)
-                return None
-            if not isinstance(info, dict):
-                warn(what, "its answer isn't an object")
-                return None
-            token, default = info.get("payment_token"), info.get("default_max_payment")
-            if not (isinstance(default, int) and not isinstance(default, bool) and default >= 0):
-                warn(what, "its answer has no valid default_max_payment")
-                return MechTerms(token, None)
-            if not (token in (None, NATIVE) or is_address(token)):
-                warn(what, "its answer has no valid payment_token")
-                return MechTerms(None, default)
-            cache[key] = MechTerms(token, default)
-        return cache[key]
+        if key in cache:
+            return cache[key]
+        # any other chain's name is only the agent's text
+        what = f"a mech's terms from Connect on {chain if chain in known else 'an unknown chain'}"
+        try:
+            info = upstream.call_tool("mech_tools", {"chain": chain, "priority_mech": mech})
+        except (ConnectError, *READ_ERRORS) as e:
+            warn(what, e)
+            return None
+        if not isinstance(info, dict):
+            warn(what, "its answer isn't an object")
+            return None
+        token, default = info.get("payment_token"), info.get("default_max_payment")
+        complete = True
+        if not (token in (None, NATIVE) or is_address(token)):
+            warn(what, "its answer has no valid payment_token")
+            token, complete = None, False
+        if not (isinstance(default, int) and not isinstance(default, bool) and default >= 0):
+            warn(what, "its answer has no valid default_max_payment")
+            default, complete = None, False
+        terms = MechTerms(token, default)
+        if complete:
+            cache[key] = terms
+        return terms
 
     return lookup
 
 
 def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict, warn: Callable = lambda what, why: None):
     """(chain, mech) -> (decimals, USD price, symbol) of what the mech is paid in, for a connect: model's payments;
-    None, and a warning, when it can't be read."""
+    None when it can't be read. A warning says why it, or its price, is missing."""
     cache: dict = {}
 
-    tokens, terms = token_lookup(chains, warn), mech_terms(upstream, warn)
+    tokens, terms = token_lookup(chains, warn), mech_terms(upstream, warn, chains)
 
     def resolve(chain, mech):
         if (found := terms(chain, mech)) is None:
             return None
         token = found.payment_token
         if token is None:
-            warn("what a mech is paid in", "Connect names no token")
+            warn(f"what a mech on {chain} is paid in", "Connect names no valid token")
             return None
+        price_of = f"the USD price of what a mech on {chain} is paid in"
         if token == NATIVE:
-            return 18, native_usd(chain, prices), native_symbol(chain)
-        t = tokens(chain, token)
-        return None if t is None else (t[0], t[2], t[1])
+            if (usd := native_usd(chain, prices)) is None:
+                warn(price_of, f"it is the native coin: give its price with --native-usd {chain}=<price>")
+            return 18, usd, native_symbol(chain)
+        if (t := tokens(chain, token)) is None:
+            return None
+        decimals, symbol, usd = t
+        if usd is None:
+            warn(price_of, f"{token} isn't a stablecoin OCB knows")
+        return decimals, usd, symbol
 
     def lookup(chain: str | None, mech: str):
         key = (chain, mech.lower())
@@ -588,17 +602,17 @@ def token_lookup(chains: dict, warn: Callable = lambda what, why: None):
     """(chain, token) -> (decimals, symbol, USD price or None) of an ERC-20, read on-chain through the chain's RPC
     from Connect's /wallet; stablecoins (by symbol) count at $1. Cached once read; until then None, and a warning."""
     cache: dict = {}
-    what = "the decimals and symbol of a mech's payment token"
 
     def resolve(chain, token):
+        what = f"the decimals and symbol of a mech's payment token on {chain}"
         rpc = (chains.get(chain) or {}).get("rpc")
         if not rpc:
-            warn(what, "Connect names no RPC for its chain")
+            warn(what, "Connect names no RPC for that chain")
             return None
         try:
             decimals = read_decimals(rpc, token, PRICING_TIMEOUT_S)
             symbol = _decode_symbol(eth_call(rpc, token, "0x95d89b41", PRICING_TIMEOUT_S))  # symbol()
-        except RPC_ERRORS as e:
+        except READ_ERRORS as e:
             warn(what, e)
             return None
         return decimals, symbol, (1.0 if symbol.upper() in STABLE_SYMBOLS else None)

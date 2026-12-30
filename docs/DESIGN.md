@@ -332,9 +332,11 @@ The policy sits in front of Connect's checks, never instead of them.
     call is shown as one OCB can't read, with its contract, value, selector and size;
   - a mech request shows the most that can leave the safe: the price limit, and the larger of it and the mech's
     `default_max_payment` for a deposit;
+  - the lines always come in the same order, however the agent wrote the call. An argument it left out has no line,
+    except `max_payment`, which shows Connect's default;
   - text from the agent, Connect, a list or a token is one line without control characters. In an argument, a
-    character that can't be seen is spelled out (`\u200b`). A long value is cut, with
-    its full length and never inside an address; a valid address, amount or digest always fits. The agent's note is
+    character that can't be seen is spelled out (`\u200b`), but tabs, line breaks and runs of spaces are one space. A
+    long value is cut, with its full length and never inside an address; a valid address, amount or digest always fits. The agent's note is
     cut without its length.
 - **Refused before asking** (in `ask` only): `second-address` (an ignored argument holds an address other than those
   the call acts on), `missing-chain`, `missing-mech`, and `refused-argument` (a script's call with an argument Connect refuses).

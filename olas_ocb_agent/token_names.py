@@ -30,8 +30,9 @@ MAX_DECIMALS = 77  # 10**77 is the largest power of ten in a uint256
 AGENT = "olas-ocb-agent"
 
 
-# what reading a token through an RPC can raise; a TypeError: it answered {"result": null}
-RPC_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError)
+# what a read from an RPC or from Connect can raise: a lost connection, an answer cut short, or one that isn't the
+# expected JSON (a TypeError: {"result": null})
+READ_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError)
 
 
 class Warnings:
@@ -43,7 +44,7 @@ class Warnings:
     def __call__(self, what: str, why: Exception | str) -> None:
         # an exception's text may quote the call, or an RPC's URL, which can hold a key
         text = why if isinstance(why, str) else type(why).__name__
-        line = f"ocb-agent: warning: couldn't read {what} ({clean_reason(text)})"
+        line = f"ocb-agent: warning: couldn't read {clean_reason(what)} ({clean_reason(text)})"
         if line not in self._said:
             self._said.add(line)
             print(line, file=sys.stderr)
@@ -152,7 +153,7 @@ class TokenNames:
                 return None
             try:
                 n = read_decimals(entry["rpc"], address, RPC_TIMEOUT_S)
-            except RPC_ERRORS as e:
+            except READ_ERRORS as e:
                 self._warn(f"a token's decimals through the RPC of {chain}", e)
                 return None
             self._decimals[key] = n
@@ -168,7 +169,7 @@ def eth_call(rpc: str, to: str, data: str, timeout: float) -> str:
 
 
 def read_decimals(rpc: str, token: str, timeout: float) -> int:
-    """A token's own decimals(); one of RPC_ERRORS when they can't be read or can't be right."""
+    """A token's own decimals(); one of READ_ERRORS when they can't be read or can't be right."""
     n = int(eth_call(rpc, token, DECIMALS, timeout), 16)
     if not _valid_decimals(n):
         raise ValueError("decimals out of range")
