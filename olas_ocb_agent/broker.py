@@ -28,6 +28,7 @@ from .caps import cap_rule, explain
 from .connect_client import ConnectClient, ConnectError, decode_tool_result
 from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, TURN_ENDED, UNANSWERED, VALUE_TOOLS, Decision, Policy
 
+COMMAND_KILLED = "command-killed"
 KILLED = "broker: the command that made this call was stopped (timed out) before it was sent; not sent"
 
 
@@ -72,12 +73,12 @@ def hash_in(text: str) -> str | None:
 
 
 def refused_by_connect(e: BaseException) -> bool:
-    """Whether a send that raised was refused (an HTTP 4xx, a JSON-RPC protocol error) or never left (the token
-    expired): nothing ran. Anything else (a timeout, a reset, a 5xx, a body that isn't JSON, any other JSON-RPC
-    error, an error saying the transaction may have been sent) may have run."""
+    """Whether a send that raised was refused (an HTTP 4xx, a JSON-RPC protocol error) or never left (no connection to
+    Connect, the token expired): nothing ran. Anything else (a timeout, a reset, a 5xx, a body that isn't JSON, any
+    other JSON-RPC error, an error saying the transaction may have been sent) may have run."""
     if not isinstance(e, ConnectError) or send_unknown(str(e)):
         return False
-    return e.code in REFUSED_RPC_CODES or str(e).startswith(("HTTP 4", "rule 'token-expired'"))
+    return e.unsent or e.code in REFUSED_RPC_CODES or str(e).startswith(("HTTP 4", "rule 'token-expired'"))
 
 
 def has_intent(args) -> bool:
@@ -221,17 +222,17 @@ class Broker:
                                 broker.on_list(tools)
                         return ok({"tools": tools})
                     if method == "tools/call":
-                        name, args = params.get("name", ""), params.get("arguments") or {}
+                        name = params.get("name", "")
+                        args = broker.tagged(name, params.get("arguments") or {})  # as Connect gets it
                         meta = params.get("_meta")  # the agent's reason, for the approval prompt; never forwarded
                         reason = meta.get("reason") if isinstance(meta, dict) else None
                         d = broker.policy.check(name, args, reason, turn=ticket.turn, surface="mcp")
                         if not d.allowed:
                             broker.refused(name, args, d.rule)
                             return ok({"content": [{"type": "text", "text": d.rule}], "isError": True})
-                        sent = broker.tagged(name, args)
                         try:
                             unsent, res = broker._forward(
-                                ticket, d, name, args, "mcp", lambda: broker.upstream.call_tool_raw(name, sent)
+                                ticket, d, name, args, "mcp", lambda: broker.upstream.call_tool_raw(name, args)
                             )
                         except ConnectError as e:
                             text = broker.connect_refused(name, args, str(e))
@@ -262,7 +263,7 @@ class Broker:
     def tagged(self, name: str, args) -> object:
         """The arguments a tool call is forwarded with: a `mech_request` carries the launch's session id as Connect's
         `session_id` (which Connect puts on its timing lines), whatever the agent sent in it; anything else as it
-        came. The policy checks the call as the agent made it."""
+        came."""
         if name == "mech_request" and self.session_id and isinstance(args, dict):
             return {**args, "session_id": self.session_id}
         return args
@@ -312,27 +313,30 @@ class Broker:
     def _forward(
         self, ticket: Ticket, d: Decision, name: str, args: dict, surface: Surface, call
     ) -> tuple[str | None, object]:
-        """(None, Connect's answer), or (why the call wasn't sent, None): the kill and the turn are checked under the
-        upstream lock, right before the send."""
-        unsent, res = self._send_upstream(ticket, d, name, args, call)
-        if unsent:  # outside the lock: the policy has its own
-            by = TURN_ENDED if unsent == UNANSWERED[TURN_ENDED] else "command-killed"
-            self.policy.unsent(name, args, surface, unsent, by)
-            self.refused(name, args, unsent)
-        return unsent, res
+        """(None, Connect's answer), or (why the call wasn't sent, None): the kill, and the turn of a call the user
+        approved, are checked under the upstream lock, right before the send."""
+        rule, res = self._send_upstream(ticket, d, name, args, call)
+        if rule is None:
+            return None, res
+        why = KILLED if rule == COMMAND_KILLED else UNANSWERED[rule]
+        if d.by != "read-only":  # outside the lock: the policy has its own
+            self.policy.unsent(name, args, surface, why, rule)
+            self.refused(name, args, why)
+        return why, None
 
     def _send_upstream(self, ticket: Ticket, d: Decision, name: str, args: dict, call) -> tuple[str | None, object]:
+        """(None, Connect's answer), or (the rule that kept the call from being sent, None)."""
         epoch, command, turn = ticket
         rid = args.get("request_id") if isinstance(args, dict) else None
         with self._lock:
             if d.by == "user" and self.policy.closed(turn):
-                return UNANSWERED[TURN_ENDED], None
+                return TURN_ENDED, None
             with self._count_lock:
                 killed = self.epoch != epoch
                 if not killed:
                     self._sending = (name, rid, command)
             if killed:
-                return KILLED, None
+                return COMMAND_KILLED, None
             res, ok, lost, tx = None, False, False, None
             try:
                 res = call()

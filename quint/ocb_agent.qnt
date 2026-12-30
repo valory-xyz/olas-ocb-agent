@@ -110,11 +110,14 @@ module ocb_agent {
     givenUp: Set[int],             // Connect slots whose floor the gate dropped
   }
   // state: waiting (approval, gate) | queued (approved, waiting on the upstream lock) | sent | declined
-  type Call = { arrive: int, state: str, sentAt: int, turn: int }   // turn: the one it arrived in, -1 = none running
+  type Call = { arrive: int, state: str, sentAt: int,
+                turn: int,         // the one it arrived in, -1 = none running
+                epoch: int }       // the kills before it arrived (Ticket.epoch)
   type Turn = {
     now: int,
     cmdStart: int,                 // -1 = no command running
     cmdKilled: bool,               // the shell reported this command timed out
+    epoch: int,                    // kills so far (Broker.epoch)
     calls: List[Call],
     lateSend: bool,                // a call was sent after its command was reported timed out
     maxCmdAge: int,                // longest a command has run
@@ -140,7 +143,7 @@ module ocb_agent {
            realNative: 0, realMech: 0, realModel: 0, flows: [], lastCounters: ZERO, lastWasReplay: false },
     m' = { nonce: 0, facNext: 0, facRows: Set(), conn: Set(), paused: false, floor: -1, failures: 0, alloc: 0,
            givenUp: Set() },
-    t' = { now: 0, cmdStart: -1, cmdKilled: false, calls: [], lateSend: false, maxCmdAge: 0,
+    t' = { now: 0, cmdStart: -1, cmdKilled: false, epoch: 0, calls: [], lateSend: false, maxCmdAge: 0,
            heldTicks: 0, killedEarly: false, unnoted: false, paidBack: false,
            steps: 0, nudges: 0, turnOver: false, turnNo: 0, foreignSend: false },
   }
@@ -345,10 +348,10 @@ module ocb_agent {
 
   action startCommand = all {
     t.cmdStart < 0, not(t.turnOver),
-    // a new command: its own calls (Broker.command_started) beside a background command's still waiting, and no held
+    // a new command: its own calls (Broker.command_started) beside a background command's not yet sent, and no held
     // time yet
     t' = t.with("cmdStart", t.now).with("cmdKilled", false).with("heldTicks", 0)
-          .with("calls", t.calls.select(c => c.state == "waiting")),
+          .with("calls", t.calls.select(c => c.state == "waiting" or c.state == "queued")),
     keepP, keepM,
   }
 
@@ -356,10 +359,12 @@ module ocb_agent {
   action arriveCall = all {
     t.calls.length() < 3,
     val turn = if (t.turnOver) -1 else t.turnNo
-    t' = t.with("calls", t.calls.append({ arrive: t.now, state: "waiting", sentAt: -1, turn: turn })),
+    t' = t.with("calls", t.calls.append({ arrive: t.now, state: "waiting", sentAt: -1, turn: turn, epoch: t.epoch })),
     keepP, keepM,
   }
 
+  // its command was killed since it arrived
+  pure def killed(tt: Turn, c: Call): bool = c.epoch != tt.epoch
   // the turn a call arrived in is still running (Policy.closed)
   pure def inTurn(tt: Turn, c: Call): bool = not(tt.turnOver) and c.turn == tt.turnNo
 
@@ -378,11 +383,11 @@ module ocb_agent {
   action send = all {
     t.calls.indices().exists(i => t.calls[i].state == "queued"),
     nondet i = t.calls.indices().filter(i => t.calls[i].state == "queued").oneOf()
-    if ((RECHECK_AT_SEND and t.cmdKilled) or (TURN_CHECK and not(inTurn(t, t.calls[i]))))
+    if ((RECHECK_AT_SEND and killed(t, t.calls[i])) or (TURN_CHECK and not(inTurn(t, t.calls[i]))))
       t' = t.with("calls", t.calls.replaceAt(i, { ...t.calls[i], state: "declined" }))
     else
       t' = t.with("calls", t.calls.replaceAt(i, { ...t.calls[i], state: "sent", sentAt: t.now }))
-            .with("lateSend", t.lateSend or t.cmdKilled)
+            .with("lateSend", t.lateSend or killed(t, t.calls[i]))
             .with("foreignSend", t.foreignSend or not(inTurn(t, t.calls[i]))),
     keepP, keepM,
   }
@@ -426,7 +431,7 @@ module ocb_agent {
                   else t.calls
       val work = t.now - t.cmdStart - t.heldTicks         // the command's own ticks, holds aside
       val sentAny = t.calls.select(c => c.state == "sent").length() > 0
-      t' = t.with("cmdStart", -1).with("cmdKilled", true).with("calls", calls)
+      t' = t.with("cmdStart", -1).with("cmdKilled", true).with("epoch", t.epoch + 1).with("calls", calls)
             .with("killedEarly", t.killedEarly or (t.now < hardCap(t) and work < T_SHELL))
             .with("unnoted", t.unnoted or (sentAny and not(NOTE_SENT))),
     },
@@ -451,11 +456,12 @@ module ocb_agent {
   // the user stops the turn (Ctrl-C), or its time is up: the running command is killed
   action stopTurn = all {
     not(t.turnOver),
-    val killed = t.cmdStart >= 0
-    val calls = if (killed and KILL_CANCELS)
+    val running = t.cmdStart >= 0
+    val calls = if (running and KILL_CANCELS)
                   t.calls.foldl([], (acc, c) => acc.append(if (c.state == "waiting") { ...c, state: "declined" } else c))
                 else t.calls
-    t' = t.with("turnOver", true).with("cmdStart", -1).with("cmdKilled", t.cmdKilled or killed).with("calls", calls),
+    t' = t.with("turnOver", true).with("cmdStart", -1).with("cmdKilled", t.cmdKilled or running).with("calls", calls)
+          .with("epoch", if (running) t.epoch + 1 else t.epoch),
     keepP, keepM,
   }
 

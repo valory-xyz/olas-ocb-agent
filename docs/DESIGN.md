@@ -319,7 +319,8 @@ and the observation says so.
 
 The policy sits in front of Connect's checks, never instead of them.
 - **Modes:** `ask` (the default: every value call is shown, one fact per line, with the session's caps if any, and
-  waits for y/N; caps off unless a --max-* flag with a bound is given), `auto` (allowed; Connect holds it to the caps, on by default) and `deny` (no caps: nothing is sent).
+  waits for y/N; caps off unless a --max-* flag with a bound is given), `auto` (allowed; Connect holds it to the caps,
+  on by default) and `deny` (no caps: nothing is sent).
 - **One reader of a call** (`call_view.py`): the prompt, the log's summary and the test against the released Connect
   all use the same `CallView`, read by Connect's rules:
   - the arguments Connect acts on are those of its live tool list, plus the few it takes without listing them, and
@@ -331,23 +332,25 @@ The policy sits in front of Connect's checks, never instead of them.
     call is shown as one OCB can't read, with its contract, value, selector and size;
   - a mech request shows the most that can leave the safe: the price limit, and the larger of it and the mech's
     `default_max_payment` for a deposit;
-  - text from the agent, Connect, a list or a token is one line without control characters. Long text is cut, with
-    its full length; addresses, amounts and digests never are.
-- **Refused before asking** (in `ask` only): `second-address` (an ignored argument holds an address the call doesn't
-  use), `missing-chain`, `missing-mech`, and `refused-argument` (a script's call with an argument Connect refuses).
+  - text from the agent, Connect, a list or a token is one line without control characters. A long value is cut, with
+    its full length and never inside an address; a valid address, amount or digest always fits. The agent's note is
+    cut without its length.
+- **Refused before asking** (in `ask` only): `second-address` (an ignored argument holds an address other than those
+  the call acts on), `missing-chain`, `missing-mech`, and `refused-argument` (a script's call with an argument Connect refuses).
 - **Token names** (`token_names.py`) are looked up by address: Connect's `known_tokens` in `GET /wallet`, then
-  CoinGecko's list for the chain, loaded when a prompt first needs it, waited for at most 5 seconds, kept in memory
-  only. A name the token gives itself is never shown. Only Connect's table says that a token is a USD stablecoin, so
+  CoinGecko's list for the chain, loaded when a prompt first needs it, waited for at most 5 seconds (a slower
+  download goes on, and a later prompt uses it), kept in memory only. A name the token gives itself is never shown. Only Connect's table says that a token is a USD stablecoin, so
   only its tokens get a dollar value.
-- **An answer belongs to its prompt and its turn** (in `ask` only). Each call carries the turn it arrived in, noted before it waits
-  for anything. When a turn ends, however it does, its open prompt closes and its later calls are refused
-  (`turn-ended`), an approved one not yet sent included. Input typed before a question, and half a line left when it
-  closes, is thrown away.
+- **An answer belongs to its prompt and its turn** (in `ask` only). Each call carries the turn it arrived in, noted
+  before it waits for anything. When a turn ends, however it does, its open prompt closes and its later calls that
+  need asking are refused (`turn-ended`), an approved one not yet sent included; repeats don't need asking (see
+  *Retries*). On macOS and Linux, input typed before a question, and half a line left when it closes, is thrown away.
 - **Nobody answering is not a no:** with no terminal to ask, at end of input (Ctrl-D), after the timeout, or after a
   Ctrl-C at the prompt, the call is refused by its own rule (`no-approver`, `input-closed`, `approval-timeout`,
   `approval-cancelled`), never as "the user declined". The end of a turn waits until its prompt has stopped reading
-  stdin, before the REPL reads its next line, so on macOS and Linux there is one reader. On native Windows stdin can't be polled: the prompt reads in a thread, which the end of the turn leaves
-  waiting, so it may take the user's next line.
+  stdin, before the REPL reads its next line, so on macOS and Linux there is one reader. On native Windows stdin
+  can't be polled: the prompt reads in a thread, which the end of the turn leaves waiting, so it may take the user's
+  next line.
 - **Every refusal is one line on screen** (`[blocked] <tool>: <rule>`), and `/cost` counts them.
 - **Caps are Connect's, per token, in base units** (`caps.py`; minted into the session token, so the broker counts
   nothing). They are:
@@ -384,15 +387,15 @@ The policy sits in front of Connect's checks, never instead of them.
   nothing, except Connect's own answer that the transaction "may have been sent" or a mech deposit "may have
   landed", an HTTP 400 or `isError` result listed as unknown with its hash) and the one being sent at the kill.
   A call is listed only under the command it arrived under, not one started since (a backgrounded `pearl`).
+- **A call OCB can't decide on is refused** (`unreadable-call`), logged and reported like any other refusal.
 - **Every decision is logged:** each policy decision on a call (read-only passes aside) is an `approval` event in
-  the session JSONL: tool, request_id, a short summary in base units, `prompt` (the text as the
-  user saw it, null when nobody was asked), `allowed`, `by` (`user`, `auto`,
-  `approved-before` or the refusal's rule), `rule` and `wait_s`. An allowed call that isn't sent after all (its turn ended, its command
-  was killed) gets a second event that says so. Never access tokens. The agent's note is there only as
-  part of the prompt.
+  the session JSONL: tool, request_id, a short summary in base units, `prompt` (the text as the user saw it, null when
+  nobody was asked), `allowed`, `by` (`user`, `auto`, `approved-before` or the refusal's rule), `rule` and `wait_s`. An
+  allowed call that isn't sent after all (its turn ended, its command was killed) gets a second event that says so.
+  Never access tokens. The agent's note is there only as part of the prompt.
 - **Retries** of a call Connect was sent, or may have been, with the same `request_id` and identical arguments pass
   without a new prompt or spend, matching Connect's idempotency; the same id with different arguments is a new call.
-  An approval of a call that wasn't sent, or that Connect refused, is forgotten. They are kept in memory only, so
+  An approval of a call that wasn't sent (no connection to Connect included), or that Connect refused, is forgotten. They are kept in memory only, so
   `--resume` asks again.
 - **Refusals name their rule,** and the prompt tells the agent not to work around one (for example by switching
   from the Safe to the EOA).

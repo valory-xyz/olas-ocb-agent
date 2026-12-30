@@ -27,18 +27,19 @@ STABLE6 = "stable6"  # a 6-decimal USD stablecoin (USDC on most chains, USDG on 
 class ChainInfo:
     native_symbol: str
     native_usd: float  # rough
+    token_list: str  # CoinGecko's name for the chain, whose public token list the approval prompt reads
 
 
 OLAS_EVM_CHAINS: dict[str, ChainInfo] = {
-    "ethereum": ChainInfo("ETH", 3000.0),
-    "gnosis": ChainInfo("xDAI", 1.0),
-    "polygon": ChainInfo("POL", 0.25),
-    "arbitrum": ChainInfo("ETH", 3000.0),
-    "optimism": ChainInfo("ETH", 3000.0),
-    "base": ChainInfo("ETH", 3000.0),
-    "celo": ChainInfo("CELO", 0.5),
-    "mode": ChainInfo("ETH", 3000.0),
-    "robinhood": ChainInfo("ETH", 3000.0),
+    "ethereum": ChainInfo("ETH", 3000.0, "ethereum"),
+    "gnosis": ChainInfo("xDAI", 1.0, "xdai"),
+    "polygon": ChainInfo("POL", 0.25, "polygon-pos"),
+    "arbitrum": ChainInfo("ETH", 3000.0, "arbitrum-one"),
+    "optimism": ChainInfo("ETH", 3000.0, "optimistic-ethereum"),
+    "base": ChainInfo("ETH", 3000.0, "base"),
+    "celo": ChainInfo("CELO", 0.5, "celo"),
+    "mode": ChainInfo("ETH", 3000.0, "mode"),
+    "robinhood": ChainInfo("ETH", 3000.0, "robinhood"),
 }
 
 # The chat mech per chain, as Pearl Connect launches the agent with it (`--model connect:chat@<mech>`)

@@ -722,7 +722,7 @@ def test_unbounded_caps_mint_nothing_and_say_so(capsys, connect_ws, mock):
         rt.close()
 
 
-def test_caps_on_mint_a_scoped_token_and_drop_the_root_one(connect_ws, mock):
+def test_caps_on_mint_a_scoped_token_and_drop_the_root_one(connect_ws, mock, monkeypatch):
     """The broker, the setup reads and the model each call Connect with a token minted at start; none holds the
     root token. The grants are what the caps say, with an expiry."""
     import time
@@ -747,6 +747,10 @@ def test_caps_on_mint_a_scoped_token_and_drop_the_root_one(connect_ws, mock):
         tokens = {rt.broker.upstream.token, rt.agent.model.token}
         assert mock.token not in tokens and len(tokens) == 2 and all(t in mock.grants for t in tokens)
         assert rt.policy.token_capped and rt.policy.caps.native_per_session == native
+        asked_with = []  # the prompt's lookup gave up the root token too
+        monkeypatch.setattr(ConnectClient, "_rpc", lambda self, *a, **k: asked_with.append(self.token) or {})
+        rt.policy.mech_terms("gnosis", LLM_MECH)
+        assert set(asked_with) == {rt.broker.upstream.token}
     finally:
         rt.close()
 

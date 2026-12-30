@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import re
 from collections.abc import Callable, Iterator, Mapping
@@ -77,7 +76,7 @@ class CallView:
 
 # ---- text that is safe in the user's terminal --------------------------------------------------------------------
 
-TEXT_MAX = 200  # characters shown of any text that isn't an address, an amount or a digest
+TEXT_MAX = 200  # characters shown of any one value; a valid address, amount or digest is shorter
 # terminal escape sequences (CSI such as colours and cursor moves, OSC such as titles and links), removed whole
 _ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9b[0-?]*[ -/]*[@-~]?")
 _BLANKS = frozenset("\u115f\u1160\u2800\u3164\uffa0")  # printable by Unicode, drawn as empty space
@@ -87,7 +86,10 @@ _CUT_ADDRESS = re.compile(r"0x[0-9a-fA-F]{0,39}$")
 def clean(text) -> str:
     """Text as one line that is safe in the user's terminal: escape sequences removed, every other unprintable or
     blank character (controls, newlines, bidi overrides) a space, whitespace collapsed."""
-    s = _ESCAPES.sub("", str(text or ""))
+    return _printable(_ESCAPES.sub("", str(text or "")))
+
+
+def _printable(s: str) -> str:
     return " ".join("".join(c if c.isprintable() and c not in _BLANKS else " " for c in s).split())
 
 
@@ -98,9 +100,10 @@ def clean_reason(text) -> str:
 
 
 def shown(value) -> str:
-    """An argument's value on one line: a long one is cut, never inside an address, with its full length."""
+    """An argument's value on one line: a long one is cut, never inside an address, with its full length. Only what
+    can't be printed is left out: Connect gets the rest of an escape sequence too."""
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-    s = clean(text)
+    s = _printable(text)
     if len(s) <= TEXT_MAX:
         return s or '""'
     return f"{_CUT_ADDRESS.sub('', s[:TEXT_MAX])}... ({len(text)} characters)"
@@ -205,6 +208,12 @@ def _split(tool: str, args: dict, surface: Surface, arguments: Mapping | None) -
     return used, ignored, checked
 
 
+def chain_of(args: Mapping) -> str:
+    """The chain a call names, as the tables here key it; "" for none."""
+    chain = args.get("chain")
+    return chain.lower() if isinstance(chain, str) else ""
+
+
 def view_call(
     tool: str,
     args: dict,
@@ -214,19 +223,23 @@ def view_call(
     token: Callable[[str, str], TokenName] | None = None,
     mech: Callable[[str, str], MechTerms | None] | None = None,
     native_prices: dict | None = None,
+    failed: Callable[[str, Exception], None] = lambda what, e: None,
 ) -> CallView:
     """arguments: each tool's arguments in Connect's live list, None if it couldn't be read. token: (chain, address)
-    -> its name. mech: (chain, mech) -> its terms. native_prices: the user's prices, by chain."""
+    -> its name. mech: (chain, mech) -> its terms. native_prices: the user's prices, by chain. failed: told of a lookup
+    that raised."""
     used, ignored, checked = _split(tool, args, surface, arguments)
-    chain = used["chain"].lower() if isinstance(used.get("chain"), str) else ""
+    chain = chain_of(used)
     base = {"tool": tool, "surface": surface, "used": used, "ignored": ignored, "args_checked": checked}
     none = {"recipient": None, "token": None, "amount": None, "max_price": None, "max_deposit": None}
     base |= none | {"native_usd": native_usd(chain, native_prices)}
 
     def named(address: str) -> TokenName:
-        with contextlib.suppress(Exception):  # a failed lookup must not stop the question: the name is unchecked
+        try:
             if token is not None and chain:
                 return token(chain, address)
+        except Exception as e:  # noqa: BLE001 - must not stop the question: the name is unchecked
+            failed("a token's name", e)
         return TokenName("unchecked", address)
 
     if tool in SENDS:
@@ -234,8 +247,10 @@ def view_call(
     if tool == "mech_request":
         terms = None
         if mech is not None and chain and is_address(used.get("priority_mech")):
-            with contextlib.suppress(Exception):  # as above: the terms are unknown
+            try:
                 terms = mech(chain, used["priority_mech"])
+            except Exception as e:  # noqa: BLE001 - as above: the terms are unknown
+                failed("the mech's terms", e)
         return CallView(**base | _read_mech(used, chain, terms, named))
     return CallView(**base | {"kind": "digest" if tool == "sign_message" else "other"})
 
@@ -306,8 +321,9 @@ def refusal_text(rule: str, view: CallView) -> str:
 
 
 def _second_addresses(view: CallView) -> list[str]:
-    """The ignored arguments that hold an address the call doesn't use."""
-    used = {a.lower() for a in _addresses([*view.used.values(), view.recipient, view.owner])}
+    """The ignored arguments that hold an address other than those the call acts on."""
+    acts_on = [view.used.get(k) for k in (SENDS.get(view.tool), "priority_mech")]
+    used = {a.lower() for a in _addresses([*acts_on, view.recipient, view.owner])}
     return [k for k, v in view.ignored.items() if used and any(a.lower() not in used for a in _addresses(v))]
 
 
@@ -315,7 +331,7 @@ def _addresses(value) -> Iterator[str]:
     if is_address(value):
         yield value
     elif isinstance(value, list | dict):
-        for v in value.values() if isinstance(value, dict) else value:
+        for v in [*value, *value.values()] if isinstance(value, dict) else value:
             yield from _addresses(v)
 
 
@@ -455,7 +471,8 @@ def _token(token: TokenName) -> str:
 
 
 def _units(n: int, token: TokenName) -> str:
-    """An amount of a token: in its own units with its symbol when it is listed, else both figures."""
+    """An amount of a token: in its own units with its symbol when it is listed, else both figures (base units only
+    when its decimals aren't known)."""
     if token.decimals is None:
         return f"{n} base units"
     if token.status == "listed":
@@ -471,9 +488,7 @@ def _coin(view: CallView, usd: bool = True) -> str:
 
 
 def _native(n: int, view: CallView, usd: bool = True) -> str:
-    chain = view.used.get("chain")
-    symbol = native_symbol(chain.lower() if isinstance(chain, str) else None)
-    return fmt_amount(n, 18, symbol, view.native_usd if usd else None)
+    return fmt_amount(n, 18, native_symbol(chain_of(view.used)), view.native_usd if usd else None)
 
 
 def _mech_units(n: int, view: CallView) -> str:

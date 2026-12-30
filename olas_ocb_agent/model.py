@@ -14,7 +14,6 @@ import importlib.util
 import json
 import math
 import re
-import socket
 import sys
 import time
 import urllib.error
@@ -25,7 +24,7 @@ from collections.abc import Callable
 from . import __version__
 from .call_view import clean_reason
 from .caps import explain
-from .connect_client import NO_REDIRECTS, ConnectClient, expired
+from .connect_client import NO_REDIRECTS, ConnectClient, expired, never_sent
 
 
 class ModelError(RuntimeError):
@@ -186,19 +185,6 @@ PROVIDER_FAILURE = re.compile(
 MAYBE_PAID_4XX = (408, 409, 424)
 # the error types that prove nothing was paid: Connect's not-charged, and OpenAI's refusals before any work
 UNPAID_KINDS = (NOT_CHARGED, "invalid_request_error", "authentication_error", "permission_error", "rate_limit_error")
-# the failures that prove an attempt never reached Connect: the connection was refused, or the host name didn't
-# resolve. urllib raises both (as a URLError's reason) before a byte of the request is written.
-NEVER_SENT = (ConnectionRefusedError, socket.gaierror)
-
-
-def never_sent(e: BaseException | None) -> bool:
-    """Whether a failed attempt never reached Connect: a refused connection or an unresolved host name, before
-    anything was written. Anything else may have come after payment: a timeout, a reset, a connection dropped or an
-    answer cut short, an unreadable answer, and any HTTP error status (an answer of Connect's, read on its own)."""
-    if e is None or isinstance(e, urllib.error.HTTPError):
-        return False
-    reason = e.reason if isinstance(e, urllib.error.URLError) else e
-    return isinstance(reason, NEVER_SENT)
 
 
 class ConnectRefusal:

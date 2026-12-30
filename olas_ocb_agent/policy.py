@@ -23,6 +23,7 @@ from .call_view import (
     MechTerms,
     Surface,
     TokenName,
+    chain_of,
     one_line,
     read_argument,
     refusal,
@@ -43,6 +44,7 @@ APPROVAL_TIMEOUT = "approval-timeout"  # the prompt was up, and nobody answered 
 APPROVAL_CANCELLED = "approval-cancelled"  # the user stopped the command (Ctrl-C) while its prompt was up
 INPUT_CLOSED = "input-closed"  # at a terminal, the user ended input (Ctrl-D) instead of answering
 TURN_ENDED = "turn-ended"  # the turn the call was made in is over (or none was running)
+UNREADABLE = "unreadable-call"  # deciding on the call failed: refused
 DECLINED = "broker: the user declined this call"
 UNANSWERED = {
     INPUT_CLOSED: (
@@ -83,9 +85,8 @@ REST_READ_ROUTES = {"/wallet"}
 class Decision:
     allowed: bool
     rule: str = ""  # named rule when refused, Connect-style
-    # what decided it: 'read-only', 'approved-before' (a retry), 'auto', 'user' (the user's answer), or the refusal's
-    # own rule ('mode-deny', 'signing-off', 'unknown-tool', 'declined', one of call_view's REFUSALS, or an unanswered
-    # rule such as 'no-approver')
+    # what decided it: 'read-only', 'approved-before' (a retry), 'auto', 'user' (the user's answer), or the name of
+    # the rule that refused it
     by: str = ""
     view: CallView | None = None  # the call as it was read for the question
     prompt: str | None = None  # what the user was shown, when asked
@@ -111,6 +112,7 @@ class Policy:
     token_name: Callable[[str, str], TokenName] | None = None
     mech_terms: Callable[[str, str], MechTerms | None] | None = None
     arguments: Mapping[str, frozenset[str]] | None = None
+    lookup_failed: Callable[[str, Exception], None] = lambda what, e: None  # told of a lookup that raised
     # the tools Connect flags read-only (set by the runtime from its tool list); never includes VALUE_TOOLS
     read_only: set = field(default_factory=set)
     # hashes of the calls Connect sent, or may have sent, by tool and arguments (the request_id among them); in
@@ -134,8 +136,8 @@ class Policy:
             return self._turn
 
     def end_turn(self, rule: str = TURN_ENDED) -> None:
-        """The turn is over: its open question closes, refused by `rule`, and its calls that come later are refused.
-        Returns once no prompt reads the keyboard. Ending a turn that is over only waits for that."""
+        """The turn is over: its open question closes, refused by `rule`, and its later calls that need asking are
+        refused. Returns once no prompt reads the keyboard. Ending a turn that is over only waits for that."""
         with self._turns:
             if self._end_rule is None:
                 self._end_rule = rule
@@ -158,7 +160,7 @@ class Policy:
             self.end_turn()
 
     def closed(self, turn: int | None) -> str | None:
-        """The rule that turn's calls are refused by; None while it runs."""
+        """The rule that turn's calls that need asking are refused by; None while it runs."""
         with self._turns:
             if turn is None or turn != self._turn:
                 return TURN_ENDED
@@ -187,7 +189,13 @@ class Policy:
         the call arrived in (current_turn() then), None if none was running."""
         with self._lock:
             start = time.monotonic()
-            d = self._check(tool, args, reason, turn, surface)
+            try:
+                d = self._check(tool, args, reason, turn, surface)
+            except Exception as e:
+                if not isinstance(args, dict):  # a malformed request, which the broker answers as one
+                    raise
+                why = f"OCB couldn't read this call ({type(e).__name__})"
+                d = Decision(False, f"broker: rule '{UNREADABLE}': {why}; not sent", UNREADABLE)
             self.log.append({"tool": tool, "args": args, "allowed": d.allowed, "rule": d.rule})
             if d.by != "read-only" and self.on_decision is not None:
                 with contextlib.suppress(Exception):  # logging must never change the decision
@@ -199,10 +207,14 @@ class Policy:
         prompt as the user saw it (None when nobody was asked), who or what decided, the refusal's rule, and the wait
         in seconds."""
         rid = args.get("request_id")
+        try:
+            summary = one_line(d.view or self._view(tool, args, surface))
+        except Exception:  # noqa: BLE001 - the decision is logged all the same
+            summary = "a call OCB can't read"
         return {
             "tool": tool,
             "request_id": rid if isinstance(rid, str | int) else None,
-            "summary": one_line(d.view or self._view(tool, args, surface)),
+            "summary": summary,
             "prompt": d.prompt,
             "allowed": d.allowed,
             "by": d.by,
@@ -229,8 +241,9 @@ class Policy:
         view = self._view(tool, args, surface)
         if rule := refusal(view):
             return Decision(False, refusal_text(rule, view), rule, view)
-        view = self._view(tool, args, surface, token=self.token_name, mech=self.mech_terms)
-        caps = self.caps.describe(args.get("chain") or self.default_chain) if self.token_capped else ""
+        lookups = {"token": self.token_name, "mech": self.mech_terms, "failed": self.lookup_failed}
+        view = self._view(tool, args, surface, **lookups)
+        caps = self.caps.describe(chain_of(view.used) or self.default_chain) if self.token_capped else ""
         prompt = render(view, f"{caps} (Connect enforces them)" if caps else "no session caps", reason)
         answer, asked = self._ask(prompt, turn)
         shown = prompt if asked else None
@@ -266,7 +279,7 @@ def _repeatable(tool: str, args: dict) -> bool:
 
 
 def _args_hash(tool: str, args: dict) -> str:
-    """A retry is the same call only if its arguments match what was approved."""
+    """A retry is the same call only if its arguments match what was sent."""
     return hashlib.sha256(json.dumps([tool, args], sort_keys=True, default=str).encode()).hexdigest()
 
 

@@ -458,7 +458,9 @@ def test_policy_refusal_paths():
     tx = {"target": "0x" + "ab" * 20, "value": 10**15, "chain": "gnosis"}
     assert not decide(Policy(mode="deny"), "safe_transaction", tx).allowed
     assert "signing is off" in decide(Policy(mode="auto"), "sign_message", {"digest": "0x00"}).rule
-    assert decide(Policy(mode="auto", caps=SessionCaps(allow_sign_message=True)), "sign_message", {"digest": "0x0"})
+    assert decide(
+        Policy(mode="auto", caps=SessionCaps(allow_sign_message=True)), "sign_message", {"digest": "0x0"}
+    ).allowed
     # no counts or prices any more: Connect holds each call to the token's caps
     p = Policy(mode="auto")
     assert all(decide(p, "safe_transaction", {**tx, "chain": "x"}).allowed for _ in range(30))

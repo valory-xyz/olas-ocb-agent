@@ -997,7 +997,7 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
                 print(f"\n{red}[model] {e}{rst}")
             except KeyboardInterrupt:
                 rt.shell.interrupt()
-                rt.policy.end_turn(APPROVAL_CANCELLED)  # no prompt reads the keyboard at the next input()
+                rt.policy.end_turn(APPROVAL_CANCELLED)  # on POSIX, nothing else reads the keyboard at the next input()
                 print(f"\n{yel}[interrupted]{rst}")
             except Exception as e:  # noqa: BLE001 - e.g. a provider's error: one line, and the session goes on
                 print(f"\n{red}[error] {error_detail(e)}{rst}")

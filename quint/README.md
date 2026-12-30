@@ -71,7 +71,8 @@ quint run quint/ocb_agent.qnt --main=save_after_command --invariant=inv1_caps --
   commands that arrive or wait between them.
 
 **Abstractions:** cents, caps scaled down (native 10, mech 40, 4 value calls, model budget 12) so random runs reach
-them; two mechs (one native, one stablecoin at 10 cents per base unit); integer ticks.
+them; every call of the turn part needs asking (a repeat of a sent call, and `auto` mode, aren't tied to a turn);
+two mechs (one native, one stablecoin at 10 cents per base unit); integer ticks.
 
 **Not modelled:** the sandbox (tested in `tests/test_units.py`), ERC-20 amounts (not capped by the broker; an intent
 check in Connect would close that), Connect's `auto_deposit` top-ups (not counted by the broker; caps on scoped
@@ -88,7 +89,7 @@ Connect tokens would), stablecoin symbol spoofing, other processes on the same s
 | `inv4_noCollision` | the facilitator is never paused | yes (with A1) |
 | `inv6_turn` | steps ≤ the limit, nudges ≤ 3 | yes |
 | `inv6_noLateSend` | no call is sent after its command was reported timed out | yes |
-| `inv6_ownTurn` | a call is sent only in the turn it arrived in, while that turn runs | yes |
+| `inv6_ownTurn` | a call that needs asking is sent only in the turn it arrived in, while that turn runs | yes |
 | `inv6_cmdBounded` | a command runs at most the shell deadline plus the call deadline (+1 tick) | yes |
 | `inv6_hardCap` | the command's life never exceeds the hard cap (the shell deadline plus the call deadline), holds included | yes |
 | `inv6_noTimeoutThenSent` | the agent never sees a timeout for a call that is then sent: no send after the kill, and every send before it is in the kill note | yes |

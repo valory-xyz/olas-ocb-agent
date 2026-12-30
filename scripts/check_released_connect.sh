@@ -3,6 +3,7 @@
 # the network for the install; nothing is signed or sent. Fails if Connect can't be installed or a test is skipped.
 # Run from anywhere: scripts/check_released_connect.sh [venv directory, a new temporary one by default]
 set -e
+case "$1" in "" | /*) ;; *) set -- "$PWD/$1" ;; esac  # relative to where it is run
 cd "$(dirname "$0")/.."
 venv=${1:-$(mktemp -d)/venv}
 uv venv "$venv" -p 3.12

@@ -291,7 +291,7 @@ def test_a_mech_request_without_a_chain_is_refused(rig):
 
 
 def test_every_argument_has_a_case(rig):
-    """A value tool or an argument Connect adds fails here until it has a case, and a line in the prompt."""
+    """A value tool or an argument Connect adds fails here until it has a case."""
     value_tools = {t["name"] for t in rig.tools} - rig.policy.read_only
     assert value_tools == VALUE_TOOLS == {tool for surface, tool in CASES if surface == "mcp"}
     for (surface, tool), cases in CASES.items():

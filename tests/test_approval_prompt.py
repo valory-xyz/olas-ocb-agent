@@ -19,7 +19,7 @@ from policy_calls import decide
 
 from olas_ocb_agent import cli
 from olas_ocb_agent.call_view import TokenName
-from olas_ocb_agent.connect_client import ConnectClient
+from olas_ocb_agent.connect_client import ConnectClient, ConnectError
 from olas_ocb_agent.policy import (
     APPROVAL_CANCELLED,
     APPROVAL_TIMEOUT,
@@ -41,8 +41,15 @@ class Terminal:
     def __init__(self, monkeypatch, capsys):
         self.keys, fd = os.openpty()
         self.stdin = os.fdopen(fd, "r")
-        self._capsys, self._out = capsys, ""
+        self._capsys, self._out, self._drops = capsys, "", 0
         monkeypatch.setattr(sys, "stdin", self.stdin)
+        drop = cli._drop_typed
+
+        def counted():
+            drop()
+            self._drops += 1
+
+        monkeypatch.setattr(cli, "_drop_typed", counted)
 
     def type(self, text: str) -> None:
         os.write(self.keys, text.encode())
@@ -57,7 +64,9 @@ class Terminal:
         while self.out().count(text) < times:
             assert time.monotonic() < end, f"never printed {text!r} {times} times: {self._out!r}"
             time.sleep(0.01)
-        time.sleep(0.05)  # the question is up, and what was typed before it is gone
+        while text == "[y/N" and self._drops < times:  # what was typed before the question is gone, only then type
+            assert time.monotonic() < end, "never dropped what was typed before the question"
+            time.sleep(0.01)
 
     def next_line(self) -> str:
         """What the REPL's next input() would get."""
@@ -161,9 +170,14 @@ def test_a_line_sent_in_parts_is_read_whole(terminal):
 
 
 def test_no_answer_in_time_is_not_a_decline(terminal):
-    d = Asking(Policy(), timeout=0.2).result()
+    asking = Asking(Policy(), timeout=1.0)
+    terminal.wait_for("[y/N")
+    terminal.type("half a li")
+    d = asking.result()
     assert d.by == APPROVAL_TIMEOUT and "nobody answered" in d.rule and "10 minutes" in d.rule
     assert "no answer in time: refused, not declined" in terminal.out()
+    terminal.type("hello\n")
+    assert terminal.next_line() == "hello\n"  # the half line is gone
 
 
 def test_without_a_terminal_nobody_can_answer(monkeypatch, capsys):
@@ -239,8 +253,33 @@ def test_call_of_an_old_turn(terminal):
     p.begin_turn()
     d = asking.result()
     assert d.by == TURN_ENDED and d.prompt is None and "approve?" not in terminal.out()
+    p.end_turn(APPROVAL_CANCELLED)
+    late = Asking(p, turn=p._turn)  # after a Ctrl-C: too late, not cancelled itself
+    assert late.result().by == TURN_ENDED
+    p.begin_turn()
     late = Asking(p, turn=first)  # one that only gets its place in the queue now
     assert late.result().by == TURN_ENDED and "approve?" not in terminal.out()
+
+
+def test_a_call_after_a_ctrl_c_came_too_late():
+    """Also when its lookups were running at the Ctrl-C: it was never asked about."""
+    p = Policy(approver=lambda prompt, closed: True)
+    p.token_name = lambda chain, address: p.end_turn(APPROVAL_CANCELLED) or TokenName("unlisted", address)
+    d = decide(p, "safe_transaction", {**TX, "data": "0x095ea7b3" + "0" * 24 + "cd" * 20 + "1".rjust(64, "0")})
+    assert d.by == TURN_ENDED and d.prompt is None
+
+
+def test_an_approver_that_fails_leaves_no_prompt_open():
+    def broken(prompt, closed):
+        raise OSError("the terminal is gone")
+
+    p = Policy(approver=broken)
+    d = decide(p, "safe_transaction", TX)
+    assert not d.allowed and d.by == "unreadable-call" and p.log[-1]["allowed"] is False
+    ending = threading.Thread(target=p.end_turn, daemon=True)
+    ending.start()
+    ending.join(5)
+    assert not ending.is_alive()
 
 
 def _broker_call(rt, args):
@@ -306,6 +345,7 @@ def test_call_between_turns(connect_ws, mock):
         assert res["isError"] and "rule 'turn-ended'" in res["content"][0]["text"] and not asked
         with rt.agent.turn():
             assert not _broker_call(rt, TX).get("isError") and len(asked) == 1
+        assert not _broker_call(rt, TX).get("isError") and len(asked) == 1  # a repeat needs no question
         assert _broker_call(rt, {**TX, "request_id": "r2"})["isError"] and len(asked) == 1
         assert len([e for e in mock.s.ledger if e["kind"] == "tx"]) == 1
     finally:
@@ -467,8 +507,9 @@ def test_unsent_approval_is_forgotten(asked_ws):
         ({"isError": True, "content": [{"type": "text", "text": "guard: refused"}]}, 2),
         ({"isError": True, "content": [{"type": "text", "text": "the transaction may have been sent"}]}, 1),
         (OSError("connection reset"), 1),
+        (ConnectError("connect server unreachable", unsent=True), 2),
     ],
-    ids=["test_refused_send_is_forgotten", "said_unknown", "test_unknown_outcome_is_remembered"],
+    ids=["test_refused_send_is_forgotten", "said_unknown", "test_unknown_outcome_is_remembered", "never_left"],
 )
 def test_only_a_clear_refusal_is_forgotten(asked_ws, monkeypatch, answer, questions):
     rt, asked = asked_ws
@@ -482,6 +523,59 @@ def test_only_a_clear_refusal_is_forgotten(asked_ws, monkeypatch, answer, questi
     for _ in range(2):
         assert _broker_call(rt, TX)["isError"]
     assert len(asked) == questions
+
+
+def test_a_call_that_never_left_is_marked(mock, monkeypatch):
+    """No connection, or a session that couldn't be opened: the call itself wasn't sent. A reset during it isn't one."""
+    closed = socket.create_server(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{closed.getsockname()[1]}/mcp/"
+    closed.close()
+    with pytest.raises(ConnectError) as e:
+        ConnectClient(url, "t").call_tool_raw("safe_transaction", TX)
+    assert e.value.unsent
+    client = ConnectClient(mock.url, mock.token)
+    for error in (ConnectError("HTTP 500: x"), ValueError("not JSON")):
+        monkeypatch.setattr(client, "_rpc", lambda *a, error=error, **k: (_ for _ in ()).throw(error))
+        with pytest.raises(ConnectError) as e:
+            client.call_tool_raw("safe_transaction", TX)
+        assert e.value.unsent
+    client._initialized = True
+    monkeypatch.setattr(client, "_rpc", lambda *a, **k: (_ for _ in ()).throw(ConnectError("reset")))
+    with pytest.raises(ConnectError) as e:
+        client.call_tool_raw("safe_transaction", TX)
+    assert not e.value.unsent
+
+
+@pytest.mark.parametrize("tool", ["safe_transaction", "wallet_info"])
+def test_a_killed_commands_call_is_reported_unless_it_only_reads(asked_ws, tool):
+    rt, _ = asked_ws
+    told, got = [], []
+    rt.broker.on_refusal = lambda tool, args, rule: told.append(rule)
+    client = ConnectClient(rt.broker.url, rt.broker.token)
+    client.initialize()
+    args = TX if tool == "safe_transaction" else {}
+    with rt.broker._lock:  # a slow send ahead of it
+        t = threading.Thread(target=lambda: got.append(client.call_tool_raw(tool, args)))
+        t.start()
+        end = time.monotonic() + 10
+        while not rt.policy.log and time.monotonic() < end:
+            time.sleep(0.01)
+        rt.broker.command_killed()
+    t.join(10)
+    assert "was stopped (timed out) before it was sent" in got[0]["content"][0]["text"]
+    events = [(e["allowed"], e["by"]) for e in rt.agent.session.events() if e["type"] == "approval"]
+    if tool == "safe_transaction":
+        assert events == [(True, "user"), (False, "command-killed")] and len(told) == 1
+    else:
+        assert events == [] and told == []
+
+
+def test_the_prompt_shows_the_session_id_connect_gets(asked_ws):
+    rt, asked = asked_ws
+    rt.broker.session_id = "connect-launch"
+    args = {"chain": "gnosis", "priority_mech": LLM_MECH, "tool": "t", "prompt": "p", "session_id": "agent-one"}
+    ConnectClient(rt.broker.url, rt.broker.token).call_tool_raw("mech_request", {**args, "request_id": "m1"})
+    assert "session_id connect-launch\n" in asked[0] and "agent-one" not in asked[0]
 
 
 def test_deny_refuses_repeats(asked_ws):

@@ -143,10 +143,10 @@ ocb-agent --version
   - Arguments Connect ignores are listed as such. A call that also names a second, different address in one of them
     is refused without asking, and so are a mech request that names no chain or no mech, and a script's call with an
     argument Connect refuses.
-  - An answer counts only for the prompt it was typed at, while the turn that made the call runs. A call from a turn
-    that is over is refused (`turn-ended`).
+  - An answer counts only while the turn that made the call runs, and on macOS and Linux only for the prompt it was
+    typed at. A call that needs asking, from a turn that is over, is refused (`turn-ended`).
   - A repeat of a call Connect was sent (same `request_id`, same arguments) isn't asked about again in the same
-    process. After `--resume` it is.
+    process, also after its turn. After `--resume` it is.
   - A call nobody could answer (no terminal, end of input, the 10-minute timeout, Ctrl-C at the prompt) is refused as
     unanswered, not as declined.
 - **Session caps are Connect's, and the approval mode decides whether they're on.**
@@ -233,8 +233,9 @@ ocb-agent --version
   `.ocb-agent/cache` (`XDG_CACHE_HOME`, uv, pip, pre-commit, Go, Yarn, Deno, Playwright). A tool that ignores these
   variables can't write its cache on macOS.
 - **REPL commands:** `/compact`, `/cost` (model spend, each limit and what's left, blocked calls) and
-  `/exit`. Ctrl-C kills the running command and cancels an approval prompt (on native Windows, where stdin can't be
-  polled, the cancelled prompt's reader thread stays waiting and may take the next line). `--resume` prints a recap.
+  `/exit`. Ctrl-C kills the running command and cancels an approval prompt. On native Windows, where stdin can't be
+  polled, a prompt closed by Ctrl-C or by the end of its turn leaves its reader waiting, which may take the next line,
+  and input typed before a prompt can answer it. `--resume` prints a recap.
   Status lines (`[blocked]` calls, the recap) go to stderr. Output has colours only at a terminal.
 - **Errors** (a mistyped flag, a model provider that fails, a missing extra) print one `ocb-agent: error: ...` line
   and exit non-zero.

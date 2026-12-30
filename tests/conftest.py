@@ -57,7 +57,7 @@ def _no_token_lists(monkeypatch):
     def refused(slug):
         raise OSError("no network in tests")
 
-    monkeypatch.setattr(token_names.TokenNames.__init__, "__defaults__", (refused, token_names.LIST_WAIT_S))
+    monkeypatch.setattr(token_names.TokenNames.__init__, "__defaults__", (refused, token_names.LIST_WAIT_S, None))
 
 
 @pytest.fixture(autouse=True)
