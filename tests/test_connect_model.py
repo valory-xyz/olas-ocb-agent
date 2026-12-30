@@ -1691,7 +1691,7 @@ def test_the_mechs_text_is_shown_cleaned_and_classified_whole(head, kind):
     err = refusal.error()
     assert type(err) is (kind or model_mod.ConnectUnavailable)
     shown = str(err).split("reported: " if kind else "provider failed: ")[1].split(" (")[0].split("; it ")[0]
-    assert _clean(str(err)) and len(shown) <= 203 and "red [ocb-agent] fake line" in shown
+    assert _clean(str(err)) and len(shown) <= 203 and "[31m red [0m [ocb-agent] fake line" in shown
     assert len(str(err)) < 600
 
 

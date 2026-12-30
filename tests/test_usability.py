@@ -122,15 +122,15 @@ def test_the_agents_reason_is_one_bounded_line_without_terminal_escapes():
     from olas_ocb_agent.call_view import TEXT_MAX, clean_cut
 
     assert clean_cut(None) == "" and clean_cut("  ") == ""
-    assert clean_cut("pay\nthe\tmech\x07 \x1b[2J\x1b[31mnow\x1b[0m") == "pay the mech now"
-    assert clean_cut("a\x1b]0;title\x07b \x9b31mc ‮evil") == "a ]0;title b c evil"  # OSC, C1 CSI, bidi override
-    for end in ("", "\x07", "\x1b\\"):  # an OSC's text stays, finished or not
+    assert clean_cut("pay\nthe\tmech\x07 \x1b[2J\x1b[31mnow\x1b[0m") == "pay the mech [2J [31mnow [0m"
+    assert clean_cut("a\x1b]0;title\x07b \x9b31mc ‮evil") == "a ]0;title b 31mc evil"  # OSC, C1 CSI, bidi override
+    for end in ("", "\x07", "\x1b\\"):
         assert clean_cut("\x1b]rate limit exceeded" + end).startswith("]rate limit exceeded")
         assert clean_cut("pay \x1b]" + "x" * 5000 + end) == "pay ]" + "x" * 195 + f"... ({5006 + len(end)} characters)"
-    assert clean_cut("pay \x1b[31") == "pay [31" and clean_cut("pay \x9b31") == "pay 31"
+    assert clean_cut("pay \x1b[500 USDC") == "pay [500 USDC" and clean_cut("pay \x9b500 USDC") == "pay 500 USDC"
     assert clean_cut("x" * TEXT_MAX) == "x" * TEXT_MAX
     assert clean_cut("x" * 500) == "x" * TEXT_MAX + "... (500 characters)"
-    assert clean_cut("\x1b[31m" + "x" * 500).endswith("x... (505 characters)")  # the length as it was given
+    assert clean_cut("\x1b" + "x" * 500) == "x" * TEXT_MAX + "... (501 characters)"  # the length as it was given
     address = "0x" + "a" * 40
     assert clean_cut("x" * 170 + f" to {address}") == "x" * 170 + " to ... (216 characters)"
     assert clean_cut("x" * 154 + f" to {address} now") == "x" * 154 + f" to {address}... (204 characters)"
@@ -157,7 +157,9 @@ def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monk
         rt.policy.begin_turn()
         call = ["safe_transaction", "chain=gnosis", f"target={EOA}", "value=1"]
         assert pearl_cli.main([*call, "--reason", "top up\nthe EOA \x1b[31mfor gas"]) == 0
-        assert asked[-1].endswith('\n    agent\'s note (unverified): "top up the EOA for gas"')  # its own line, quoted
+        assert asked[-1].endswith(
+            '\n    agent\'s note (unverified): "top up the EOA [31mfor gas"'
+        )  # its own line, quoted
         assert pearl_cli.main([*call[:-1], "value=2", "--reason=refill"]) == 0
         assert asked[-1].endswith('\n    agent\'s note (unverified): "refill"')
         assert pearl_cli.main([*call[:-1], "value=3"]) == 0  # no reason given: none shown
