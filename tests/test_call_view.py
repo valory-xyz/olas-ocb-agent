@@ -296,6 +296,8 @@ def test_unreadable_decimals(decimals, capsys, answer):
     for data in (approve(), transfer_from()):
         prompt, _ = ask("safe_transaction", safe(data=data), token_name=names())
         assert "\n    amount or NFT id: 5\n" in prompt and f"unlisted token  {A}\n" in prompt
+    prompt, _ = ask("safe_transaction", safe(data=transfer_from(n=UNLIMITED)), token_name=names())
+    assert f"\n    amount or NFT id: {UNLIMITED}\n" in prompt  # only an approve can be unlimited
     assert "amount     25000000 base units\n" in ask("safe_transaction", safe(data=transfer()), token_name=names())[0]
     err = capsys.readouterr().err
     assert "couldn't read a token's decimals through the RPC of gnosis" in err and "SECRET" not in err

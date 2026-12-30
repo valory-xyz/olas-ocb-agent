@@ -37,6 +37,7 @@ from olas_ocb_agent.policy import REST_VALUE_ROUTES, VALUE_TOOLS, Policy, argume
 from olas_ocb_agent.token_names import known_table
 
 A, B, C, SAFE = ("0x" + pair * 20 for pair in ("aB", "cd", "e1", "5a"))
+CHAIN_ID = 100  # Gnosis
 DIGEST = "0x" + "11" * 32
 TERMS = MechTerms("native", 10**17)
 SESSION = "connect-2b1f6c1e-5d0a-4c57-9f5e-0a1b2c3d4e5f"  # in the form Connect mints them
@@ -149,6 +150,13 @@ def simulated(call) -> dict:
 def chain_stand_in(signed):
     """An RPC that keeps each signed transaction in `signed` and answers that it wasn't taken."""
 
+    answers = {
+        "eth_chainId": hex(CHAIN_ID),
+        "eth_getCode": "0x",
+        "eth_getBlockByNumber": BLOCK,
+        "eth_call": "0x" + word(1),
+    }
+
     def rpc(method, params):
         if method == "eth_sendRawTransaction":
             signed.append(HexBytes(params[0]))
@@ -156,9 +164,7 @@ def chain_stand_in(signed):
         if method == "eth_simulateV1":
             result = [{"calls": [simulated(call) for call in params[0]["blockStateCalls"][0]["calls"]]}]
         else:
-            result = {"eth_chainId": "0x64", "eth_getCode": "0x", "eth_getBlockByNumber": BLOCK}.get(
-                method, "0x" + word(1) if method == "eth_call" else "0x1"
-            )
+            result = answers.get(method, "0x1")
         return {"jsonrpc": "2.0", "id": 1, "result": result}
 
     return rpc
@@ -190,7 +196,7 @@ def rig():
     patch.setattr(connect.testing, "TEST_INTERFACE", switches.PRODUCTION)  # as released, not Connect's test settings
 
     rpc = chain_stand_in(signed)
-    chain = connect.testing.chain("gnosis", "http://127.0.0.1:1", 100, SAFE, "xDAI", transport=rpc)
+    chain = connect.testing.chain("gnosis", "http://127.0.0.1:1", CHAIN_ID, SAFE, "xDAI", transport=rpc)
     app = connect.testing.build(chains=[chain])
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -290,19 +296,17 @@ def signed_call(rig) -> dict:
 
 def check_signed(rig, view, answer):
     """What Connect signed is what the prompt's view says."""
-    used = view.used
+    said = says(view)
     if view.kind == "digest":
         *rs, v = HexBytes(re.search(r"0x[0-9a-f]{130}", answer)[0])
         signature = keys.Signature(bytes([*rs, v - 27]))
-        key = signature.recover_public_key_from_msg_hash(bytes(HexBytes(used["digest"])))
+        key = signature.recover_public_key_from_msg_hash(bytes.fromhex(said["digest"]))
         assert key.to_checksum_address() == rig.signer
         return
     call = signed_call(rig)
-    assert used.get("gas") in (None, call.pop("gas"))
-    via_safe = view.tool == "safe_transaction"
-    to = used["target" if via_safe else "to"].lower()
-    said = {"chain": 100, "to": to, "value": view.coin, "data": view.calldata, "via_safe": via_safe}
-    assert call == said | {"operation": used.get("operation") or 0}
+    assert said["gas"] in (None, call.pop("gas"))
+    sent = {"chain": CHAIN_ID, "to": said["address"].lower(), "value": said["value"], "data": said["data"]}
+    assert call == sent | {"operation": said["operation"] or 0, "via_safe": said["kind"] == "safe"}
 
 
 # what reaches Connect's signer and is refused there; everything else that reaches it is signed

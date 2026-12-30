@@ -77,8 +77,8 @@ class CallView:
 # ---- text that is safe in the user's terminal --------------------------------------------------------------------
 
 TEXT_MAX = 200  # characters shown of any one value; a valid address, amount or digest is shorter
-# CSI and OSC sequences, only when finished: an unfinished one must not take the text after it
-_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x9b[0-?]*[ -/]*[@-~]")
+# colours and cursor moves, removed whole; other escape sequences can hold text, so they only lose what can't be seen
+_ESCAPES = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 # printable by Unicode, drawn as empty space or not at all (variation selectors, say)
 _BLANKS = frozenset(
     "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0\U00013441\U00013442\U00016fe4\U0001d159"
@@ -409,11 +409,10 @@ def _transfer_lines(view: CallView) -> list[str]:
     if view.owner:
         lines.append(_field("from", view.owner))
     lines.append(_field("spender" if view.kind == "approve" else "recipient", view.recipient))
-    maybe_nft = view.kind != "transfer" and view.token.decimals is None
-    if maybe_nft and view.amount != MAX_UINT:
-        lines.append(f"amount or NFT id: {view.amount}")
-    elif view.kind == "approve" and view.amount == MAX_UINT:
+    if view.kind == "approve" and view.amount == MAX_UINT:
         lines.append(_field("amount", f"unlimited {shown(view.token.symbol) if view.token.symbol else ''}".strip()))
+    elif view.kind != "transfer" and view.token.decimals is None:
+        lines.append(f"amount or NFT id: {view.amount}")
     else:
         lines.append(_field("amount", _units(view.amount, view.token)))
     if "value" in view.used:

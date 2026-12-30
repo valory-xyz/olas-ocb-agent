@@ -123,11 +123,11 @@ def test_the_agents_reason_is_one_bounded_line_without_terminal_escapes():
 
     assert clean_cut(None) == "" and clean_cut("  ") == ""
     assert clean_cut("pay\nthe\tmech\x07 \x1b[2J\x1b[31mnow\x1b[0m") == "pay the mech now"
-    assert clean_cut("a\x1b]0;title\x07b \x9b31mc ‮evil") == "ab c evil"  # OSC, C1 CSI, bidi override
-    assert clean_cut("a \x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\ b") == "a link b"  # OSC with its other ending
-    assert clean_cut("\x1b]rate limit exceeded") == "]rate limit exceeded"  # unfinished: the text stays
+    assert clean_cut("a\x1b]0;title\x07b \x9b31mc ‮evil") == "a ]0;title b c evil"  # OSC, C1 CSI, bidi override
+    for end in ("", "\x07", "\x1b\\"):  # an OSC's text stays, finished or not
+        assert clean_cut("\x1b]rate limit exceeded" + end).startswith("]rate limit exceeded")
+        assert clean_cut("pay \x1b]" + "x" * 5000 + end) == "pay ]" + "x" * 195 + f"... ({5006 + len(end)} characters)"
     assert clean_cut("pay \x1b[31") == "pay [31" and clean_cut("pay \x9b31") == "pay 31"
-    assert clean_cut("pay the mech \x1b]" + "x" * 5000) == "pay the mech ]" + "x" * 186 + "... (5015 characters)"
     assert clean_cut("x" * TEXT_MAX) == "x" * TEXT_MAX
     assert clean_cut("x" * 500) == "x" * TEXT_MAX + "... (500 characters)"
     assert clean_cut("\x1b[31m" + "x" * 500).endswith("x... (505 characters)")  # the length as it was given
