@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import urllib.request
+from collections.abc import Callable
 from dataclasses import replace
 
 from . import __version__
@@ -20,11 +21,11 @@ from .chains import OLAS_EVM_CHAINS
 from .connect_client import NO_REDIRECTS
 
 LISTS_URL = "https://tokens.coingecko.com/{slug}/all.json"
-LIST_WAIT_S = 5.0  # how long a prompt waits for a list
+LOOKUP_WAIT_S = 5.0  # how long a prompt waits for a token's name and decimals
 DOWNLOAD_S = 120.0  # how long its download may take: a later prompt finds it done
 STALLED_S = 10.0  # how long the download may go without an answer: a dead connection makes way for a new one
 LIST_MAX_BYTES = 10 * 1024 * 1024
-RPC_TIMEOUT_S = 5.0
+RPC_TIMEOUT_S = 5.0  # per socket step
 DECIMALS = "0x313ce567"  # decimals()
 MAX_DECIMALS = 77  # 10**77 is the largest power of ten in a uint256
 AGENT = "olas-ocb-agent"
@@ -100,63 +101,59 @@ def known_table(entry) -> dict[str, TokenName]:
 class TokenNames:
     """(chain, address) -> TokenName. chains: GET /wallet's `chains` at the session's start."""
 
-    def __init__(self, chains: dict, fetch=fetch_list, wait: float = LIST_WAIT_S, warn: Warnings | None = None):
-        self._chains, self._fetch, self._wait = chains, fetch, wait
+    def __init__(self, chains: dict, fetch=fetch_list, wait: float = LOOKUP_WAIT_S, warn: Warnings | None = None):
+        self._chains, self._fetch, self._wait = {c.lower(): e for c, e in chains.items()}, fetch, wait
         self._warn = warn or Warnings()
-        self._known = {c.lower(): known_table(e) for c, e in chains.items()}
-        self._lists: dict[str, dict[str, TokenName]] = {}  # by slug, once loaded
-        self._loading: dict[str, threading.Thread] = {}
-        self._decimals: dict[tuple[str, str], int] = {}
-        self._failed: dict[str, Exception] = {}  # by slug: why the last download failed, until it is said
+        self._known = {c: known_table(e) for c, e in self._chains.items()}
+        # by a list's slug, or a token's (chain, address):
+        self._read: dict = {}  # what was read, kept for the session
+        self._reading: dict[object, threading.Thread] = {}
+        self._failed: dict[object, Exception] = {}  # why the last read failed, until it is said
 
     def __call__(self, chain: str, address: str) -> TokenName:
         chain, key = chain.lower(), address.lower()
-        listed = self._known.get(chain, {}).get(key)
-        tokens = None if listed else self._list(chain)
-        listed = listed or (tokens or {}).get(key)
+        slug = info.token_list if (info := OLAS_EVM_CHAINS.get(chain)) else None
+        listed = self._known.get(chain, {}).get(key) or self._read.get(slug, {}).get(key)
+        if not listed:
+            end = time.monotonic() + self._wait  # one wait for both reads, so they run side by side
+            if has_rpc := chain in self._chains:  # any other name is only the agent's text
+                self._start((chain, key), lambda: read_decimals(self._chains[chain]["rpc"], address, RPC_TIMEOUT_S))
+            tokens = self._list(slug, end) if slug else None
+            listed = (tokens or {}).get(key)
         if listed:
             return replace(listed, address=address)  # as the call gives it
-        status = "unchecked" if tokens is None else "unlisted"
-        return TokenName(status, address, decimals=self._read_decimals(chain, address))
+        what = f"a token's decimals through the RPC of {chain}"
+        decimals = self._result((chain, key), what, end) if has_rpc else None
+        return TokenName("unchecked" if tokens is None else "unlisted", address, decimals=decimals)
 
-    def _list(self, chain: str) -> dict[str, TokenName] | None:
-        """The chain's list; None when there is none, or it isn't here in time (a later prompt looks again)."""
-        slug = info.token_list if (info := OLAS_EVM_CHAINS.get(chain)) else None
-        if slug is None or slug in self._lists:
-            return self._lists.get(slug)
-        thread = self._loading.get(slug)
-        if thread is None or not thread.is_alive():
-            thread = self._loading[slug] = threading.Thread(target=self._load, args=(slug,), daemon=True)
+    def _list(self, slug: str, end: float) -> dict[str, TokenName] | None:
+        """A chain's list; None when it isn't here in time (a later prompt looks again)."""
+        self._start(slug, lambda: parse_list(self._fetch(slug)))
+        return self._result(slug, f"CoinGecko's token list for {slug}", end, lambda e: f"{type(e).__name__}: {e}")
+
+    def _start(self, key, read: Callable) -> None:
+        """Reads in a thread, so that a prompt can stop waiting for it; once, unless it failed."""
+        thread = self._reading.get(key)
+        if key not in self._read and (thread is None or not thread.is_alive()):
+            thread = self._reading[key] = threading.Thread(target=self._run, args=(key, read), daemon=True)
             thread.start()
-        thread.join(self._wait)
-        what = f"CoinGecko's token list for {slug}"
-        if e := self._failed.pop(slug, None):  # said here, before the prompt is up, not from the download's thread
-            self._warn(what, f"{type(e).__name__}: {e}")
-        if thread.is_alive():
-            self._warn(what, f"not here after {self._wait:g} seconds; its download goes on")
-        return self._lists.get(slug)
 
-    def _load(self, slug: str) -> None:
+    def _run(self, key, read: Callable) -> None:
         try:
-            self._lists[slug] = parse_list(self._fetch(slug))
-            self._failed.pop(slug, None)  # an earlier download's
-        except Exception as e:  # noqa: BLE001 - down, slow, too large or not a list: the prompt says it is unchecked
-            self._failed[slug] = e
+            self._read[key] = read()
+            self._failed.pop(key, None)  # an earlier read's
+        except Exception as e:  # noqa: BLE001 - down, slow, too large or of another shape: the prompt shows it
+            self._failed[key] = e
 
-    def _read_decimals(self, chain: str, address: str) -> int | None:
-        """The token's own decimals(), read once; None when it can't be read (the next prompt tries again)."""
-        key = (chain, address.lower())
-        if key not in self._decimals:
-            entry = next((e for c, e in self._chains.items() if c.lower() == chain), None)
-            if entry is None:  # not a chain of Connect's: no RPC to ask, and its name is only the agent's text
-                return None
-            try:
-                n = read_decimals(entry["rpc"], address, RPC_TIMEOUT_S)
-            except READ_ERRORS as e:
-                self._warn(f"a token's decimals through the RPC of {chain}", e)
-                return None
-            self._decimals[key] = n
-        return self._decimals[key]
+    def _result(self, key, what: str, end: float, why: Callable = lambda e: e):
+        """What was read, None when it failed or isn't here by `end`, with a warning."""
+        thread = self._reading[key]
+        thread.join(max(0, end - time.monotonic()))
+        if e := self._failed.pop(key, None):  # said here, before the prompt is up, not from the read's thread
+            self._warn(what, why(e))
+        if thread.is_alive():
+            self._warn(what, f"not here after {self._wait:g} seconds; still being read")
+        return self._read.get(key)
 
 
 def eth_call(rpc: str, to: str, data: str, timeout: float) -> str:

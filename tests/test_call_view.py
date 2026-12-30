@@ -4,6 +4,7 @@ import http.client
 import json
 import re
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -627,11 +628,41 @@ def test_a_slow_list_is_waited_for_once_and_used_when_it_arrives(decimals, capsy
     look = names(fetch=fetch, wait=0.2)
     assert look("gnosis", A).status == "unchecked" and look("gnosis", A).status == "unchecked"
     assert calls == ["xdai"]
-    assert capsys.readouterr().err.count("not here after 0.2 seconds; its download goes on") == 1
+    assert capsys.readouterr().err.count("not here after 0.2 seconds; still being read") == 1
     release.set()
-    look._loading["xdai"].join(5)
+    look._reading["xdai"].join(5)
     assert look("gnosis", A) == TokenName("listed", A, "X", "Token X", 2) and calls == ["xdai"]
-    assert token_names.LIST_WAIT_S == 5.0 < token_names.DOWNLOAD_S
+    assert token_names.LOOKUP_WAIT_S == 5.0 < token_names.DOWNLOAD_S
+
+
+def test_the_list_and_the_decimals_share_one_wait(monkeypatch, capsys):
+    release, asked = threading.Event(), []
+
+    def eth_call(rpc, to, data, timeout):
+        asked.append(to)
+        release.wait(10)
+        return hex(6)
+
+    monkeypatch.setattr(token_names, "eth_call", eth_call)
+    look = names(fetch=lambda slug: release.wait(10) and listing(), wait=0.5)
+    start = time.monotonic()
+    assert look("gnosis", A) == TokenName("unchecked", A)
+    assert 0.5 <= time.monotonic() - start < 0.9
+    err = capsys.readouterr().err
+    assert "token list for xdai (not here after 0.5" in err and "decimals through the RPC of gnosis (not here" in err
+    release.set()
+    for thread in look._reading.values():
+        thread.join(5)
+    assert look("gnosis", A) == TokenName("unlisted", A, decimals=6) and asked == [A]
+
+
+def test_a_listed_token_does_not_wait_for_its_own_decimals(monkeypatch, capsys):
+    release = threading.Event()
+    monkeypatch.setattr(token_names, "eth_call", lambda *a: release.wait(10) and hex(6))
+    start = time.monotonic()
+    assert names(fetch=lambda slug: listing((A, USDCE)), wait=5)("gnosis", A).status == "listed"
+    assert time.monotonic() - start < 2 and capsys.readouterr().err == ""
+    release.set()
 
 
 def test_a_late_failure_is_said_before_the_next_prompt_not_over_this_one(capsys):
@@ -644,7 +675,7 @@ def test_a_late_failure_is_said_before_the_next_prompt_not_over_this_one(capsys)
     look = names(fetch=fetch, wait=0.1)
     look("gnosis", A)
     release.set()
-    look._loading["xdai"].join(5)
+    look._reading["xdai"].join(5)
     assert "OSError" not in capsys.readouterr().err
     look("gnosis", A)
     assert "couldn't read CoinGecko's token list for xdai (OSError: down)" in capsys.readouterr().err

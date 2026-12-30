@@ -342,8 +342,9 @@ The policy sits in front of Connect's checks, never instead of them.
 - **Refused before asking** (in `ask` only): `second-address` (an ignored argument holds an address other than those
   the call acts on), `missing-chain`, `missing-mech`, and `refused-argument` (a script's call with an argument Connect refuses).
 - **Token names** (`token_names.py`) are looked up by address: Connect's `known_tokens` in `GET /wallet`, then
-  CoinGecko's list for the chain, loaded when a prompt first needs it, waited for at most 5 seconds (a slower
-  download goes on, and a later prompt uses it), kept in memory only. A name the token gives itself is never shown.
+  CoinGecko's list for the chain, loaded when a prompt first needs it, kept in memory only. A token's own decimals
+  are read beside it, and the prompt waits at most 5 seconds for both (a slower read goes on, and a later prompt uses
+  it). A name the token gives itself is never shown.
   Only Connect's table says that a token is a USD stablecoin, so only its tokens get a dollar value. A lookup that
   fails leaves its line out or says so, and warns on stderr, once per cause, without the agent's text or an RPC's URL.
 - **An answer belongs to its prompt and its turn** (in `ask` only). Each call carries the turn it arrived in, noted

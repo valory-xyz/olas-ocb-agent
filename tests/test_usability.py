@@ -157,9 +157,7 @@ def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monk
         rt.policy.begin_turn()
         call = ["safe_transaction", "chain=gnosis", f"target={EOA}", "value=1"]
         assert pearl_cli.main([*call, "--reason", "top up\nthe EOA \x1b[31mfor gas"]) == 0
-        assert asked[-1].endswith(
-            '\n    agent\'s note (unverified): "top up the EOA [31mfor gas"'
-        )  # its own line, quoted
+        assert asked[-1].endswith('\n    agent\'s note (unverified): "top up the EOA [31mfor gas"')
         assert pearl_cli.main([*call[:-1], "value=2", "--reason=refill"]) == 0
         assert asked[-1].endswith('\n    agent\'s note (unverified): "refill"')
         assert pearl_cli.main([*call[:-1], "value=3"]) == 0  # no reason given: none shown
