@@ -1,0 +1,337 @@
+"""The approval prompt against the released Connect: what it says is what Connect's signer or mech sender gets.
+
+Not part of the normal suite (its name isn't test_*.py): it needs Python 3.11+ and an environment with `olas-connect`
+beside this checkout. scripts/check_released_connect.sh makes one and runs it.
+
+Every call goes through the real broker and policy to the real Connect server, whose signer and mech sender are
+replaced by recorders. The keys are Connect's own throwaway test keys, its chain answers nothing real, and nothing is
+signed or sent.
+"""
+
+import json
+import re
+import socket
+import threading
+import time
+from types import SimpleNamespace
+
+import connect.testing
+import pytest
+import uvicorn
+from connect import switches
+from connect.mech import MechService
+from connect.mech_allowances import deposit_cap
+from connect.mech_budget import DEFAULT_MAX_PAYMENT
+from connect.mech_types import PricedMech
+from connect.signer import Signer, SignerError
+
+from olas_ocb_agent.broker import Broker
+from olas_ocb_agent.call_view import HIDDEN, REST_ARGUMENTS, MechTerms, TokenName, view_call
+from olas_ocb_agent.caps import SessionCaps
+from olas_ocb_agent.connect_client import ConnectClient, ConnectError
+from olas_ocb_agent.policy import REST_VALUE_ROUTES, VALUE_TOOLS, Policy, arguments_from, read_only_from
+from olas_ocb_agent.token_names import known_table
+
+A, B, C, SAFE = ("0x" + pair * 20 for pair in ("aB", "cd", "e1", "5a"))
+DIGEST = "0x" + "11" * 32
+TERMS = MechTerms("native", 10**17)
+SESSION = "connect-2b1f6c1e-5d0a-4c57-9f5e-0a1b2c3d4e5f"  # in the form Connect mints them
+RECORDED = "recorded, not sent"
+
+
+def word(v) -> str:
+    return (v[2:].lower() if isinstance(v, str) else f"{v:x}").rjust(64, "0")
+
+
+TRANSFER = "a9059cbb" + word(B) + word(25)
+TRANSFER_FROM = "23b872dd" + word(C) + word(B) + word(7)
+
+VALUES = [
+    0,
+    7,
+    "7",
+    "0x10",
+    5.0,
+    2.0**53,
+    1e18,
+    1.5,
+    -1,
+    "-1",
+    "1e18",
+    "ten",
+    " 5 ",
+    "+5",
+    "1_000",
+    True,
+    None,
+    "",
+    2**256,
+]
+DATA = [
+    "0x",
+    "",
+    None,
+    TRANSFER,
+    "0x" + TRANSFER,
+    "0X" + TRANSFER.upper(),
+    "0x" + TRANSFER_FROM,
+    "0xabcd",
+    "0xzz",
+    "0x1",
+    " ab",
+]
+SEND = {"chain": ["gnosis", "Gnosis", "nowhere"], "value": VALUES, "data": DATA, "request_id": ["r1", "", None]}
+INTENT = [{"recipients": [A]}, None]
+# every argument Connect takes, by surface and tool, with the values to try
+CASES = {
+    ("mcp", "safe_transaction"): {
+        **SEND,
+        "target": [A, A.lower(), "", None, "0x12"],
+        "to": [B, ""],  # given alone: another name for target
+        "intent": INTENT,
+        "operation": [0, 1, 1.0, 2],
+        "payload_id": ["preflight", "unknown"],
+    },
+    ("mcp", "send_transaction"): {**SEND, "to": [B, "", None, "0x12"]},
+    ("mcp", "sign_message"): {"digest": [DIGEST, DIGEST[2:], "0x11", ""]},
+    ("mcp", "mech_request"): {
+        "prompt": ["will it rain?"],
+        "tool": ["a-tool"],
+        "chain": ["gnosis"],
+        "priority_mech": [B],
+        "auto_deposit": [True, False, None],
+        "timeout": [30],
+        "max_payment": [None, "", *(v for v in VALUES if v not in (None, ""))],
+        "request_id": ["r1", None],
+        "session_id": [SESSION],
+    },
+    ("rest", "safe_transaction"): {
+        **SEND,
+        "target": [A, "0x12"],
+        "intent": INTENT,
+        "payload_id": ["preflight", "unknown"],
+        "gas": [90_000],
+        "wait_for_receipt": [True, False],
+        "timeout": [3],
+        "action_id": ["a1"],
+    },
+    ("rest", "sign_message"): {"digest": [DIGEST, "0x11"]},
+}
+BASE = {
+    "safe_transaction": {"chain": "gnosis", "target": A},
+    "send_transaction": {"chain": "gnosis", "to": A},
+    "sign_message": {},
+    "mech_request": {"chain": "gnosis", "priority_mech": A, "prompt": "p", "tool": "t"},
+}
+
+
+@pytest.fixture(scope="module")
+def rig():
+    """The released Connect with recorders in place of its senders, behind OCB's broker."""
+    recorded, decisions = [], []
+
+    def recorder(kind):
+        def record(self, *args, **kwargs):
+            recorded.append((kind, args, kwargs))
+            raise SignerError(RECORDED)
+
+        return record
+
+    patch = pytest.MonkeyPatch()
+    for owner, name, kind in [
+        (Signer, "send", "eoa"),
+        (Signer, "send_via_safe", "safe"),
+        (Signer, "sign_digest", "digest"),
+        (MechService, "request", "mech"),
+    ]:
+        assert callable(getattr(owner, name))
+        patch.setattr(owner, name, recorder(kind))
+    patch.setattr(connect.testing, "TEST_INTERFACE", switches.PRODUCTION)  # as released, not Connect's test settings
+
+    def rpc(method, params):
+        return {"jsonrpc": "2.0", "id": 1, "result": "0x" + word(1)}
+
+    chain = connect.testing.chain("gnosis", "http://127.0.0.1:1", 100, SAFE, "xDAI", transport=rpc)
+    app = connect.testing.build(chains=[chain])
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(app.server, log_level="error"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 30
+    while not server.started:
+        assert thread.is_alive() and time.monotonic() < deadline, "Connect's server didn't start"
+        time.sleep(0.02)
+    upstream = ConnectClient(f"http://127.0.0.1:{listener.getsockname()[1]}/mcp/", app.token)
+    tools = upstream.list_tools()
+    policy = Policy(
+        caps=SessionCaps(allow_sign_message=True),
+        approver=lambda prompt, closed: True,
+        arguments=arguments_from(tools),
+        read_only=read_only_from(tools),
+        token_name=lambda chain, address: TokenName("listed", address, "TKN", "Token", 0),
+        mech_terms=lambda chain, mech: TERMS,
+    )
+    check = policy.check
+    policy.check = lambda *a, **kw: decisions.append(check(*a, **kw)) or decisions[-1]
+    broker = Broker(upstream, policy).start()
+    policy.begin_turn()
+    yield SimpleNamespace(
+        tools=tools,
+        upstream=upstream,
+        policy=policy,
+        client=ConnectClient(broker.url, broker.token),
+        recorded=recorded,
+        decisions=decisions,
+    )
+    broker.stop()
+    server.should_exit = True
+    thread.join(10)
+    patch.undo()
+
+
+def ask(rig, surface, tool, args):
+    """(OCB's decision, what Connect's sender got or None, Connect's answer)."""
+    rig.recorded.clear(), rig.decisions.clear(), rig.policy.approved.clear()
+    try:
+        if surface == "mcp":
+            answer = json.dumps(rig.client.call_tool_raw(tool, args))
+        else:
+            route = next(r for r, t in REST_VALUE_ROUTES.items() if t == tool)
+            answer = json.dumps(rig.client.rest("POST", route, args))
+    except ConnectError as e:
+        answer = str(e)
+    assert len(rig.decisions) == 1 and len(rig.recorded) <= 1
+    return rig.decisions[0], (rig.recorded or [None])[0], answer
+
+
+def got(record) -> dict:
+    """What Connect's sender was called with, in one form for every sender."""
+    kind, args, kw = record
+    if kind == "digest":
+        return {"kind": kind, "digest": bytes(args[0]).hex()}
+    if kind == "mech":
+        named = {k: kw[k] for k in ("chain", "priority_mech", "auto_deposit", "timeout", "request_id", "session_id")}
+        return {"kind": kind, "prompt": args[0], "tool": args[1], "max_payment": kw["max_payment"], **named}
+    data = kw["data"].lower().removeprefix("0x")
+    sent = {"kind": kind, "chain": args[0], "address": args[1], "value": kw["value"], "data": data}
+    return sent | {k: kw.get(k) or None for k in ("request_id", "intent", "gas", "operation")}
+
+
+def says(view) -> dict:
+    """The same, as the prompt's view has it."""
+    used = view.used
+    if view.kind == "digest":
+        return {"kind": "digest", "digest": used["digest"].removeprefix("0x")}
+    if view.kind == "mech":
+        given = {k: used.get(k) for k in ("chain", "priority_mech", "prompt", "tool", "request_id", "session_id")}
+        deposit = used.get("auto_deposit") is not False
+        return {"kind": "mech", **given, "auto_deposit": deposit, "timeout": used.get("timeout", 300)}
+    kind, key = ("safe", "target") if view.tool == "safe_transaction" else ("eoa", "to")
+    sent = {"kind": kind, "chain": used["chain"], "address": used[key], "value": view.coin, "data": view.calldata}
+    return sent | {k: used.get(k) or None for k in ("request_id", "intent", "gas", "operation")}
+
+
+CALLS = [
+    pytest.param(surface, tool, name, value, id=f"{surface}-{tool}-{name}-{i}")
+    for (surface, tool), arguments in CASES.items()
+    for name, values in arguments.items()
+    for i, value in enumerate(values)
+]
+
+
+@pytest.mark.parametrize(("surface", "tool", "name", "value"), CALLS)
+def test_prompt_matches_connect(rig, surface, tool, name, value):
+    args = BASE[tool] | {name: value}
+    if (tool, name) == ("safe_transaction", "to"):
+        del args["target"]
+    if value == "preflight":  # an id Connect gave for this very call
+        checked = rig.upstream.call_tool("preflight_transaction", {**BASE[tool], "value": 7, "data": "0xabcd"})
+        args |= {"value": 7, "data": "0xabcd", name: checked["payload_id"]}
+    d, record, answer = ask(rig, surface, tool, args)
+    assert d.by == "user" and d.view.args_checked and not d.view.ignored
+    if record is None:
+        assert RECORDED not in answer
+        # Connect refused it. An amount it refuses is never shown as one that could be sent
+        if name == "value":
+            assert d.view.coin is None and "not a valid amount" in d.prompt
+        if name == "max_payment":
+            assert d.view.max_price is None and "not a valid amount" in d.prompt
+        return
+    sent = got(record)
+    if sent["kind"] == "mech":
+        payment = sent.pop("max_payment")  # None: Connect's default. An empty one reaches it as 0, less than we show
+        assert payment == d.view.max_price or (args.get("max_payment") in (None, "") and not payment)
+        assert d.view.max_price is not None
+    if name == "data" and d.view.calldata is None:  # not hex: shown as given, and Connect's signer gets it as given
+        assert "(not plain hex)" in d.prompt and sent.pop("data") == value.lower().removeprefix("0x")
+        assert {k: v for k, v in says(d.view).items() if k != "data"} == sent
+    else:
+        assert says(d.view) == sent
+    if name == "data" and value and value[-8:] == TRANSFER[-8:]:
+        assert (d.view.kind, d.view.recipient, d.view.amount, d.view.token.address) == ("transfer", B, 25, A)
+    if name == "data" and value and value[-8:] == TRANSFER_FROM[-8:]:
+        assert (d.view.kind, d.view.owner, d.view.recipient, d.view.amount) == ("transferFrom", C, B, 7)
+
+
+def test_every_argument_has_a_case(rig):
+    """A value tool or an argument Connect adds fails here until it has a case, and a line in the prompt."""
+    value_tools = {t["name"] for t in rig.tools} - rig.policy.read_only
+    assert value_tools == VALUE_TOOLS == {tool for surface, tool in CASES if surface == "mcp"}
+    for (surface, tool), cases in CASES.items():
+        live = rig.policy.arguments[tool] | HIDDEN.get(tool, set()) if surface == "mcp" else REST_ARGUMENTS[tool]
+        assert set(cases) == live, (surface, tool)
+
+
+@pytest.mark.parametrize("tool", sorted(REST_ARGUMENTS))
+def test_the_script_routes_take_what_ocb_says(rig, tool):
+    """Connect names what a route takes when it refuses an argument; OCB refuses the same ones before asking."""
+    route = next(r for r, t in REST_VALUE_ROUTES.items() if t == tool)
+    args = BASE[tool] | {"digest": DIGEST} if tool == "sign_message" else BASE[tool]
+    with pytest.raises(ConnectError) as refused:
+        rig.upstream.rest("POST", route, args | {"nope": 1})
+    takes = re.search(r"this call takes ([a-z_, ]+)", str(refused.value))
+    assert takes, f"Connect's refusal no longer names the arguments: {refused.value}"
+    assert set(takes[1].split(", ")) == REST_ARGUMENTS[tool]
+    d, record, _ = ask(rig, "rest", tool, args | {"nope": 1})
+    assert d.by == "refused-argument" and record is None
+
+
+@pytest.mark.parametrize("tool", sorted(VALUE_TOOLS))
+def test_an_ignored_argument_changes_nothing(rig, tool):
+    args = BASE[tool] | ({"digest": DIGEST} if tool == "sign_message" else {})
+    _, plain, _ = ask(rig, "mcp", tool, args)
+    d, record, _ = ask(rig, "mcp", tool, args | {"nope": 1})
+    assert d.view.ignored == {"nope": 1} and "ignored by Connect: nope 1" in d.prompt
+    assert got(record) == got(plain)
+
+
+def test_connect_sends_to_the_target_when_to_differs(rig):
+    """The address OCB calls ignored is the one Connect ignores; OCB refuses the call before asking."""
+    args = BASE["safe_transaction"] | {"to": B}
+    with pytest.raises(ConnectError, match=RECORDED):
+        rig.upstream.call_tool("safe_transaction", args)
+    assert got(rig.recorded[-1])["address"] == A
+    d, record, _ = ask(rig, "mcp", "safe_transaction", args)
+    assert d.by == "second-address" and record is None
+
+
+@pytest.mark.parametrize("kind", list(DEFAULT_MAX_PAYMENT))
+def test_the_deposit_shown_is_never_below_connects(kind):
+    default = DEFAULT_MAX_PAYMENT[kind]
+    for given in (None, 1, default // 2, default, default * 3, default * 50):
+        args = BASE["mech_request"] | ({} if given is None else {"max_payment": given})
+        view = view_call("mech_request", args, "mcp", mech=lambda chain, mech: MechTerms("native", default))
+        limit = default if given is None else given
+        for rate in {1, limit // 20 or 1, limit // 2 or 1, limit}:  # Connect refuses a price above max_payment
+            priced = PricedMech(mech=A, service_id=1, rate=rate, payment_type=kind.value)
+            assert deposit_cap(priced, limit) <= view.max_deposit
+
+
+def test_known_tokens_shape(rig):
+    """Connect's own table of tokens, once it has one: every entry must be one OCB can use."""
+    for chain in rig.upstream.rest("GET", "/wallet")["chains"].values():
+        known = chain.get("known_tokens")
+        if known is not None:
+            assert isinstance(known, dict) and len(known_table(chain)) == len(known)
+            assert all(isinstance(t["usd_stable"], bool) for t in known.values())
