@@ -1,0 +1,493 @@
+"""One structured view of a value call, read by the rules Connect uses.
+
+The approval prompt, the session log's summary and the test against the released Connect all use it: nothing else
+reads a call for them. The lookups it needs (token names, a mech's terms) are passed in; without them it reads nothing
+from the network.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+from typing import Literal, NamedTuple
+
+from .chains import NATIVE, fmt_amount, native_symbol, native_usd
+from .pearl_cli import UNLISTED
+
+Surface = Literal["mcp", "rest"]  # the tool call, or the route scripts use
+Kind = Literal["coin", "transfer", "approve", "transferFrom", "unread", "mech", "digest", "other"]
+
+SENDS = {"safe_transaction": "target", "send_transaction": "to"}  # each send tool's argument for the address called
+# arguments Connect's tools take but don't publish in their list
+HIDDEN = {
+    "safe_transaction": {*UNLISTED["safe_transaction"], "operation", "to"},
+    "mech_request": {"session_id"},
+}
+# what the script routes take; Connect refuses a body with anything else
+REST_ARGUMENTS = {
+    "safe_transaction": {
+        *("chain", "target", "value", "data", "intent", "request_id", "payload_id"),
+        *("gas", "wait_for_receipt", "timeout", "action_id"),
+    },
+    "sign_message": {"digest"},
+}
+# arguments shown under their own name; any other one the prompt has no line for is shown as `name: value`
+LABELLED = {
+    *("intent", "request_id", "payload_id", "operation", "gas", "wait_for_receipt", "timeout", "action_id"),
+    *("auto_deposit", "session_id"),
+}
+
+
+@dataclass(frozen=True)
+class TokenName:
+    status: Literal["listed", "unlisted", "unchecked"]  # unchecked: the list couldn't be loaded
+    address: str
+    symbol: str | None = None  # None unless listed
+    name: str | None = None
+    decimals: int | None = None  # unlisted or unchecked: read from the token, None if unreadable
+    usd_stable: bool = False
+
+
+class MechTerms(NamedTuple):
+    """What Connect's `mech_tools` says of a mech's payments."""
+
+    payment_token: str | None  # "native", a token address, or None when Connect knows none
+    default_max_payment: int | None
+
+
+@dataclass(frozen=True)
+class CallView:
+    """A value call as Connect will read it."""
+
+    tool: str
+    surface: Surface
+    used: dict[str, object]  # the arguments Connect acts on, under Connect's names
+    ignored: dict[str, object]
+    recipient: str | None  # who is paid: for a token transfer, not the token's contract
+    token: TokenName | None
+    amount: int | None  # base units
+    max_price: int | None  # mech requests only
+    max_deposit: int | None  # mech requests only; None: unknown, or auto_deposit is false
+    args_checked: bool  # False: Connect's live tool list couldn't be read
+    kind: Kind = "other"
+    coin: int | None = 0  # native coin a send carries, in wei; None: not a valid amount
+    owner: str | None = None  # transferFrom: whose tokens move
+    calldata: str | None = ""  # a send's calldata as bare hex; None: not plain hex
+    native_usd: float | None = None  # the chain's rough native price
+
+
+# ---- text that is safe in the user's terminal --------------------------------------------------------------------
+
+TEXT_MAX = 200  # characters shown of any text that isn't an address, an amount or a digest
+# terminal escape sequences (CSI such as colours and cursor moves, OSC such as titles and links), removed whole
+_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9b[0-?]*[ -/]*[@-~]?")
+_BLANKS = frozenset("\u115f\u1160\u2800\u3164\uffa0")  # printable by Unicode, drawn as empty space
+_CUT_ADDRESS = re.compile(r"0x[0-9a-fA-F]*$")
+
+
+def clean(text) -> str:
+    """Text as one line that is safe in the user's terminal: escape sequences removed, every other unprintable or
+    blank character (controls, newlines, bidi overrides) a space, whitespace collapsed."""
+    s = _ESCAPES.sub("", str(text or ""))
+    return " ".join("".join(c if c.isprintable() and c not in _BLANKS else " " for c in s).split())
+
+
+def clean_reason(text) -> str:
+    """The agent's reason for a call, cleaned, in at most TEXT_MAX characters."""
+    s = clean(text)
+    return s if len(s) <= TEXT_MAX else s[: TEXT_MAX - 3] + "..."
+
+
+def shown(value) -> str:
+    """An argument's value on one line: a long one is cut, never inside an address, with its full length."""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    s = clean(text)
+    if len(s) <= TEXT_MAX:
+        return s or '""'
+    return f"{_CUT_ADDRESS.sub('', s[:TEXT_MAX])}... ({len(text)} characters)"
+
+
+# ---- reading arguments as Connect does ---------------------------------------------------------------------------
+
+_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}", re.ASCII)
+_HEX_DATA = re.compile(r"(?:0[xX])?((?:[0-9a-fA-F]{2})*)", re.ASCII)
+_DECIMAL = re.compile(r"[0-9]+", re.ASCII)
+_HEX_AMOUNT = re.compile(r"0x[0-9a-fA-F]+", re.ASCII)
+MAX_UINT256 = 2**256 - 1
+MAX_EXACT_FLOAT = 2**53  # the largest whole float Connect's tools take as an amount
+MAX_REST_FLOAT = 2**63  # its script routes take whole floats below this
+ERC20 = {"a9059cbb": ("transfer", 2), "095ea7b3": ("approve", 2), "23b872dd": ("transferFrom", 3)}
+
+
+def is_address(value) -> bool:
+    return isinstance(value, str) and _ADDRESS.fullmatch(value) is not None
+
+
+def read_amount(value, surface: Surface = "mcp") -> int | None:
+    """An amount in base units as Connect reads it on that surface; None for one it refuses."""
+    try:
+        n = _mcp_amount(value) if surface == "mcp" else _rest_amount(value)
+    except ValueError:
+        return None
+    return n if n is not None and 0 <= n <= MAX_UINT256 else None
+
+
+def _mcp_amount(v) -> int | None:
+    if v is None or v == "":
+        return 0
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v
+    if isinstance(v, float):
+        return int(v) if v.is_integer() and v <= MAX_EXACT_FLOAT else None
+    if isinstance(v, str) and _DECIMAL.fullmatch(v):
+        return int(v)
+    return int(v, 16) if isinstance(v, str) and _HEX_AMOUNT.fullmatch(v) else None
+
+
+def _rest_amount(v) -> int | None:
+    if isinstance(v, int):  # true and false too: the route takes them as 1 and 0
+        return int(v)
+    if isinstance(v, float):
+        return int(v) if v.is_integer() and v < MAX_REST_FLOAT else None
+    if isinstance(v, str):
+        return int(v, 16) if v.startswith("0x") else int(v)
+    return None
+
+
+def _calldata(value) -> str | None:
+    """Calldata as bare lowercase hex (its 0x is optional), or None if it isn't plain hex of whole bytes."""
+    m = _HEX_DATA.fullmatch(value) if isinstance(value, str) else None
+    return m[1].lower() if m else None
+
+
+def _token_call(data: str) -> tuple[Kind, list[str], int] | None:
+    """An ERC-20 transfer, approve or transferFrom as (kind, its addresses, the amount); None unless the calldata has
+    exactly that call's length and padding."""
+    kind, words = ERC20.get(data[:8], ("", 0))
+    if not words or len(data) != 8 + 64 * words:
+        return None
+    parts = [data[8 + 64 * i : 72 + 64 * i] for i in range(words)]
+    if any(p[:24] != "0" * 24 for p in parts[:-1]):
+        return None
+    return kind, ["0x" + p[24:] for p in parts[:-1]], int(parts[-1], 16)
+
+
+def _split(tool: str, args: dict, surface: Surface, arguments: Mapping | None) -> tuple[dict, dict, bool]:
+    """(the arguments Connect acts on, those it ignores, whether that could be checked)."""
+    if surface == "rest":
+        known, checked = REST_ARGUMENTS.get(tool, set()), True
+    else:
+        live = None if arguments is None else arguments.get(tool)
+        known, checked = {*(live or ()), *HIDDEN.get(tool, ())}, live is not None
+    used = {k: v for k, v in args.items() if k in known or not checked}
+    ignored = {k: v for k, v in args.items() if k not in used}
+    if tool == "safe_transaction" and "to" in used:  # another name for `target`, which wins when both are given
+        to = used.pop("to")
+        if used.get("target"):
+            ignored["to"] = to
+        else:
+            used["target"] = to
+    return used, ignored, checked
+
+
+def view_call(
+    tool: str,
+    args: dict,
+    surface: Surface,
+    *,
+    arguments: Mapping[str, frozenset[str]] | None = None,
+    token: Callable[[str, str], TokenName] | None = None,
+    mech: Callable[[str, str], MechTerms | None] | None = None,
+    native_prices: dict | None = None,
+) -> CallView:
+    """arguments: each tool's arguments in Connect's live list, None if it couldn't be read. token: (chain, address)
+    -> its name. mech: (chain, mech) -> its terms. native_prices: the user's prices, by chain."""
+    used, ignored, checked = _split(tool, args, surface, arguments)
+    chain = used["chain"].lower() if isinstance(used.get("chain"), str) else ""
+    base = {"tool": tool, "surface": surface, "used": used, "ignored": ignored, "args_checked": checked}
+    none = {"recipient": None, "token": None, "amount": None, "max_price": None, "max_deposit": None}
+    base |= none | {"native_usd": native_usd(chain, native_prices)}
+
+    def named(address: str) -> TokenName:
+        with contextlib.suppress(Exception):  # a failed lookup must not stop the question: the name is unchecked
+            if token is not None and chain:
+                return token(chain, address)
+        return TokenName("unchecked", address)
+
+    if tool in SENDS:
+        return CallView(**base | _read_send(used, SENDS[tool], surface, named))
+    if tool == "mech_request":
+        terms = None
+        if mech is not None and chain and is_address(used.get("priority_mech")):
+            with contextlib.suppress(Exception):  # as above: the terms are unknown
+                terms = mech(chain, used["priority_mech"])
+        return CallView(**base | _read_mech(used, chain, terms, named))
+    return CallView(**base | {"kind": "digest" if tool == "sign_message" else "other"})
+
+
+def _read_send(used: dict, address_key: str, surface: Surface, named: Callable[[str], TokenName]) -> dict:
+    to = used.get(address_key)
+    coin = read_amount(used["value"], surface) if "value" in used else 0
+    data = _calldata(used["data"]) if "data" in used else ""
+    out = {"recipient": to if isinstance(to, str) else None, "coin": coin, "calldata": data, "kind": "unread"}
+    if used.get("operation", 0) != 0 or data is None:  # a delegatecall runs the contract's code as the Safe itself
+        return out
+    if not data:
+        return out | {"kind": "coin", "amount": coin}
+    if is_address(to) and (call := _token_call(data)):
+        kind, parties, amount = call
+        owner = parties[0] if kind == "transferFrom" else None
+        return out | {"kind": kind, "recipient": parties[-1], "owner": owner, "token": named(to), "amount": amount}
+    return out
+
+
+def _read_mech(used: dict, chain: str, terms: MechTerms | None, named: Callable[[str], TokenName]) -> dict:
+    mech = used.get("priority_mech")
+    out = {"kind": "mech", "recipient": mech if isinstance(mech, str) else None}
+    default = terms.default_max_payment if terms else None
+    price = default if no_max_payment(used) else read_amount(used["max_payment"])
+    deposits = used.get("auto_deposit") is not False
+    if terms and terms.payment_token == NATIVE:
+        out["token"] = TokenName("listed", NATIVE, native_symbol(chain), decimals=18)
+    elif terms and is_address(terms.payment_token):
+        out["token"] = named(terms.payment_token)
+    # Connect deposits at most one call's price (within max_payment) or its default budget, whichever is more
+    bound = max(default, price) if deposits and default is not None and price is not None else None
+    return out | {"max_price": price, "max_deposit": bound}
+
+
+def no_max_payment(used: dict) -> bool:
+    return used.get("max_payment") in (None, "")
+
+
+# ---- refusals that need no question ------------------------------------------------------------------------------
+
+REFUSALS = {
+    "refused-argument": "Connect refuses a script's call with: {names}. Remove what it doesn't take",
+    "second-address": "Connect would ignore {names}, which holds a second, different address. Remove it, so that the "
+    "call names one address only",
+    "missing-chain": "the mech request names no chain. Name it in `chain`",
+    "missing-mech": "the mech request names no mech. Name it in `priority_mech` (`pearl mech_tools` lists them)",
+}
+
+
+def refusal(view: CallView) -> str | None:
+    """The rule a call is refused by before anyone is asked, or None."""
+    if view.surface == "rest" and view.ignored:
+        return "refused-argument"
+    if _second_addresses(view):
+        return "second-address"
+    if view.kind == "mech" and not view.used.get("chain"):
+        return "missing-chain"
+    if view.kind == "mech" and not view.used.get("priority_mech"):
+        return "missing-mech"
+    return None
+
+
+def refusal_text(rule: str, view: CallView) -> str:
+    """What the agent is told, naming the arguments to remove or add."""
+    names = _second_addresses(view) if rule == "second-address" else list(view.ignored)
+    return f"broker: rule '{rule}': {REFUSALS[rule].format(names=shown(', '.join(map(str, names))))}; not sent"
+
+
+def _second_addresses(view: CallView) -> list[str]:
+    """The ignored arguments that hold an address the call doesn't use."""
+    used = {a.lower() for a in _addresses([*view.used.values(), view.recipient, view.owner])}
+    return [k for k, v in view.ignored.items() if used and any(a.lower() not in used for a in _addresses(v))]
+
+
+def _addresses(value) -> Iterator[str]:
+    if is_address(value):
+        yield value
+    elif isinstance(value, list | dict):
+        for v in value.values() if isinstance(value, dict) else value:
+            yield from _addresses(v)
+
+
+# ---- the prompt and the log's line -------------------------------------------------------------------------------
+
+TITLES = {
+    "coin": "Send native coin from {who}",
+    "transfer": "Send a token from {who}",
+    "approve": "Let another address spend a token of {who}",
+    "transferFrom": "Move a token with transferFrom, called by {who}",
+    "unread": "Call a contract from {who}",
+    "mech": "Pay a mech from the agent's Safe",
+    "digest": "Sign a raw digest with the agent's key",
+    "other": "Call the tool {tool}",
+}
+UNREAD = "OCB can't read the details of this call"
+UNCHECKED_ARGS = "couldn't check which of these Connect uses"
+UNLISTED_TOKEN = "unlisted token"
+UNCHECKED_NAME = "name couldn't be checked"
+INVALID = "not a valid amount"
+NOT_GIVEN = "not given"
+IGNORED_MAX = 10  # ignored arguments listed one by one
+
+
+def _who(view: CallView) -> str:
+    return "the agent's EOA" if view.tool == "send_transaction" else "the agent's Safe"
+
+
+def _field(label: str, text: str) -> str:
+    return f"{label:<10} {text}"
+
+
+def _given(view: CallView, key: str) -> str:
+    return shown(view.used[key]) if view.used.get(key) not in (None, "") else NOT_GIVEN
+
+
+def render(view: CallView, caps: str, note: str | None) -> str:
+    """The approval prompt: what is done, then one fact per line. caps: the session's caps in words. note: the
+    agent's own reason for the call."""
+    body = {"unread": _unread_lines, "mech": _mech_lines, "digest": _digest_lines, "other": lambda v: []}
+    lines = body.get(view.kind, _transfer_lines)(view)
+    lines += _other_lines(view)
+    if not view.args_checked:
+        lines.append(UNCHECKED_ARGS)
+    if view.ignored:
+        listed = [f"{shown(str(k))} {shown(v)}" for k, v in list(view.ignored.items())[:IGNORED_MAX]]
+        more = len(view.ignored) - len(listed)
+        lines.append("ignored by Connect: " + ", ".join(listed) + (f", and {more} more" if more else ""))
+    lines.append(_field("caps", caps))
+    if why := clean_reason(note):
+        lines.append(f'agent\'s note (unverified): "{why}"')
+    title = TITLES[view.kind].format(who=_who(view), tool=shown(view.tool))
+    return "\n    ".join([title, *lines])
+
+
+def _transfer_lines(view: CallView) -> list[str]:
+    lines = [_field("chain", _given(view, "chain"))]
+    if view.kind == "coin":
+        lines += [_field("recipient", _given(view, SENDS[view.tool])), _field("amount", _coin(view))]
+        return lines + ([_field("calldata", "none")] if "data" in view.used else [])
+    lines.append(_field("token", _token(view.token)))
+    if view.owner:
+        lines.append(_field("from", view.owner))
+    lines.append(_field("spender" if view.kind == "approve" else "recipient", view.recipient))
+    maybe_nft = view.kind != "transfer" and view.token.decimals is None
+    if maybe_nft and view.amount != MAX_UINT256:
+        lines.append(f"amount or NFT id: {view.amount}")
+    elif view.kind == "approve" and view.amount == MAX_UINT256:
+        lines.append(_field("amount", f"unlimited {shown(view.token.symbol) if view.token.symbol else ''}".strip()))
+    else:
+        lines.append(_field("amount", _units(view.amount, view.token)))
+    if "value" in view.used:
+        lines.append(_field("value", _coin(view)))
+    return lines
+
+
+def _unread_lines(view: CallView) -> list[str]:
+    lines = [_field("chain", _given(view, "chain")), _field("contract", _given(view, SENDS[view.tool])), UNREAD]
+    lines.append(_field("value", _coin(view, usd=False)))
+    if view.calldata is None:
+        return [*lines, _field("calldata", f"{shown(view.used['data'])} (not plain hex)")]
+    lines.append(_field("selector", f"0x{view.calldata[:8]}" if len(view.calldata) >= 8 else "none"))
+    return [*lines, _field("size", f"{len(view.calldata) // 2} bytes of calldata")]
+
+
+def _mech_lines(view: CallView) -> list[str]:
+    used = view.used
+    lines = [_field("chain", _given(view, "chain")), _field("mech", _given(view, "priority_mech"))]
+    lines += [_field(k, _given(view, k)) for k in ("tool", "prompt")]
+    if view.token and view.token.address != NATIVE:
+        lines.append(_field("paid in", _token(view.token)))
+    if view.max_price is not None:
+        price = f"at most {_mech_units(view.max_price, view)}"
+        lines.append(_field("price", price + (", Connect's default" if no_max_payment(used) else "")))
+    elif no_max_payment(used):
+        lines.append(_field("price", "Connect's default for this mech, amount unknown"))
+    else:
+        lines.append(_field("price", f"{shown(used['max_payment'])} ({INVALID})"))
+    if used.get("auto_deposit") is not False:
+        known = view.max_deposit is not None
+        bound = f"may also deposit up to {_mech_units(view.max_deposit, view)} for later requests" if known else ""
+        lines.append(_field("deposit", bound or "deposit amount unknown"))
+    return lines
+
+
+def _digest_lines(view: CallView) -> list[str]:
+    digest = view.used.get("digest")
+    whole = isinstance(digest, str) and _calldata(digest) is not None and len(digest) <= TEXT_MAX
+    return [_field("digest", digest if whole and digest else shown(digest))]
+
+
+def _other_lines(view: CallView) -> list[str]:
+    """Every argument Connect acts on that has no line of its own yet."""
+    own = {
+        "digest": {"digest"},
+        "mech": {"chain", "priority_mech", "tool", "prompt", "max_payment"},
+        "other": set(),
+    }.get(view.kind, {"chain", "value", "data", SENDS.get(view.tool)})
+    lines = []
+    for k, v in view.used.items():
+        if k in own:
+            continue
+        text = shown(v)
+        if k == "operation" and v == 1:
+            text += " (delegatecall: the contract's code runs as the Safe itself)"
+        labelled = k in LABELLED and view.kind != "other"
+        lines.append(_field(k, text) if labelled else f"{shown(str(k))}: {text}")
+    return lines
+
+
+def _token(token: TokenName) -> str:
+    if token.status == "listed":
+        return f"{shown(token.symbol)} ({shown(token.name)})  {token.address}"
+    return f"{UNLISTED_TOKEN if token.status == 'unlisted' else UNCHECKED_NAME}  {token.address}"
+
+
+def _units(n: int, token: TokenName) -> str:
+    """An amount of a token: in its own units with its symbol when it is listed, else both figures."""
+    if token.decimals is None:
+        return f"{n} base units"
+    if token.status == "listed":
+        return fmt_amount(n, token.decimals, shown(token.symbol), 1.0 if token.usd_stable else None)
+    return f"{fmt_amount(n, token.decimals, '').strip()} ({n} base units)"
+
+
+def _coin(view: CallView, usd: bool = True) -> str:
+    """The native coin a send carries."""
+    if view.coin is None:
+        return f"{shown(view.used['value'])} ({INVALID})"
+    return _native(view.coin, view, usd)
+
+
+def _native(n: int, view: CallView, usd: bool = True) -> str:
+    chain = view.used.get("chain")
+    symbol = native_symbol(chain.lower() if isinstance(chain, str) else None)
+    return fmt_amount(n, 18, symbol, view.native_usd if usd else None)
+
+
+def _mech_units(n: int, view: CallView) -> str:
+    if view.token is None:
+        return f"{n} base units of what the mech is paid in"
+    return _native(n, view) if view.token.address == NATIVE else _units(n, view.token)
+
+
+def one_line(view: CallView) -> str:
+    """The session log's summary of a call: who is paid what, in base units."""
+    where = f"on {_given(view, 'chain')}"
+    if view.kind == "mech":
+        price = view.max_price if view.max_price is not None else _given(view, "max_payment")
+        off = view.used.get("auto_deposit") is False
+        deposit = "none" if off else "unknown" if view.max_deposit is None else view.max_deposit
+        what = f"mech {_given(view, 'priority_mech')} {where}: tool {_given(view, 'tool')}, "
+        return what + f"max price {price}, max deposit {deposit}"
+    if view.kind == "digest":
+        return f"sign {_digest_lines(view)[0].split()[-1]}"
+    if view.kind == "other":
+        return f"{shown(view.tool)} {shown(view.used)}"
+    coin = f"{view.coin} wei" if view.coin is not None else f"{shown(view.used['value'])} ({INVALID})"
+    if view.kind == "coin":
+        return f"{_who(view)} {where}: {coin} to {_given(view, SENDS[view.tool])}"
+    if view.kind == "unread":
+        size = "calldata that isn't hex" if view.calldata is None else f"{len(view.calldata) // 2} bytes of calldata"
+        selector = f", selector 0x{view.calldata[:8]}" if view.calldata else ""
+        return f"{_who(view)} {where}: call {_given(view, SENDS[view.tool])}, value {coin}{selector}, {size}"
+    owner = f" from {view.owner}" if view.owner else ""
+    what = f"{view.kind}{owner} to {view.recipient}, {view.amount} base units of {view.token.address}"
+    return f"{_who(view)} {where}: {what}, value {coin}"
