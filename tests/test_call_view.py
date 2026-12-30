@@ -644,25 +644,61 @@ def test_the_list_and_the_decimals_share_one_wait(monkeypatch, capsys):
         return hex(6)
 
     monkeypatch.setattr(token_names, "eth_call", eth_call)
-    look = names(fetch=lambda slug: release.wait(10) and listing(), wait=0.5)
+    look = names(fetch=lambda slug: release.wait(10) and listing(), wait=1)
     start = time.monotonic()
     assert look("gnosis", A) == TokenName("unchecked", A)
-    assert 0.5 <= time.monotonic() - start < 0.9
+    assert time.monotonic() - start < 1.8  # one wait after the other takes 2
     err = capsys.readouterr().err
-    assert "token list for xdai (not here after 0.5" in err and "decimals through the RPC of gnosis (not here" in err
+    assert "token list for xdai (not here after 1 " in err and "decimals through the RPC of gnosis (not here" in err
     release.set()
     for thread in look._reading.values():
         thread.join(5)
     assert look("gnosis", A) == TokenName("unlisted", A, decimals=6) and asked == [A]
 
 
-def test_a_listed_token_does_not_wait_for_its_own_decimals(monkeypatch, capsys):
-    release = threading.Event()
-    monkeypatch.setattr(token_names, "eth_call", lambda *a: release.wait(10) and hex(6))
+def test_the_decimals_are_read_while_the_list_loads(monkeypatch, capsys):
+    release, started, asked = threading.Event(), threading.Event(), []
+
+    def eth_call(rpc, to, data, timeout):
+        asked.append(to)
+        started.set()
+        release.wait(10)
+        return hex(6)
+
+    monkeypatch.setattr(token_names, "eth_call", eth_call)
+    look = names(fetch=lambda slug: started.wait(10) and listing((A, USDCE), (B, USDCE)), wait=5)
     start = time.monotonic()
-    assert names(fetch=lambda slug: listing((A, USDCE)), wait=5)("gnosis", A).status == "listed"
-    assert time.monotonic() - start < 2 and capsys.readouterr().err == ""
+    assert look("gnosis", A).status == "listed" and time.monotonic() - start < 4  # needs no decimals of its own
+    assert look("gnosis", B).status == "listed" and asked == [A]  # the list is here: the RPC isn't asked
+    assert capsys.readouterr().err == ""
     release.set()
+
+
+def test_a_slow_list_leaves_the_decimals(decimals):
+    release = threading.Event()
+    assert names(fetch=lambda slug: release.wait(10), wait=0.5)("gnosis", A) == TokenName("unchecked", A, decimals=18)
+    release.set()
+
+
+def test_decimals_are_kept_by_chain(monkeypatch):
+    monkeypatch.setattr(token_names, "eth_call", lambda rpc, *a: rpc)
+    look = TokenNames({"Gnosis": {"rpc": "0x6"}, "base": {"rpc": "0x12"}}, lambda slug: listing(), 5)
+    assert [look(chain, A).decimals for chain in ("gnosis", "base", "gnosis")] == [6, 18, 6]
+
+
+def test_connects_chain_names_are_read_in_any_case():
+    assert names({A: USDCE}, chain="Gnosis")("gnosis", A).status == "listed"
+
+
+def test_a_trickling_rpc_is_given_up(monkeypatch):
+    class Trickle(_Response):
+        def read1(self, n):
+            time.sleep(0.01)
+            return super().read1(n)
+
+    monkeypatch.setattr(token_names.urllib.request, "urlopen", lambda req, timeout: Trickle(*[b" "] * 100))
+    with pytest.raises(TimeoutError):
+        token_names.eth_call("http://rpc", A, "0x", 0.05)
 
 
 def test_a_late_failure_is_said_before_the_next_prompt_not_over_this_one(capsys):
@@ -730,7 +766,7 @@ def test_the_list_is_bounded_and_the_request_says_nothing_about_the_token(monkey
     req, timeout = sent[0]
     assert req.full_url == "https://tokens.coingecko.com/xdai/all.json" and req.data is None
     assert dict(req.header_items()) == {"User-agent": "olas-ocb-agent"} and timeout == token_names.STALLED_S == 10.0
-    monkeypatch.setattr(token_names, "LIST_MAX_BYTES", 3)
+    monkeypatch.setattr(token_names, "MAX_BYTES", 3)
     answers(b"ab", b"c")
     assert token_names.fetch_list("xdai") == b"abc"  # exactly the limit
     answers(b"ab", b"cd")

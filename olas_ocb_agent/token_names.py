@@ -22,10 +22,10 @@ from .connect_client import NO_REDIRECTS
 
 LISTS_URL = "https://tokens.coingecko.com/{slug}/all.json"
 LOOKUP_WAIT_S = 5.0  # how long a prompt waits for a token's name and decimals
-DOWNLOAD_S = 120.0  # how long its download may take: a later prompt finds it done
+DOWNLOAD_S = 120.0  # how long a list's download may take: a later prompt finds it done
 STALLED_S = 10.0  # how long the download may go without an answer: a dead connection makes way for a new one
-LIST_MAX_BYTES = 10 * 1024 * 1024
-RPC_TIMEOUT_S = 5.0  # per socket step
+MAX_BYTES = 10 * 1024 * 1024
+RPC_TIMEOUT_S = 5.0
 DECIMALS = "0x313ce567"  # decimals()
 MAX_DECIMALS = 77  # 10**77 is the largest power of ten in a uint256
 AGENT = "olas-ocb-agent"
@@ -53,15 +53,20 @@ class Warnings:
 def fetch_list(slug: str) -> bytes:
     """A chain's list, as sent; ValueError or OSError when it is too large, too slow or not there."""
     req = urllib.request.Request(LISTS_URL.format(slug=slug), headers={"User-Agent": AGENT})
-    end, chunks, size = time.monotonic() + DOWNLOAD_S, [], 0
     with NO_REDIRECTS.open(req, timeout=STALLED_S) as r:
-        while chunk := r.read1(65536):
-            chunks.append(chunk)
-            size += len(chunk)
-            if size > LIST_MAX_BYTES:
-                raise ValueError(f"the token list is over {LIST_MAX_BYTES} bytes")
-            if time.monotonic() > end:
-                raise TimeoutError("the token list took too long")
+        return _body(r, DOWNLOAD_S)
+
+
+def _body(r, seconds: float) -> bytes:
+    """An answer's body, bounded in size and in time as a whole: a socket's timeout only bounds each step."""
+    end, chunks, size = time.monotonic() + seconds, [], 0
+    while chunk := r.read1(65536):
+        chunks.append(chunk)
+        size += len(chunk)
+        if size > MAX_BYTES:
+            raise ValueError(f"the answer is over {MAX_BYTES} bytes")
+        if time.monotonic() > end:
+            raise TimeoutError("the answer took too long")
     return b"".join(chunks)
 
 
@@ -106,7 +111,7 @@ class TokenNames:
         self._warn = warn or Warnings()
         self._known = {c: known_table(e) for c, e in self._chains.items()}
         # by a list's slug, or a token's (chain, address):
-        self._read: dict = {}  # what was read, kept for the session
+        self._read: dict = {}
         self._reading: dict[object, threading.Thread] = {}
         self._failed: dict[object, Exception] = {}  # why the last read failed, until it is said
 
@@ -127,7 +132,7 @@ class TokenNames:
         return TokenName("unchecked" if tokens is None else "unlisted", address, decimals=decimals)
 
     def _list(self, slug: str, end: float) -> dict[str, TokenName] | None:
-        """A chain's list; None when it isn't here in time (a later prompt looks again)."""
+        """A chain's list, as `_result` gives it."""
         self._start(slug, lambda: parse_list(self._fetch(slug)))
         return self._result(slug, f"CoinGecko's token list for {slug}", end, lambda e: f"{type(e).__name__}: {e}")
 
@@ -161,7 +166,7 @@ def eth_call(rpc: str, to: str, data: str, timeout: float) -> str:
     headers = {"Content-Type": "application/json", "User-Agent": f"{AGENT}/{__version__}"}
     req = urllib.request.Request(rpc, data=body.encode(), headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:  # nosec B310 - the chain RPC Connect reports
-        return json.loads(r.read())["result"]
+        return json.loads(_body(r, timeout))["result"]
 
 
 def read_decimals(rpc: str, token: str, timeout: float) -> int:
