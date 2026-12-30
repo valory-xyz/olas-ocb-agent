@@ -3,9 +3,9 @@
 - **Olas EVM chains** (2026-11-09): Ethereum, Gnosis, Polygon, Arbitrum, Optimism, Base and Celo (the
   ServiceManager upgrade of June 2026), plus Mode (still configured by Pearl and Connect) and Robinhood
   Chain (deployment approved in Q3 2026).
-- **Any other EVM chain** works once the user supplies its native token's USD price
-  (`--native-usd <chain>=<price>`); without one, native amounts there have no USD figure,
-  and a `connect:` model's payments in the native coin no price.
+- **Any other EVM chain** works too. Until the user gives its native token's USD price
+  (`--native-usd <chain>=<price>`), native amounts there have no USD figure, and a `connect:` model's payments in
+  the native coin no price.
 - **Mech payment assets** come from the mech itself (Connect's `mech_tools` reports `payment_token`), so
   every mech request names its mech.
 - **Chat mechs** are the ones Pearl Connect ships, one per chain: `connect:chat` with no address uses the safe
@@ -66,16 +66,17 @@ STABLE_SYMBOLS = {"USDC", "USDC.E", "USDBC", "USDT", "USDT0", "DAI", "XDAI", "WX
 
 
 def native_usd(chain: str | None, overrides: dict[str, float] | None = None) -> float | None:
-    """The native token's USD price: the user's override first, then the table; None if unknown."""
-    if chain and overrides and chain in overrides:
+    """The native token's USD price: the user's override (`parse_prices`) first, then the table; None if unknown."""
+    chain = (chain or "").lower()
+    if overrides and chain in overrides:
         return overrides[chain]
-    info = OLAS_EVM_CHAINS.get(chain or "")
+    info = OLAS_EVM_CHAINS.get(chain)
     return info.native_usd if info else None
 
 
 def native_symbol(chain: str | None) -> str:
     """The native token's symbol (xDAI on gnosis); 'native' on a chain outside the table."""
-    info = OLAS_EVM_CHAINS.get(chain or "")
+    info = OLAS_EVM_CHAINS.get((chain or "").lower())
     return info.native_symbol if info else "native"
 
 
@@ -97,14 +98,14 @@ def fmt_amount(n: int, decimals: int, symbol: str, usd_price: float | None = Non
 
 
 def parse_prices(pairs: list[str] | None) -> dict[str, float]:
-    """['arbitrum=3100', 'mychain=0.2'] -> {'arbitrum': 3100.0, 'mychain': 0.2}."""
+    """['arbitrum=3100', 'mychain=0.2'] -> {'arbitrum': 3100.0, 'mychain': 0.2}, by lowercase chain."""
     out = {}
     for p in pairs or []:
         chain, sep, price = p.partition("=")
         try:
             if not sep or not chain:
                 raise ValueError
-            out[chain.strip()] = float(price)
+            out[chain.strip().lower()] = float(price)
         except ValueError:
             raise ValueError(f"--native-usd: expected <chain>=<USD price>, like gnosis=1.0; got {p!r}") from None
     return out

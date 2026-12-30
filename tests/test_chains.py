@@ -11,7 +11,7 @@ from olas_ocb_agent.connect_client import ConnectClient, ConnectError
 from olas_ocb_agent.model import ScriptedModel
 from olas_ocb_agent.policy import Policy
 from olas_ocb_agent.runtime import _decode_symbol, build, mech_asset_lookup
-from olas_ocb_agent.token_names import Warnings
+from olas_ocb_agent.token_names import RpcError, Warnings
 
 # ---- chain data ------------------------------------------------------------------
 
@@ -80,7 +80,7 @@ def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
         rpc = m.rpc
         look = mech_asset_lookup(c, bad, {}, warn)
         monkeypatch.setattr(m, "rpc", lambda req: {"jsonrpc": "2.0", "id": 1, "error": {}})
-        assert look("base", PRED_MECH) is None and isinstance(said[0], KeyError)  # RPC can't answer
+        assert look("base", PRED_MECH) is None and isinstance(said[0], RpcError)  # RPC can't answer
         monkeypatch.setattr(m, "rpc", rpc)
         assert look("base", PRED_MECH) == (6, 1.0, "USDC") and len(said) == 1  # tried again
         call_tool, answers = c.call_tool, [ConnectError("down")]

@@ -5,17 +5,29 @@ import json
 import re
 import threading
 import time
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
+import policy_calls
 import pytest
 from mock_connect.server import EOA, PRED_MECH, USDC, MockConnect, MockState
-from policy_calls import decide, raise_
+from policy_calls import decide, raise_, word, yes
 
 from olas_ocb_agent import call_view, token_names
-from olas_ocb_agent.call_view import MechTerms, TokenName, clean, one_line, read_amount, render, shown, view_call
+from olas_ocb_agent.call_view import (
+    MechTerms,
+    TokenName,
+    clean,
+    one_line,
+    read_amount,
+    read_argument,
+    render,
+    shown,
+    view_call,
+)
 from olas_ocb_agent.caps import SessionCaps
-from olas_ocb_agent.chains import OLAS_EVM_CHAINS
+from olas_ocb_agent.chains import OLAS_EVM_CHAINS, parse_prices
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError
 from olas_ocb_agent.policy import Policy, arguments_from
 from olas_ocb_agent.runtime import build, mech_asset_lookup, mech_terms
@@ -35,20 +47,16 @@ USDCE = {"symbol": "USDC.e", "name": "Gnosis xDAI Bridged USDC", "decimals": 6, 
 UNLIMITED = 2**256 - 1
 
 
-def word(v) -> str:
-    return (v[2:].lower() if isinstance(v, str) else f"{v:x}").rjust(64, "0")
-
-
 def transfer(to=B, n=25_000_000) -> str:
-    return "0xa9059cbb" + word(to) + word(n)
+    return policy_calls.transfer(to, n)
 
 
 def approve(spender=B, n=5) -> str:
-    return "0x095ea7b3" + word(spender) + word(n)
+    return policy_calls.approve(spender, n)
 
 
 def transfer_from(owner=C, to=B, n=5) -> str:
-    return "0x23b872dd" + word(owner) + word(to) + word(n)
+    return policy_calls.transfer_from(owner, to, n)
 
 
 def listing(*tokens) -> bytes:
@@ -60,13 +68,9 @@ def listing(*tokens) -> bytes:
 def ask(tool, args, surface="mcp", reason=None, **policy) -> tuple[str | None, object]:
     """(the prompt shown, or None when nobody was asked, the decision)."""
     prompts = []
-
-    def approver(prompt, closed):
-        prompts.append(prompt)
-        return True
-
     caps = SessionCaps(allow_sign_message=True)
-    d = decide(Policy(**{"arguments": LIVE, "caps": caps, "approver": approver} | policy), tool, args, reason, surface)
+    asking = {"arguments": LIVE, "caps": caps, "approver": yes(prompts)}
+    d = decide(Policy(**asking | policy), tool, args, reason, surface)
     return (prompts or [None])[0], d
 
 
@@ -398,8 +402,7 @@ def test_auto_refuses_nothing_new():
 def test_the_script_route_is_read_by_its_own_rules(connect_ws, mock):
     """Through the broker: an argument the route doesn't take is refused before asking."""
     asked = []
-    approver = lambda prompt, closed: asked.append(prompt) or True  # noqa: E731 - one expression
-    rt = build(connect_ws, model=object(), approval="ask", approver=approver, sandbox="none")
+    rt = build(connect_ws, model=object(), approval="ask", approver=yes(asked), sandbox="none")
     try:
         client = ConnectClient(rt.broker.url, rt.broker.token)
         with rt.agent.turn():
@@ -741,6 +744,7 @@ def test_a_late_failure_is_said_before_the_next_prompt_not_over_this_one(capsys)
 
     look = names(fetch=fetch, wait=0.1)
     look("gnosis", A)
+    look._wait = 10  # only the first one is to run out
     release.set()
     look._reading["xdai"].join(5)
     assert "OSError" not in capsys.readouterr().err
@@ -818,8 +822,7 @@ def test_chain_without_list(decimals):
 def test_fake_usdc(connect_ws, mock, monkeypatch):
     """A contract that calls itself USDC, on neither list: its own name is never shown, nor a dollar value."""
     asked = []
-    approver = lambda prompt, closed: asked.append(prompt) or True  # noqa: E731 - one expression
-    rt = build(connect_ws, model=object(), approval="ask", approver=approver, sandbox="none")
+    rt = build(connect_ws, model=object(), approval="ask", approver=yes(asked), sandbox="none")
     try:
         monkeypatch.setattr(rt.policy.token_name, "_fetch", lambda slug: listing((A, USDCE)))
         with rt.agent.turn():  # the mock chain's token answers symbol() with "USDC"
@@ -974,5 +977,46 @@ def test_the_logs_line_is_in_base_units(tool, args, line):
 
 
 def test_the_live_list_names_each_tools_arguments():
-    tools = [{"name": "a", "inputSchema": {"properties": {"x": {}}}}, {"name": "b"}, {"name": "c", "inputSchema": None}]
-    assert arguments_from(tools) == {"a": {"x"}, "b": set(), "c": set()}
+    schemas = {"a": {"properties": {"x": {}}}, "none": {"properties": {}}, "unread": None, "odd": {"properties": None}}
+    tools = [{"name": "missing"}, *({"name": n, "inputSchema": s} for n, s in schemas.items())]
+    assert arguments_from(tools) == {"a": {"x"}, "none": set()}
+    prompt, _ = ask("safe_transaction", safe(value=1), arguments=arguments_from([{"name": "safe_transaction"}]))
+    assert "couldn't check which of these Connect uses" in prompt and "ignored" not in prompt
+
+
+def test_the_limits_of_what_is_read():
+    prompt, _ = ask("mech_request", mech(max_payment=1e18), mech_terms=terms(default=100))
+    assert "(not a valid amount)" in prompt and "deposit amount unknown" in prompt
+    assert ask("safe_transaction", safe(to=B), surface="rest")[1].by == "refused-argument"  # before second-address
+    prompt, d = ask("send_transaction", {"chain": "gnosis", "target": A, "value": 1})  # no address it acts on
+    assert d.allowed and f"ignored by Connect: target {A}" in prompt
+    assert shown("x" * 200) == "x" * 200
+    deep = "[" * 200_000
+    assert read_argument("safe_transaction", "intent", deep) == deep
+
+
+def test_a_users_price_counts_however_its_chain_is_written():
+    prices = parse_prices(["MyChain=2", "Gnosis=5"])
+    for chain, usd in (("MyChain", "$2.00"), ("mychain", "$2.00"), ("gnosis", "$5.00"), ("GNOSIS", "$5.00")):
+        assert usd in ask("safe_transaction", safe(chain=chain, value=10**18), native_prices=prices)[0]
+    client = SimpleNamespace(call_tool=lambda *a: {"payment_token": "native", "default_max_payment": 1})
+    assert mech_asset_lookup(client, {}, prices)("Gnosis", PRED_MECH) == (18, 5.0, "xDAI")
+
+
+def test_an_rpcs_refusal_is_told_from_a_missing_answer(monkeypatch, capsys):
+    """By its number alone: the RPC's own text may quote its URL."""
+
+    def said(answer) -> str:
+        monkeypatch.setattr(token_names.urllib.request, "urlopen", lambda req, timeout: raise_or_return(answer))
+        look = names(rpc="http://rpc/key", wait=10)
+        assert look("gnosis", A).decimals is None
+        return capsys.readouterr().err
+
+    def raise_or_return(answer):
+        return raise_(answer) if isinstance(answer, Exception) else _Response(json.dumps(answer).encode())
+
+    err = said({"error": {"code": -32005, "message": "slow down, http://rpc/key"}})
+    assert "(RpcError -32005)" in err and "slow down" not in err and "rpc/key" not in err
+    assert "(RpcError)" in said({"error": {"code": "http://rpc/key"}})
+    err = said(urllib.error.HTTPError("http://rpc/key", 429, "slow down", {}, None))
+    assert "(HTTPError 429)" in err and "slow down" not in err and "rpc/key" not in err

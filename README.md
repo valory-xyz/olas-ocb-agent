@@ -146,7 +146,8 @@ ocb-agent --version
   - An answer counts only while the turn that made the call runs, and on macOS and Linux only for the prompt it was
     typed at. A call that needs asking, from a turn that is over, is refused (`turn-ended`).
   - A repeat of a call Connect was sent (same `request_id`, same arguments) isn't asked about again in the same
-    process, also after its turn. After `--resume` it is.
+    process, also after its turn. After `--resume` it is, and so is one that Connect refused.
+  - While a question is open, the turn's other output waits.
   - A call nobody could answer (no terminal, end of input, the 10-minute timeout, Ctrl-C at the prompt) is refused as
     unanswered, not as declined.
 - **Session caps are Connect's, and the approval mode decides whether they're on.**
@@ -268,7 +269,8 @@ Formal checking: a Quint model of the broker policy, spend across crashes and th
 ## Chains
 
 Any EVM chain in principle, 9 EVM chains out of the box (Ethereum, Gnosis, Polygon, Arbitrum, Optimism,
-Base, Celo, Mode, Robinhood). The chain comes from Connect (`wallet_info`); `olas_ocb_agent/chains.py` holds
+Base, Celo, Mode, Robinhood). A value call's chain is the one it names, out of Connect's
+(`wallet_info`); `olas_ocb_agent/chains.py` holds
 each chain's native symbol, a rough USD price and CoinGecko's name for it, for the approval prompt's native amounts and
 token names, a `connect:` model's budget and the default native cap (`--native-usd <chain>=<price>` for others). Mech payment assets are read from
 the mech itself.

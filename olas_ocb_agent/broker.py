@@ -23,10 +23,19 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from . import __version__
-from .call_view import Surface
+from .call_view import Surface, read_argument
 from .caps import cap_rule, explain
 from .connect_client import ConnectClient, ConnectError, decode_tool_result
-from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, TURN_ENDED, UNANSWERED, VALUE_TOOLS, Decision, Policy
+from .policy import (
+    BY_USER,
+    REST_READ_ROUTES,
+    REST_VALUE_ROUTES,
+    TURN_ENDED,
+    UNANSWERED,
+    VALUE_TOOLS,
+    Decision,
+    Policy,
+)
 
 COMMAND_KILLED = "command-killed"
 KILLED = "broker: the command that made this call was stopped (timed out) before it was sent; not sent"
@@ -58,12 +67,24 @@ REFUSED_RPC_CODES = {-32700, -32600, -32601, -32602, -32001}
 # Connect's words for a broadcast that may have landed (SendUnknown, and the mech deposit's MechDepositUnknown): an
 # error answer (HTTP 400 over REST, isError over MCP) whose outcome is unknown, not a refusal.
 SEND_UNKNOWN_WORDS = ("the transaction may have been sent", "was broadcast and may have landed")
+# and for a mech request that was paid, or may have been, though no answer came of it
+MECH_PAID_WORDS = (
+    "the mech failed the request and was paid for it",
+    "pending_request_ids: [",  # the mech's answer was lost
+    "cannot tell whether it was paid for",
+    "mech request failed: ",  # a failure after the request started, whose spend Connect doesn't know
+)
 TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
 
 def send_unknown(text) -> bool:
     """Whether Connect's error answer says the call's transaction may have been sent."""
     return isinstance(text, str) and any(w in text for w in SEND_UNKNOWN_WORDS)
+
+
+def mech_paid(tool: str, text) -> bool:
+    """Whether Connect's error answer to a mech request says it was paid for, or may have been."""
+    return tool == "mech_request" and isinstance(text, str) and any(w in text for w in MECH_PAID_WORDS)
 
 
 def hash_in(text: str) -> str | None:
@@ -84,11 +105,7 @@ def ran_nothing(e: BaseException) -> bool:
 def has_intent(args) -> bool:
     """Whether a call carries an intent, as Connect reads it: a JSON string is decoded first (one that isn't JSON
     stays the string, which Connect then refuses as a bad intent), and only None (or no `intent`) is no intent."""
-    raw = args.get("intent") if isinstance(args, dict) else None
-    if isinstance(raw, str):
-        with contextlib.suppress(ValueError):
-            raw = json.loads(raw)
-    return raw is not None
+    return isinstance(args, dict) and read_argument("safe_transaction", "intent", args.get("intent")) is not None
 
 
 def rpc_error(e: Exception) -> dict:
@@ -319,7 +336,7 @@ class Broker:
             return None, res
         why = KILLED if rule == COMMAND_KILLED else UNANSWERED[rule]
         if d.by != "read-only":
-            self.policy.unsent(name, args, surface, why, rule)  # outside the upstream lock: the policy has its own
+            self.policy.unsent(name, args, surface, why, rule)  # outside the upstream lock: it writes the session log
             self.refused(name, args, why)
         return why, None
 
@@ -329,7 +346,7 @@ class Broker:
         epoch, command, turn = ticket
         rid = args.get("request_id") if isinstance(args, dict) else None
         with self._lock:
-            if d.by == "user" and self.policy.closed(turn):
+            if d.by == BY_USER and self.policy.closed(turn):
                 return TURN_ENDED, None
             with self._count_lock:
                 killed = self.epoch != epoch
@@ -344,8 +361,11 @@ class Broker:
                 ok = name in VALUE_TOOLS and not failed
                 if ok:
                     tx = tx_hash_of(res)
-                elif failed and name in VALUE_TOOLS and send_unknown(text := decode_tool_result(res)):
-                    lost, tx = True, hash_in(text)  # Connect's answer: the transaction may have been sent
+                elif failed and name in VALUE_TOOLS:  # Connect's own answer may say that it was sent, or paid
+                    text = decode_tool_result(res)
+                    if send_unknown(text):
+                        lost, tx = True, hash_in(text)
+                    lost = lost or mech_paid(name, text)
             except BaseException as e:
                 lost = name in VALUE_TOOLS and not ran_nothing(e)  # it may have run: its outcome is unknown
                 tx = hash_in(str(e)) if lost else None
@@ -398,8 +418,8 @@ class Broker:
         if lost := [c for c in sent if not c[3]]:
             notes.append(
                 "broker: the killed command sent these calls to Connect, but their outcome is unknown (no answer, an "
-                "internal or server error, or Connect said the transaction may have been sent), so they may have "
-                f"run: {listed(lost)}. Check their outcomes before doing any of them again"
+                "internal or server error, or Connect said that the transaction or the mech's payment went out, or may "
+                f"have), so they may have run: {listed(lost)}. Check their outcomes before doing any of them again"
             )
         if sending is not None:
             name, rid, _ = sending

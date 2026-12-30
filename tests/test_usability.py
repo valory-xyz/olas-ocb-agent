@@ -464,6 +464,7 @@ def test_the_brief_states_the_safety_defaults(tmp_path, connect_ws):
     assert "no NFT position (a staked service, an LP position) may leave the safe" in prompt
     assert "a grant rule such as 'token-cap-per-session'" in prompt and "'undeclared-recipient'" in prompt
     assert "a rule starting 'token-'" not in prompt  # gate refusals don't
+    assert "Scripts take no reason. Name the `chain` and the `priority_mech` in every mech_request" in prompt
     plain = " ".join(build_system_prompt(Workspace.open(tmp_path), sandbox.SEATBELT, 120).split())
     assert "session caps" not in plain and "The OS sandbox fails closed" in plain  # no Connect: no caps to state
 

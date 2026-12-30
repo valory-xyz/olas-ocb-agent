@@ -47,6 +47,7 @@ quint run quint/ocb_agent.qnt --main=save_after_command --invariant=inv1_caps --
 | `note_misses_sent` | **finding F11:** the kill note names only a call being sent at the kill (earlier code) | `inv6_noTimeoutThenSent` violated |
 | `negative_counted` | **finding F3:** a negative `value` or `max_payment` is counted, lowering the counters | `inv1_caps` violated |
 | `remember_unsent` | an approval remembered as soon as it is given | `inv2_sentOnly` violated |
+| `resume_keeps_approvals` | approvals kept across a resume | `inv2_notResumed` violated |
 | `no_turn_check` | calls not tied to their turn | `inv6_ownTurn` violated |
 
 ## What is modelled
@@ -66,7 +67,7 @@ quint run quint/ocb_agent.qnt --main=save_after_command --invariant=inv1_caps --
   its send, the call deadline (4 ticks), the shell deadline (2 ticks). The clock pauses while the broker holds a call
   of the command: the held ticks are added back to the deadline (`Broker.held()`), up to the hard cap of the shell
   deadline plus the call deadline. Then the kill, whose note names the calls the command already sent; each
-  command starts with its own list (`Broker.command_started`).
+  command starts with its own list (`Broker.command_started`), and a call is named only under the command it came in.
 - **Turn:** the step limit and nudges; a turn stopped by the user or by time, the next one, and calls of background
   commands that arrive or wait between them.
 
@@ -74,7 +75,8 @@ quint run quint/ocb_agent.qnt --main=save_after_command --invariant=inv1_caps --
 them; every call of the turn part needs asking (a repeat of a sent call, and `auto` mode, aren't tied to a turn);
 two mechs (one native, one stablecoin at 10 cents per base unit); integer ticks.
 
-**Not modelled:** the sandbox (tested in `tests/test_units.py`), ERC-20 amounts (not capped by the broker; an intent
+**Not modelled:** a call whose outcome is unknown (the broker remembers its approval like a sent one's; here each
+call is paid or refused), the sandbox (tested in `tests/test_units.py`), ERC-20 amounts (not capped by the broker; an intent
 check in Connect would close that), Connect's `auto_deposit` top-ups (not counted by the broker; caps on scoped
 Connect tokens would), stablecoin symbol spoofing, other processes on the same safe.
 
@@ -85,6 +87,7 @@ Connect tokens would), stablecoin symbol spoofing, other processes on the same s
 | `inv1_caps` | counters and real spend within the caps, and counters never negative, for the whole session (across crashes) | yes |
 | `inv2_retry` | an approved `(id, args)` replayed changes no counter | yes |
 | `inv2_sentOnly` | an approval is remembered only for a call Connect was sent | yes |
+| `inv2_notResumed` | after a resume, only approvals given since then are remembered | yes |
 | `inv3_model` | real model spend ≤ the budget; deposits ≤ the allowance | yes |
 | `inv4_noCollision` | the facilitator is never paused | yes (with A1) |
 | `inv6_turn` | steps ≤ the limit, nudges ≤ 3 | yes |

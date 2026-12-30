@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import pytest
 from mock_connect.server import LLM_MECH
-from policy_calls import decide
+from policy_calls import approve, decide, raise_, transfer, wait_until, yes
 
 from olas_ocb_agent import cli, connect_client
 from olas_ocb_agent.call_view import TokenName
@@ -31,9 +31,10 @@ from olas_ocb_agent.policy import (
     UNANSWERED,
     Policy,
 )
-from olas_ocb_agent.runtime import build
+from olas_ocb_agent.runtime import TERMS_TIMEOUT_S, build
 
 TX = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "request_id": "r1"}
+OTHER = "0x" + "cd" * 20
 CLOSED_NOTICE = "[approval closed: the turn ended, nothing was sent]"
 
 
@@ -162,6 +163,50 @@ def test_end_of_input_is_not_a_decline(terminal):
     assert "end of input: refused, not declined" in terminal.out()
 
 
+def test_an_unfinished_line_at_the_end_of_input_is_no_answer(terminal):
+    asking = Asking(Policy())
+    terminal.wait_for("[y/N")
+    terminal.type("y\x04")
+    terminal.type("\x04")
+    assert asking.result().by == INPUT_CLOSED
+
+
+def test_a_line_typed_as_the_turn_ends_is_left_alone(terminal, monkeypatch):
+    over = []
+
+    def ready(fds, *_):  # the turn ends while the line arrives
+        terminal.type("for the chat\n")
+        over.append(TURN_ENDED)
+        return fds, [], []
+
+    monkeypatch.setattr(cli, "select", SimpleNamespace(select=ready))
+    answer = cli._read_line("? ", time.monotonic() + 30, lambda: over[0] if over else None)
+    assert answer is cli.CLOSED and terminal.next_line() == "for the chat\n"
+
+
+def test_what_is_printed_beside_a_question_waits_for_its_end(terminal, capsys):
+    ui = cli.console_ui()
+    asking = Asking(Policy())
+    terminal.wait_for("[y/N")
+    ui.on_token("it is \x1b[2Jfine")
+    ui.on_action("ls\x1b[8m")
+    ui.on_observation({"output": "one\x1b[1A\ttwo\r\nthree\u202e", "returncode": 0})
+    ui.on_info("a note\x9b")
+    cli._note("[blocked] x")
+    shown = terminal.out()
+    assert shown.endswith("min] ")  # nothing after the question
+    terminal.type("n\n")
+    asking.result()
+    after = terminal.out()[len(shown) :]
+    held = ("it is  [2Jfine", "$ ls [8m", "one [1A\ttwo\nthree ", "a note ")
+    places = [after.index(text) for text in held]
+    assert places == sorted(places)
+    own = re.sub(r"\x1b\[\d*m", "", after)  # OCB's own colours
+    assert not [c for c in own if not c.isprintable() and c not in "\n\t"]
+    ui.on_token("at once")
+    assert "at once" in terminal.out()[len(shown) + len(after) :]
+
+
 def test_a_line_sent_in_parts_is_read_whole(terminal):
     asking = Asking(Policy())
     terminal.wait_for("[y/N")
@@ -249,13 +294,20 @@ def test_an_answer_after_the_turn_ended_does_not_count():
 
 def test_call_of_an_old_turn(terminal):
     """A call whose lookups outlast its turn is refused in the next one, and nothing is asked."""
-    p = Policy(token_name=lambda chain, address: (time.sleep(0.4), TokenName("unlisted", address))[1])
+    looking, ended = threading.Event(), threading.Event()
+
+    def slow(chain, address):
+        looking.set()
+        ended.wait(10)
+        return TokenName("unlisted", address)
+
+    p = Policy(token_name=slow)
     first = p.begin_turn()
-    usdc = {**TX, "data": "0xa9059cbb" + ("cd" * 20).rjust(64, "0") + "1".rjust(64, "0")}
-    asking = Asking(p, usdc, turn=first)
-    time.sleep(0.1)
+    asking = Asking(p, {**TX, "data": transfer(OTHER, 1)}, turn=first)
+    assert looking.wait(10)
     p.end_turn()
     p.begin_turn()
+    ended.set()
     d = asking.result()
     assert d.by == TURN_ENDED and d.prompt is None and "approve?" not in terminal.out()
     p.end_turn(APPROVAL_CANCELLED)
@@ -270,7 +322,7 @@ def test_a_call_after_a_ctrl_c_came_too_late():
     """Also when its lookups were running at the Ctrl-C: it was never asked about."""
     p = Policy(approver=lambda prompt, closed: True)
     p.token_name = lambda chain, address: p.end_turn(APPROVAL_CANCELLED) or TokenName("unlisted", address)
-    d = decide(p, "safe_transaction", {**TX, "data": "0x095ea7b3" + "0" * 24 + "cd" * 20 + "1".rjust(64, "0")})
+    d = decide(p, "safe_transaction", {**TX, "data": approve(OTHER, 1)})
     assert d.by == TURN_ENDED and d.prompt is None
 
 
@@ -292,8 +344,15 @@ def test_an_approver_that_fails_leaves_no_prompt_open():
     assert not ending.is_alive()
 
 
-def _broker_call(rt, args):
-    return ConnectClient(rt.broker.url, rt.broker.token).call_tool_raw("safe_transaction", args)
+def _broker_call(rt, args, tool="safe_transaction"):
+    return ConnectClient(rt.broker.url, rt.broker.token).call_tool_raw(tool, args)
+
+
+def _script_call(rt, args) -> str:
+    """The same call from a script: the broker's refusal."""
+    with pytest.raises(ConnectError) as refused:
+        ConnectClient(rt.broker.url, rt.broker.token).rest("POST", "/safe-transaction", args)
+    return str(refused.value)
 
 
 def test_a_calls_turn_is_noted_when_it_arrives(asked_ws):
@@ -305,9 +364,7 @@ def test_a_calls_turn_is_noted_when_it_arrives(asked_ws):
     with socket.create_connection((host.hostname, host.port), timeout=10) as s:
         head = f"POST /mcp HTTP/1.0\r\nAuthorization: Bearer {rt.broker.token}\r\nContent-Length: {len(body)}\r\n\r\n"
         s.sendall(head.encode())
-        end = time.monotonic() + 10
-        while not rt.broker.in_flight and time.monotonic() < end:
-            time.sleep(0.01)
+        wait_until(lambda: rt.broker.in_flight)
         rt.policy.end_turn()
         rt.policy.begin_turn()
         s.sendall(body)
@@ -315,7 +372,8 @@ def test_a_calls_turn_is_noted_when_it_arrives(asked_ws):
     assert b"rule 'turn-ended'" in answer and not asked
 
 
-def test_the_turn_a_call_arrived_in_is_the_one_it_is_judged_by(asked_ws, monkeypatch):
+@pytest.mark.parametrize("surface", ["mcp", "rest"])
+def test_the_turn_a_call_arrived_in_is_the_one_it_is_judged_by(asked_ws, monkeypatch, surface):
     rt, asked = asked_ws
     ticket = rt.broker.ticket
 
@@ -326,7 +384,8 @@ def test_the_turn_a_call_arrived_in_is_the_one_it_is_judged_by(asked_ws, monkeyp
         return t
 
     monkeypatch.setattr(rt.broker, "ticket", slow)
-    assert "rule 'turn-ended'" in _broker_call(rt, TX)["content"][0]["text"] and not asked
+    refusal = _script_call(rt, TX) if surface == "rest" else _broker_call(rt, TX)["content"][0]["text"]
+    assert "rule 'turn-ended'" in refusal and not asked
 
 
 def test_the_order_of_the_rules():
@@ -334,7 +393,7 @@ def test_the_order_of_the_rules():
     looked = []
     p = Policy(token_name=lambda chain, address: looked.append(address) or TokenName("unlisted", address))
     p.sent("safe_transaction", TX)
-    two = {**TX, "to": "0x" + "cd" * 20, "data": "0x095ea7b3" + ("cd" * 20).rjust(64, "0") + "1".rjust(64, "0")}
+    two = {**TX, "to": OTHER, "data": approve(OTHER, 1)}
 
     def by(policy, tool, args):
         return policy.check(tool, args, turn=None, surface="mcp").by
@@ -348,8 +407,7 @@ def test_the_order_of_the_rules():
 
 def test_call_between_turns(connect_ws, mock):
     asked = []
-    approver = lambda prompt, closed: asked.append(prompt) or True  # noqa: E731 - one expression
-    rt = build(connect_ws, model=object(), approval="ask", approver=approver, sandbox="none")
+    rt = build(connect_ws, model=object(), approval="ask", approver=yes(asked), sandbox="none")
     try:
         res = _broker_call(rt, TX)
         assert res["isError"] and "rule 'turn-ended'" in res["content"][0]["text"] and not asked
@@ -365,16 +423,13 @@ def test_call_between_turns(connect_ws, mock):
 def test_background_call_in_a_new_turn(connect_ws, mock):
     """A command left running by turn 1 that makes a new call during turn 2 is asked about as usual."""
     asked = []
-    approver = lambda prompt, closed: asked.append(prompt) or True  # noqa: E731 - one expression
-    rt = build(connect_ws, model=object(), approval="ask", approver=approver, sandbox="none")
+    rt = build(connect_ws, model=object(), approval="ask", approver=yes(asked), sandbox="none")
     try:
         with rt.agent.turn():
             call = f"pearl safe_transaction chain=gnosis target={TX['target']} value=1"
             rt.shell.run(f"(sleep 1.5; {call}) > out.txt 2>&1 &")
         with rt.agent.turn():
-            end = time.monotonic() + 15
-            while not asked and time.monotonic() < end:
-                time.sleep(0.05)
+            wait_until(lambda: asked)
         assert len(asked) == 1
     finally:
         rt.close()
@@ -389,14 +444,13 @@ def test_an_approved_call_still_queued_when_its_turn_ends_is_not_sent(connect_ws
         with rt.broker._lock:  # a slow send ahead of it
             t = threading.Thread(target=lambda: got.append(_broker_call(rt, TX)))
             t.start()
-            end = time.monotonic() + 10
-            while not rt.policy.log and time.monotonic() < end:
-                time.sleep(0.01)
+            wait_until(lambda: rt.policy.log)
             rt.policy.end_turn()
         t.join(10)
         assert "rule 'turn-ended'" in got[0]["content"][0]["text"] and told == [UNANSWERED[TURN_ENDED]]
         events = [e for e in rt.agent.session.events() if e["type"] == "approval"]
         assert [(e["allowed"], e["by"]) for e in events] == [(True, "user"), (False, TURN_ENDED)]
+        assert rt.policy.log[-1] == {**rt.policy.log[0], "allowed": False, "rule": UNANSWERED[TURN_ENDED]}
         assert not [e for e in mock.s.ledger if e["kind"] == "tx"]
     finally:
         rt.close()
@@ -460,11 +514,23 @@ def test_the_next_line_goes_to_the_chat_however_a_turn_ends(connect_ws, mock, mo
 
 @pytest.mark.parametrize("how", ["--turn-seconds", "SIGTERM"])
 def test_abandoned_turn_closes_prompt(connect_ws, mock, monkeypatch, terminal, tmp_path, how):
+    hanging, over = threading.Event(), threading.Event()
+
     def hang():
+        hanging.set()
         if how == "SIGTERM":
-            os.kill(os.getpid(), 15)
-        time.sleep(6)
+            os.kill(os.getpid(), signal.SIGTERM)
+        over.wait(30)
         return {"content": "late", "cost": 0.0}
+
+    class Worker(threading.Thread):
+        def join(self, timeout=None):  # the time is up once the prompt is open and the model hangs
+            assert self.name == "ocb-agent-turn" and timeout == 60
+            hanging.wait(30)
+            if how == "SIGTERM":
+                over.wait(30)  # the signal lands here
+
+    monkeypatch.setattr(cli, "threading", SimpleNamespace(**{**vars(threading), "Thread": Worker}))
 
     _use_model(monkeypatch, _Calls(terminal, hang))
     open_at_close = []
@@ -478,7 +544,8 @@ def test_abandoned_turn_closes_prompt(connect_ws, mock, monkeypatch, terminal, t
 
     monkeypatch.setattr(runtime.Runtime, "close", close)
     args = ["--dir", str(connect_ws), "--sandbox", "none", "--model", f"connect:chat@{LLM_MECH}", "-p", "go"]
-    assert cli.main([*args, "--turn-seconds", "4" if how == "--turn-seconds" else "60"]) == 1
+    assert cli.main([*args, "--turn-seconds", "60"]) == 1
+    over.set()
     assert open_at_close == [(False, None)] and CLOSED_NOTICE in terminal.out()
 
 
@@ -489,8 +556,7 @@ def test_abandoned_turn_closes_prompt(connect_ws, mock, monkeypatch, terminal, t
 def asked_ws(connect_ws, mock):
     """A session in a turn, with an approver that says yes and counts the questions."""
     asked = []
-    approver = lambda prompt, closed: asked.append(prompt) or True  # noqa: E731 - one expression
-    rt = build(connect_ws, model=object(), approval="ask", approver=approver, sandbox="none")
+    rt = build(connect_ws, model=object(), approval="ask", approver=yes(asked), sandbox="none")
     rt.policy.begin_turn()
     yield rt, asked
     rt.close()
@@ -522,7 +588,37 @@ def test_unsent_approval_is_forgotten(asked_ws):
     ids=["test_refused_send_is_forgotten", "said_unknown", "test_unknown_outcome_is_remembered", "never_left"],
 )
 def test_only_a_clear_refusal_is_forgotten(asked_ws, monkeypatch, answer, questions):
+    _call_twice(asked_ws, monkeypatch, answer, "safe_transaction", TX)
+    assert len(asked_ws[1]) == questions
+
+
+MECH = {"chain": "gnosis", "priority_mech": LLM_MECH, "tool": "t", "prompt": "p", "request_id": "m1"}
+
+
+@pytest.mark.parametrize(
+    ("said", "paid"),
+    [
+        ("the mech failed the request and was paid for it: 1: x (fault: mech). payment 5", True),
+        ("rule 'mech-answer-unknown': reset; pending_request_ids: ['1'] (mech_result collects it)", True),
+        ("request 'm1' failed (reset), so this server cannot tell whether it was paid for.", True),
+        ("mech request failed: an error Connect doesn't repeat", True),
+        ("mech request 'm1' is already in flight; retry shortly", False),
+    ],
+)
+def test_a_mech_request_that_may_have_been_paid_is_remembered(asked_ws, monkeypatch, said, paid):
     rt, asked = asked_ws
+    before, answer = rt.broker.value_sends, {"isError": True, "content": [{"type": "text", "text": said}]}
+    _call_twice(asked_ws, monkeypatch, answer, "mech_request", MECH)
+    assert len(asked) == (1 if paid else 2) and rt.broker.value_sends - before == (2 if paid else 0)
+    note = rt.broker.command_killed()
+    assert ("mech_request (request_id m1)" in note and "outcome is unknown" in note) if paid else note == ""
+    _call_twice(asked_ws, monkeypatch, answer, "safe_transaction", TX)  # these words are a mech request's only
+    assert rt.broker.command_killed() == ""
+
+
+def _call_twice(asked_ws, monkeypatch, answer, tool, args):
+    """The same call twice, with Connect's answer to it."""
+    rt, _ = asked_ws
 
     def upstream(name, args):
         if isinstance(answer, Exception):
@@ -531,8 +627,7 @@ def test_only_a_clear_refusal_is_forgotten(asked_ws, monkeypatch, answer, questi
 
     monkeypatch.setattr(rt.broker.upstream, "call_tool_raw", upstream)
     for _ in range(2):
-        assert _broker_call(rt, TX)["isError"]
-    assert len(asked) == questions
+        assert _broker_call(rt, args, tool)["isError"]
 
 
 def test_a_call_that_never_left_is_marked(mock, monkeypatch):
@@ -545,7 +640,7 @@ def test_a_call_that_never_left_is_marked(mock, monkeypatch):
     assert e.value.unsent
     client = ConnectClient(mock.url, mock.token)
     for error in (ConnectError("HTTP 500: x"), ValueError("not JSON"), http.client.IncompleteRead(b""), KeyError("r")):
-        monkeypatch.setattr(client, "_rpc", lambda *a, error=error, **k: (_ for _ in ()).throw(error))
+        monkeypatch.setattr(client, "_rpc", lambda *a, error=error, **k: raise_(error))
         with pytest.raises(ConnectError) as e:
             client.call_tool_raw("safe_transaction", TX)
         assert e.value.unsent
@@ -601,17 +696,53 @@ def test_a_killed_commands_call_is_reported_unless_it_only_reads(asked_ws, tool)
     with rt.broker._lock:  # a slow send ahead of it
         t = threading.Thread(target=lambda: got.append(client.call_tool_raw(tool, args)))
         t.start()
-        end = time.monotonic() + 10
-        while not rt.policy.log and time.monotonic() < end:
-            time.sleep(0.01)
+        wait_until(lambda: rt.policy.log)
         rt.broker.command_killed()
     t.join(10)
     assert "was stopped (timed out) before it was sent" in got[0]["content"][0]["text"]
     events = [(e["allowed"], e["by"]) for e in rt.agent.session.events() if e["type"] == "approval"]
     if tool == "safe_transaction":
         assert events == [(True, "user"), (False, "command-killed")] and len(told) == 1
+        assert [e["allowed"] for e in rt.policy.log] == [True, False]
     else:
         assert events == [] and told == []
+
+
+def test_an_unsent_script_call_is_logged_as_it_was_asked_about(asked_ws):
+    rt, _ = asked_ws
+    say_yes = rt.policy.approver
+    rt.policy.approver = lambda prompt, closed: rt.broker.command_killed() or say_yes(prompt, closed)
+    assert "was stopped (timed out) before it was sent" in _script_call(rt, {**TX, "value": 1e18})
+    events = [e for e in rt.agent.session.events() if e["type"] == "approval"]
+    assert [e["allowed"] for e in events] == [True, False] and events[0]["summary"] == events[1]["summary"]
+    assert f"{10**18} wei" in events[0]["summary"]
+
+
+def test_a_decision_missing_from_the_session_log_is_said(capsys):
+    def full(event):
+        raise OSError("no space left on device: /home/someone")
+
+    p = Policy(approver=yes([]), on_decision=full)
+    assert decide(p, "safe_transaction", TX).allowed
+    p.unsent("safe_transaction", TX, "mcp", "why", TURN_ENDED)
+    allowed, refused = capsys.readouterr().err.splitlines()
+    assert "the session log is missing a call that was allowed (OSError)" in allowed
+    assert "the session log is missing a call that was refused (OSError)" in refused
+    events = []
+    d = decide(Policy(mode="deny", on_decision=events.append), "safe_transaction", [1])
+    assert not d.allowed and [(e["by"], e["request_id"]) for e in events] == [("mode-deny", None)]
+
+
+@pytest.mark.parametrize("request_id", [7, "", None])
+def test_only_an_id_connect_knows_makes_a_repeat(request_id):
+    asked = []
+    p = Policy(approver=yes(asked))
+    args = TX | {"request_id": request_id}
+    if request_id is None:
+        del args["request_id"]
+    for _ in range(2):
+        assert decide(p, "safe_transaction", args, sent=True).by == "user"
+    assert len(asked) == 2
 
 
 def test_the_prompt_shows_the_session_id_connect_gets(asked_ws):
@@ -644,9 +775,8 @@ def test_a_prompt_starts_with_plain_colours(terminal, monkeypatch):
     """Whatever attributes a command's output left on (concealed text, say) are off before the question."""
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     asking = Asking(Policy())
-    terminal.wait_for("approve?")
-    with contextlib.suppress(OSError):
-        terminal.type("n\n")
+    terminal.wait_for("[y/N")
+    terminal.type("n\n")
     asking.result()
     assert re.search(r"\x1b\[0m\n\x1b\[33m\x1b\[1mapprove\?", terminal.out())
 
@@ -656,17 +786,51 @@ def test_ctrl_c_in_a_timed_turn_closes_its_prompt():
     """With --turn-seconds the turn runs in a worker thread, and Ctrl-C lands in the main one."""
     p = Policy()
 
+    printed = []
+
     def send(text, ui):
         with p.turn():
             os.kill(os.getpid(), signal.SIGINT)
-            while p.closed(1) is None:
-                time.sleep(0.01)
+            wait_until(lambda: p.closed(1))
+        ui.on_info("late")
 
     rt = SimpleNamespace(policy=p, agent=SimpleNamespace(send=send))
     args = SimpleNamespace(output="text", turn_seconds=20, prompt="go")
     with pytest.raises(KeyboardInterrupt):
-        cli._turn(rt, args, cli.UI())
+        cli._turn(rt, args, cli.UI(on_info=printed.append))
     assert p.closed(1) == APPROVAL_CANCELLED
+    for worker in [t for t in threading.enumerate() if t.name == "ocb-agent-turn"]:
+        worker.join(10)
+    assert printed == []  # the abandoned turn says nothing more
+
+
+def test_ctrl_c_before_the_turns_own_handling_ends_it_too(connect_ws, mock, monkeypatch):
+    """One that lands just after the turn began, or while it waits for its prompt to close."""
+
+    @contextlib.contextmanager
+    def begun(self):
+        policies.append(self)
+        self.begin_turn()
+        yield
+
+    def read(prompt=""):
+        turns.append([p.closed(1) for p in policies])
+        return next(typed)
+
+    policies, turns, typed = [], [], iter(["go", "/exit"])
+    monkeypatch.setattr(Policy, "turn", begun)
+    monkeypatch.setattr("builtins.input", read)
+    _use_model(monkeypatch, SimpleNamespace(query=lambda *a, **k: _interrupt()))
+    assert cli.main(["--dir", str(connect_ws), "--sandbox", "none", "--model", f"connect:chat@{LLM_MECH}"]) == 0
+    assert turns == [[], [APPROVAL_CANCELLED]]
+
+
+def test_a_mechs_terms_are_looked_up_with_a_short_limit(asked_ws, monkeypatch):
+    rt, _ = asked_ws
+    limits = []
+    monkeypatch.setattr(ConnectClient, "call_tool", lambda self, *a: limits.append(self.timeout) or {})
+    rt.policy.mech_terms("gnosis", LLM_MECH)
+    assert limits == [TERMS_TIMEOUT_S] == [10.0]
 
 
 def test_the_blocked_note_is_one_clean_line(asked_ws, capsys):

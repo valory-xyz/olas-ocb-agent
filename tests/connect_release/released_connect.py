@@ -11,6 +11,7 @@ import socket
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import connect.testing
 import pytest
@@ -19,7 +20,16 @@ from connect import switches
 from connect.mech import MechService
 from connect.mech_allowances import deposit_cap
 from connect.mech_budget import DEFAULT_MAX_PAYMENT
-from connect.mech_types import PricedMech
+from connect.mech_types import (
+    MechDeliveryFailed,
+    MechDepositUnknown,
+    MechError,
+    MechRequestInFlight,
+    PricedMech,
+    answer_lost,
+    nothing_to_replay,
+    spend_uncertain,
+)
 from connect.signer import Signer, SignerError
 from connect.simulate import NATIVE_LOG_ADDRESS
 from connect.simulate import TRANSFER as TRANSFER_EVENT
@@ -28,8 +38,9 @@ from eth_account import Account
 from eth_account.typed_transactions import TypedTransaction
 from eth_keys import keys
 from hexbytes import HexBytes
+from policy_calls import transfer, transfer_from, word, yes
 
-from olas_ocb_agent.broker import Broker
+from olas_ocb_agent.broker import Broker, mech_paid, send_unknown
 from olas_ocb_agent.call_view import HIDDEN, REST_ARGUMENTS, MechTerms, TokenName, view_call
 from olas_ocb_agent.caps import SessionCaps
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError
@@ -44,12 +55,8 @@ SESSION = "connect-2b1f6c1e-5d0a-4c57-9f5e-0a1b2c3d4e5f"  # in the form Connect 
 RECORDED = "recorded, not sent"
 
 
-def word(v) -> str:
-    return (v[2:].lower() if isinstance(v, str) else f"{v:x}").rjust(64, "0")
-
-
-TRANSFER = "a9059cbb" + word(B) + word(25)
-TRANSFER_FROM = "23b872dd" + word(C) + word(B) + word(7)
+TRANSFER = transfer(B, 25).removeprefix("0x")
+TRANSFER_FROM = transfer_from(C, B, 7).removeprefix("0x")
 
 VALUES = [
     0,
@@ -126,7 +133,7 @@ CASES = {
 BASE = {
     "safe_transaction": {"chain": "gnosis", "target": A},
     "send_transaction": {"chain": "gnosis", "to": A},
-    "sign_message": {},
+    "sign_message": {"digest": DIGEST},
     "mech_request": {"chain": "gnosis", "priority_mech": A, "prompt": "p", "tool": "t"},
 }
 
@@ -211,7 +218,7 @@ def rig():
     tools = upstream.list_tools()
     policy = Policy(
         caps=SessionCaps(allow_sign_message=True),
-        approver=lambda prompt, closed: True,
+        approver=yes([]),
         arguments=arguments_from(tools),
         read_only=read_only_from(tools),
         token_name=lambda chain, address: TokenName("listed", address, "TKN", "Token", 0),
@@ -237,6 +244,11 @@ def rig():
     patch.undo()
 
 
+def route(tool: str) -> str:
+    """The script route of a value tool."""
+    return next(r for r, t in REST_VALUE_ROUTES.items() if t == tool)
+
+
 def ask(rig, surface, tool, args):
     """(OCB's decision, what Connect's sender got or None, Connect's answer)."""
     rig.recorded.clear(), rig.signed.clear(), rig.decisions.clear(), rig.policy.approved.clear()
@@ -244,8 +256,7 @@ def ask(rig, surface, tool, args):
         if surface == "mcp":
             answer = json.dumps(rig.client.call_tool_raw(tool, args))
         else:
-            route = next(r for r, t in REST_VALUE_ROUTES.items() if t == tool)
-            answer = json.dumps(rig.client.rest("POST", route, args))
+            answer = json.dumps(rig.client.rest("POST", route(tool), args))
     except ConnectError as e:
         answer = str(e)
     assert len(rig.decisions) == 1 and len(rig.recorded) <= 1 and len(rig.signed) <= 1
@@ -309,6 +320,27 @@ def check_signed(rig, view, answer):
     assert call == sent | {"operation": said["operation"] or 0, "via_safe": said["kind"] == "safe"}
 
 
+# what Connect refuses before its signer or its mech sender, by surface and argument; everything else reaches them
+BAD_AMOUNTS = [1e18, 1.5, -1, "-1", "1e18", "ten", " 5 ", "+5", "1_000", True, 2**256]
+BAD_DATA = [None, "0X" + TRANSFER.upper(), "0xzz", "0x1", " ab"]
+REFUSED = {
+    ("mcp", "value"): BAD_AMOUNTS,
+    ("mcp", "max_payment"): BAD_AMOUNTS,
+    ("mcp", "data"): BAD_DATA,
+    ("mcp", "request_id"): ["[1]", "{}"],
+    ("mcp", "target"): ["", None, "0x12"],
+    ("mcp", "to"): ["", None, "0x12"],
+    ("mcp", "intent"): ["[]", "{"],
+    ("mcp", "operation"): [2],
+    ("mcp", "payload_id"): ["unknown"],
+    ("mcp", "digest"): [""],
+    ("mcp", "priority_mech"): ["null"],
+    ("mcp", "auto_deposit"): [None],
+    ("rest", "value"): [1.5, -1, "-1", "1e18", "ten", None, "", 2**256],
+    ("rest", "data"): [None],
+    ("rest", "intent"): [json.dumps({"recipients": [A]}), "null", "[]", "{"],
+    ("rest", "payload_id"): ["unknown"],
+}
 # what reaches Connect's signer and is refused there; everything else that reaches it is signed
 UNSIGNED = [
     ("chain", "nowhere"),
@@ -337,6 +369,8 @@ def test_prompt_matches_connect(rig, surface, tool, name, value):
         args |= {"value": 7, "data": "0xabcd", name: checked["payload_id"]}
     d, record, answer = ask(rig, surface, tool, args)
     assert d.by == "user" and d.view.args_checked and not d.view.ignored
+    refused = any(value is v or (value == v and type(value) is type(v)) for v in REFUSED.get((surface, name), []))
+    assert (record is None) == refused, answer
     if record is None:
         assert not rig.signed and RECORDED not in answer
         # Connect refused it. An amount it refuses is never shown as one that could be sent
@@ -372,10 +406,31 @@ def test_a_repeat_goes_unasked_only_with_an_id_connect_reads(rig, tool, request_
     _, record, _ = ask(rig, "mcp", tool, args)
     rig.policy.sent(tool, args)
     repeat = rig.policy.check(tool, args, turn=rig.policy.current_turn(), surface="mcp")
+    if request_id == "r1":
+        assert repeat.by == "approved-before"
     if repeat.by == "approved-before" and record:
         assert got(record)["request_id"] == request_id
     else:
         assert repeat.by == "user"
+
+
+def test_a_mech_request_that_was_or_may_have_been_paid_is_recognised():
+    """By the words of Connect's own errors; one that says nothing was paid isn't."""
+    failing = MagicMock()
+    failing._send.side_effect = RuntimeError("boom")
+    failing._reads.dropping.return_value.__exit__.return_value = False
+    with pytest.raises(MechError) as unknown:
+        MechService._dispatch(failing, MagicMock(), "p", timeout=1, request_id="r1", min_wait=0)
+    paid = [
+        MechDeliveryFailed({"request_ids": ["1"], "failed_runs": {"1": {"error": "x"}}}, "gnosis", A),
+        answer_lost(RuntimeError("reset"), "1", "a request", ""),
+        spend_uncertain("r1", {"error": "reset"}),
+        unknown.value,
+    ]
+    assert [mech_paid("mech_request", str(e)) for e in paid] == [True] * 4
+    assert send_unknown(str(MechDepositUnknown(DIGEST)))
+    unpaid = [MechRequestInFlight("mech request 'r1' is already in flight; retry shortly"), nothing_to_replay("r1")]
+    assert not any(mech_paid("mech_request", str(e)) or send_unknown(str(e)) for e in unpaid)
 
 
 def test_a_mech_request_without_a_chain_is_refused(rig):
@@ -397,10 +452,9 @@ def test_every_argument_has_a_case(rig):
 @pytest.mark.parametrize("tool", sorted(REST_ARGUMENTS))
 def test_the_script_routes_take_what_ocb_says(rig, tool):
     """Connect names what a route takes when it refuses an argument; OCB refuses the same ones before asking."""
-    route = next(r for r, t in REST_VALUE_ROUTES.items() if t == tool)
-    args = BASE[tool] | {"digest": DIGEST} if tool == "sign_message" else BASE[tool]
+    args = BASE[tool]
     with pytest.raises(ConnectError) as refused:
-        rig.upstream.rest("POST", route, args | {"nope": 1})
+        rig.upstream.rest("POST", route(tool), args | {"nope": 1})
     takes = re.search(r"this call takes ([a-z_, ]+)", str(refused.value))
     assert takes, f"Connect's refusal no longer names the arguments: {refused.value}"
     assert set(takes[1].split(", ")) == REST_ARGUMENTS[tool]
@@ -410,7 +464,7 @@ def test_the_script_routes_take_what_ocb_says(rig, tool):
 
 @pytest.mark.parametrize("tool", sorted(VALUE_TOOLS))
 def test_an_ignored_argument_changes_nothing(rig, tool):
-    args = BASE[tool] | ({"digest": DIGEST} if tool == "sign_message" else {})
+    args = BASE[tool]
     _, plain, _ = ask(rig, "mcp", tool, args)
     d, record, _ = ask(rig, "mcp", tool, args | {"nope": 1})
     assert d.view.ignored == {"nope": 1} and "ignored by Connect: nope 1" in d.prompt
@@ -442,7 +496,7 @@ def test_the_deposit_shown_is_never_below_connects(kind):
 
 
 def test_known_tokens_shape(rig):
-    """Connect's own table of tokens, once it has one: every entry must be one OCB can use."""
+    """Connect's own table of tokens, where a release has one: every entry must be one OCB can use."""
     for chain in rig.upstream.rest("GET", "/wallet")["chains"].values():
         known = chain.get("known_tokens")
         if known is not None:

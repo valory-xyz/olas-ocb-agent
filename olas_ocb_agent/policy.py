@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import sys
 import threading
 import time
 import traceback
@@ -46,7 +47,6 @@ APPROVAL_TIMEOUT = "approval-timeout"  # the prompt was up, and nobody answered 
 APPROVAL_CANCELLED = "approval-cancelled"  # the user stopped the command (Ctrl-C) while its prompt was up
 INPUT_CLOSED = "input-closed"  # at a terminal, the user ended input (Ctrl-D) instead of answering
 TURN_ENDED = "turn-ended"  # the turn the call was made in is over (or none was running)
-UNDECIDED = "undecided-call"  # reading the call or asking about it failed: refused
 DECLINED = "broker: the user declined this call"
 UNANSWERED = {
     INPUT_CLOSED: (
@@ -70,6 +70,9 @@ UNANSWERED = {
         "It can be made again in a new turn"
     ),
 }
+
+UNDECIDED = "undecided-call"  # the policy's own rule: reading the call or asking about it failed
+BY_USER = "user"  # `Decision.by` for the user's yes
 
 Closed = Callable[[], "str | None"]  # None while the question may stay open, else the refusal's rule
 Approver = Callable[[str, Closed], "bool | str"]
@@ -110,7 +113,7 @@ class Policy:
     # connect: model's payments (set by the runtime)
     mech_asset_lookup: Callable | None = None
     # what the prompt looks up (set by the runtime): a token's name, a mech's terms, and each tool's arguments in
-    # Connect's live list (None: it couldn't be read)
+    # Connect's live list (None: it couldn't be read; a tool may be missing)
     token_name: Callable[[str, str], TokenName] | None = None
     mech_terms: Callable[[str, str], MechTerms | None] | None = None
     arguments: Mapping[str, frozenset[str]] | None = None
@@ -161,7 +164,8 @@ class Policy:
             self.end_turn()
 
     def closed(self, turn: int | None) -> str | None:
-        """The rule that turn's calls that need asking are refused by; None while it runs."""
+        """The rule that turn's open question is refused by; None while the turn runs. A call that comes later is
+        refused as TURN_ENDED, whichever rule this is (see `_ask`)."""
         with self._turns:
             if turn is None or turn != self._turn:
                 return TURN_ENDED
@@ -198,17 +202,28 @@ class Policy:
                 # without the exception's text, which may quote anything
                 why = f"OCB couldn't decide on this call ({type(e).__name__} in {_raised_in(e)})"
                 d = Decision(False, f"broker: rule '{UNDECIDED}': {why}; not sent", UNDECIDED)
-            self.log.append({"tool": tool, "args": args, "allowed": d.allowed, "rule": d.rule})
-            if d.by != "read-only" and self.on_decision is not None:
-                with contextlib.suppress(Exception):  # logging must never change the decision
-                    self.on_decision(self.event(tool, args, surface, d, time.monotonic() - start))
+            self._record(tool, args, surface, d, time.monotonic() - start)
             return d
+
+    def _record(self, tool: str, args: dict, surface: Surface, d: Decision, wait_s: float) -> None:
+        """The decision in `log`, and in the session log unless it is a read. A failed write never changes it."""
+        self.log.append({"tool": tool, "args": args, "allowed": d.allowed, "rule": d.rule})
+        if d.by == "read-only" or self.on_decision is None:
+            return
+        try:
+            self.on_decision(self.event(tool, args, surface, d, wait_s))
+        except Exception as e:  # noqa: BLE001 - a full disk, say
+            outcome = "allowed" if d.allowed else "refused"
+            print(
+                f"ocb-agent: warning: the session log is missing a call that was {outcome} ({type(e).__name__})",
+                file=sys.stderr,
+            )
 
     def event(self, tool: str, args: dict, surface: Surface, d: Decision, wait_s: float) -> dict:
         """The session log's record of a decision: the tool, its request_id, a one-line summary in base units, the
         prompt as the user saw it (None when nobody was asked), who or what decided, the refusal's rule, and the wait
         in seconds."""
-        rid = args.get("request_id")
+        rid = args.get("request_id") if isinstance(args, dict) else None
         try:
             summary = one_line(d.view or self._view(tool, args, surface))
         except Exception:  # noqa: BLE001 - the decision is logged all the same
@@ -253,15 +268,12 @@ class Policy:
             return Decision(False, UNANSWERED[answer], answer, view, shown)
         if isinstance(answer, str) or not answer:
             return Decision(False, DECLINED, "declined", view, shown)
-        return Decision(True, "", "user", view, shown)
+        return Decision(True, "", BY_USER, view, shown)
 
     def unsent(self, tool: str, args: dict, surface: Surface, rule: str, by: str) -> None:
         """An allowed call that wasn't sent after all: a refusal of its own in the log, after the approval. Without
         the lock, which another call's open question may hold."""
-        self.log.append({"tool": tool, "args": args, "allowed": False, "rule": rule})
-        if self.on_decision is not None:
-            with contextlib.suppress(Exception):  # as in check
-                self.on_decision(self.event(tool, args, surface, Decision(False, rule, by), 0.0))
+        self._record(tool, args, surface, Decision(False, rule, by), 0.0)
 
     def _view(self, tool: str, args: dict, surface: Surface, **lookups) -> CallView:
         prices = self.native_prices
@@ -299,5 +311,7 @@ def read_only_from(tools: list[dict]) -> set:
 
 
 def arguments_from(tools: list[dict]) -> dict[str, frozenset[str]]:
-    """Each tool's arguments, as Connect's live list names them."""
-    return {t["name"]: frozenset((t.get("inputSchema") or {}).get("properties") or {}) for t in tools}
+    """Each tool's arguments, as Connect's live list names them; a tool whose entry doesn't say is left out."""
+    schemas = {t["name"]: t.get("inputSchema") for t in tools}
+    named = {tool: s.get("properties") for tool, s in schemas.items() if isinstance(s, dict)}
+    return {tool: frozenset(p) for tool, p in named.items() if isinstance(p, dict)}

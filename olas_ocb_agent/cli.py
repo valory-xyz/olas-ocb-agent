@@ -30,7 +30,7 @@ from pathlib import Path
 
 from . import __version__
 from .agent import UI, AgentConfig
-from .call_view import clean, is_address
+from .call_view import clean, is_address, printable
 from .caps import AUTO, DEFAULT_MECH_PER_SESSION, SESSION_TOKEN_TTL_S, SessionCaps
 from .chains import NATIVE_ERC20_FACES, fmt_usd, parse_prices
 from .connect_client import SHIM_ENV
@@ -60,6 +60,40 @@ def palette(on: bool) -> tuple[str, str, str, str, str]:
     return (DIM, BOLD, YEL, RED, RST) if on else ("",) * 5
 
 
+class _Screen:
+    """What is printed beside a question: held back while one is open, so that nothing comes after what it shows."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._held: list | None = None  # (stream, text) in order while a question is open
+
+    def write(self, text: str, stream=None) -> None:
+        stream = stream or sys.stdout
+        with self._lock:
+            if self._held is not None:
+                self._held.append((stream, text))
+                return
+            stream.write(text)
+            stream.flush()
+
+    @contextlib.contextmanager
+    def question(self):
+        with self._lock:
+            self._held = []
+        try:
+            yield
+        finally:
+            with self._lock:
+                held, self._held = self._held, None
+                for stream, text in held:
+                    stream.write(text)
+                    stream.flush()
+
+
+SCREEN = _Screen()
+
+
+@SCREEN.question()
 def approver(prompt: str, closed: Closed, timeout: float = APPROVAL_TIMEOUT_S) -> bool | str:
     """True (yes), False (no), or the policy's rule when nobody answered."""
     _, bold, yel, _, rst = palette(sys.stdout.isatty())
@@ -150,13 +184,14 @@ def _read_line_thread(end: float, closed: Closed, tick: float):  # pragma: no co
 
 
 def console_ui(color: bool = True) -> UI:
+    """The turn on the user's screen. The model's text and a command's output can't move the cursor or set colours."""
     dim, bold, yel, red, rst = palette(color)
 
     def obs(o):
-        lines = o["output"].splitlines()
+        lines = [printable(x) for x in o["output"].splitlines()]
         preview = "\n".join(lines[:12]) + (f"\n… {len(lines) - 12} more lines" if len(lines) > 12 else "")
         c = red if o["returncode"] else dim
-        print(f"{c}{preview}{rst}" if preview else f"{c}(rc={o['returncode']}){rst}")
+        SCREEN.write((f"{c}{preview}{rst}" if preview else f"{c}(rc={o['returncode']}){rst}") + "\n")
 
     # whether streamed text left the cursor mid-line: the next line then starts with a newline, and only then (no
     # stray blank line before a turn's first output)
@@ -164,26 +199,25 @@ def console_ui(color: bool = True) -> UI:
 
     def token(s):
         if s:
-            sys.stdout.write(f"{dim}{s}{rst}")
-            sys.stdout.flush()
+            SCREEN.write(f"{dim}{printable(s)}{rst}")
             mid_line[0] = not s.endswith("\n")
 
     def line(text):
-        print(("\n" if mid_line[0] else "") + text)
+        SCREEN.write(("\n" if mid_line[0] else "") + text + "\n")
         mid_line[0] = False
 
     return UI(
         on_token=token,
-        on_action=lambda c: line(f"{bold}$ {c.strip()}{rst}"),
+        on_action=lambda c: line(f"{bold}$ {printable(c.strip())}{rst}"),
         on_observation=obs,
-        on_info=lambda s: line(f"{yel}{s}{rst}"),
+        on_info=lambda s: line(f"{yel}{printable(s)}{rst}"),
     )
 
 
 def _note(text: str, color: str = YEL) -> None:
     """A status line the user should see (a deposit, a blocked call, a resume recap): on stderr, so in JSON mode
     nothing new reaches stdout, even from a turn's thread after its report."""
-    print(f"{color}{text}{RST}" if sys.stderr.isatty() else text, file=sys.stderr)
+    SCREEN.write((f"{color}{text}{RST}" if sys.stderr.isatty() else text) + "\n", sys.stderr)
 
 
 def count(n: int, noun: str) -> str:
@@ -972,7 +1006,7 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
             rec = None if text_mode else TurnRecorder(rt, resumed=bool(a.resume))
             before = rt.agent.n_calls
             reply, error, detail, paid = _turn(rt, a, ui)
-            print(f"\n{err_red}{reply}{err_rst}" if error else "", file=sys.stderr if error else sys.stdout)
+            print(f"\n{err_red}{printable(reply)}{err_rst}" if error else "", file=sys.stderr if error else sys.stdout)
             report = turn_report(rt, rec, reply, before, error, detail, paid) if rec else None
             return (0 if reply and not error else 1), report
         while True:
@@ -994,13 +1028,13 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
                 rt.agent.send(text, ui)
                 print()
             except ModelError as e:  # budget exhausted, a mech refusal: report, keep the session
-                print(f"\n{red}[model] {e}{rst}")
+                print(f"\n{red}[model] {printable(str(e))}{rst}")
             except KeyboardInterrupt:
                 rt.shell.interrupt()
                 rt.policy.end_turn(APPROVAL_CANCELLED)  # on POSIX, nothing else reads the keyboard at the next input()
                 print(f"\n{yel}[interrupted]{rst}")
             except Exception as e:  # noqa: BLE001 - e.g. a provider's error: one line, and the session goes on
-                print(f"\n{red}[error] {error_detail(e)}{rst}")
+                print(f"\n{red}[error] {printable(error_detail(e))}{rst}")
     finally:
         rt.close()
     return 0, None

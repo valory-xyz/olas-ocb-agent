@@ -38,7 +38,7 @@ LABELLED = (
 
 @dataclass(frozen=True)
 class TokenName:
-    status: Literal["listed", "unlisted", "unchecked"]  # unchecked: the list couldn't be loaded
+    status: Literal["listed", "unlisted", "unchecked"]  # unchecked: the chain's list isn't here (none, loading, failed)
     address: str
     symbol: str | None = None  # None unless listed
     name: str | None = None
@@ -61,12 +61,13 @@ class CallView:
     surface: Surface
     used: dict[str, object]  # the arguments Connect acts on, under Connect's names
     ignored: dict[str, object]
-    recipient: str | None  # who is paid (not a token's contract); an approve's spender; an unread call's contract
-    token: TokenName | None
-    amount: int | None  # base units
-    max_price: int | None  # mech requests only
-    max_deposit: int | None  # mech requests only; None: unknown, or auto_deposit is false
-    args_checked: bool  # False: Connect's live tool list couldn't be read
+    args_checked: bool  # False: Connect's live list couldn't be read, or doesn't say what the tool takes
+    # who is paid (not a token's contract); an approve's spender; an unread call's contract
+    recipient: str | None = None
+    token: TokenName | None = None
+    amount: int | None = None  # base units
+    max_price: int | None = None  # mech requests only
+    max_deposit: int | None = None  # mech requests only; None: unknown, or auto_deposit is false
     kind: Kind = "other"
     coin: int | None = 0  # native coin a send carries, in wei; None: not a valid amount
     owner: str | None = None  # transferFrom: whose tokens move
@@ -87,6 +88,12 @@ _CUT_ADDRESS = re.compile(r"0x[0-9a-fA-F]{0,39}$")
 def clean(text) -> str:
     """Text as one line that is safe in the user's terminal; every character that can be seen stays."""
     return " ".join("".join(c if _visible(c) else " " for c in str(text or "")).split())
+
+
+def printable(text: str) -> str:
+    """Text of several lines that is safe in the user's terminal: a space for each character that isn't printable,
+    except newlines and tabs."""
+    return "".join(c if c.isprintable() or c in "\n\t" else " " for c in text)
 
 
 def _visible(c: str) -> bool:
@@ -238,8 +245,7 @@ def view_call(
     used, ignored, checked = _split(tool, args, surface, arguments)
     chain = chain_of(used)
     base = {"tool": tool, "surface": surface, "used": used, "ignored": ignored, "args_checked": checked}
-    none = {"recipient": None, "token": None, "amount": None, "max_price": None, "max_deposit": None}
-    base |= none | {"native_usd": native_usd(chain, native_prices)}
+    base["native_usd"] = native_usd(chain, native_prices)
 
     def looked_up(what: str, lookup: Callable | None, address: str):
         if lookup is None or not chain:
@@ -283,18 +289,22 @@ def _read_mech(used: dict, chain: str, terms: MechTerms | None, named: Callable[
     out = {"kind": "mech", "recipient": mech if isinstance(mech, str) else None}
     default = terms.default_max_payment if terms else None
     price = default if no_max_payment(used) else read_amount(used["max_payment"])
-    deposits = used.get("auto_deposit") is not False
     if terms and terms.payment_token == NATIVE:
         out["token"] = TokenName("listed", NATIVE, native_symbol(chain), decimals=18)
     elif terms and is_address(terms.payment_token):
         out["token"] = named(terms.payment_token)
     # Connect deposits at most one call's price (within max_payment) or its default budget, whichever is more
-    bound = max(default, price) if deposits and default is not None and price is not None else None
+    bound = max(default, price) if may_deposit(used) and default is not None and price is not None else None
     return out | {"max_price": price, "max_deposit": bound}
 
 
 def no_max_payment(used: dict) -> bool:
     return used.get("max_payment") in (None, "")
+
+
+def may_deposit(used: dict) -> bool:
+    """Whether Connect may also deposit for later requests: unless `auto_deposit` is exactly false."""
+    return used.get("auto_deposit") is not False
 
 
 # ---- refusals that need no question ------------------------------------------------------------------------------
@@ -440,7 +450,7 @@ def _mech_lines(view: CallView) -> list[str]:
         lines.append(_field("price", "Connect's default for this mech, amount unknown"))
     else:
         lines.append(_field("price", f"{shown(used['max_payment'])} ({INVALID})"))
-    if used.get("auto_deposit") is not False:
+    if may_deposit(used):
         known = view.max_deposit is not None
         bound = f"may also deposit up to {_mech_units(view.max_deposit, view)} for later requests" if known else ""
         lines.append(_field("deposit", bound or "deposit amount unknown"))
@@ -506,8 +516,8 @@ def one_line(view: CallView) -> str:
     where = f"on {_given(view, 'chain')}"
     if view.kind == "mech":
         price = view.max_price if view.max_price is not None else _given(view, "max_payment")
-        off = view.used.get("auto_deposit") is False
-        deposit = "none" if off else "unknown" if view.max_deposit is None else view.max_deposit
+        bound = "unknown" if view.max_deposit is None else view.max_deposit
+        deposit = bound if may_deposit(view.used) else "none"
         what = f"mech {_given(view, 'priority_mech')} {where}: tool {_given(view, 'tool')}, "
         return what + f"max price {price}, max deposit {deposit}"
     if view.kind == "digest":

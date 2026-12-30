@@ -28,7 +28,7 @@ from .policy import CALL_DEADLINE_S, Policy, arguments_from, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
 from .shell import PersistentShell
-from .token_names import READ_ERRORS, TokenNames, Warnings, eth_call, read_decimals
+from .token_names import READ_ERRORS, SYMBOL, TokenNames, Warnings, eth_call, read_decimals
 from .workspace import Workspace, build_system_prompt
 
 
@@ -496,8 +496,8 @@ def spend_unit(kind: str) -> str | None:
 
 def tool_list(setup: ConnectClient, sleep=time.sleep) -> tuple[set, dict[str, frozenset[str]]] | None:
     """(the tools Connect flags read-only, each tool's arguments), from its live list. Tried twice; None if it still
-    fails: no tool then counts as read-only (fail closed: every call needs approval, or is refused without a user), and
-    stderr says why."""
+    fails: no tool then counts as read-only (fail closed: a read needs approval too, and is refused under `auto` or
+    `deny`), and stderr says why."""
     for attempt in range(2):
         try:
             tools = setup.list_tools()
@@ -506,7 +506,7 @@ def tool_list(setup: ConnectClient, sleep=time.sleep) -> tuple[set, dict[str, fr
             if attempt:
                 print(
                     f"ocb-agent: warning: Connect's tool list failed ({type(e).__name__}: {e}), so no tool counts as "
-                    "read-only this session: every call needs approval (refused under --approval auto or deny)",
+                    "read-only this session: reads need approval too (refused under --approval auto or deny)",
                     file=sys.stderr,
                 )
             else:
@@ -613,7 +613,7 @@ def token_lookup(chains: dict, warn: Callable = lambda what, why: None):
             return None
         try:
             decimals = read_decimals(rpc, token, PRICING_TIMEOUT_S)
-            symbol = _decode_symbol(eth_call(rpc, token, "0x95d89b41", PRICING_TIMEOUT_S))  # symbol()
+            symbol = _decode_symbol(eth_call(rpc, token, SYMBOL, PRICING_TIMEOUT_S))
         except READ_ERRORS as e:
             warn(what, e)
             return None

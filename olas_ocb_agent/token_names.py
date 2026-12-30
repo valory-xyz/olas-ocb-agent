@@ -26,12 +26,21 @@ DOWNLOAD_S = 120.0  # how long a list's download may take: a later prompt finds 
 STALLED_S = 10.0  # how long a read may go without an answer: a dead connection makes way for a new one
 MAX_BYTES = 10 * 1024 * 1024
 DECIMALS = "0x313ce567"  # decimals()
+SYMBOL = "0x95d89b41"  # symbol()
 MAX_DECIMALS = 77  # 10**77 is the largest power of ten in a uint256
 AGENT = "olas-ocb-agent"
 
 
 # what a failed read can raise besides Connect's own ConnectError; the last three: JSON of another shape
 READ_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError)
+
+
+class RpcError(ValueError):
+    """An RPC's error answer: only its code, since its message may quote anything."""
+
+    def __init__(self, code):
+        super().__init__("the RPC answered with an error")
+        self.code = code
 
 
 class Warnings:
@@ -41,8 +50,10 @@ class Warnings:
         self._said: set[str] = set()
 
     def __call__(self, what: str, why: Exception | str) -> None:
-        # an exception's text may quote the call, or an RPC's URL, which can hold a key
-        text = why if isinstance(why, str) else type(why).__name__
+        # an exception's text may quote the call, or an RPC's URL, which can hold a key; its number (an HTTP status, an
+        # RPC's error code) can't
+        code = getattr(why, "code", None)
+        text = why if isinstance(why, str) else type(why).__name__ + (f" {code}" if isinstance(code, int) else "")
         line = f"ocb-agent: warning: couldn't read {clean_cut(what)} ({clean_cut(text)})"
         if line not in self._said:
             self._said.add(line)
@@ -164,7 +175,10 @@ def eth_call(rpc: str, to: str, data: str, timeout: float) -> str:
     headers = {"Content-Type": "application/json", "User-Agent": f"{AGENT}/{__version__}"}
     req = urllib.request.Request(rpc, data=body.encode(), headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:  # nosec B310 - the chain RPC Connect reports
-        return json.loads(_body(r, timeout))["result"]
+        answer = json.loads(_body(r, timeout))
+    if isinstance(answer.get("error"), dict):
+        raise RpcError(answer["error"].get("code"))
+    return answer["result"]
 
 
 def read_decimals(rpc: str, token: str, timeout: float) -> int:
