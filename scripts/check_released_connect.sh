@@ -1,6 +1,6 @@
 #!/bin/sh
 # The approval prompt against the newest olas-connect on PyPI (tests/connect_release/). Needs uv and
-# the network for the install. Connect signs with a key it makes for the test; nothing is sent. Fails if Connect can't be installed or a test is skipped.
+# the network for the install; nothing is sent. Fails if Connect can't be installed or a test is skipped.
 # Run from anywhere: scripts/check_released_connect.sh [venv directory, a new temporary one by default]
 set -e
 case "$1" in "" | /*) ;; *) set -- "$PWD/$1" ;; esac  # relative to where it is run

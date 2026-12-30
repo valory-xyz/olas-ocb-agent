@@ -77,8 +77,7 @@ class CallView:
 # ---- text that is safe in the user's terminal --------------------------------------------------------------------
 
 TEXT_MAX = 200  # characters shown of any one value; a valid address, amount or digest is shorter
-# finished terminal escape sequences (CSI such as colours and cursor moves, OSC such as titles and links), removed
-# whole; of an unfinished one only the unprintable character goes, so the text after it stays
+# CSI and OSC sequences, only when finished: an unfinished one must not take the text after it
 _ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x9b[0-?]*[ -/]*[@-~]")
 # printable by Unicode, drawn as empty space or not at all (variation selectors, say)
 _BLANKS = frozenset(
@@ -88,8 +87,7 @@ _CUT_ADDRESS = re.compile(r"0x[0-9a-fA-F]{0,39}$")
 
 
 def clean(text) -> str:
-    """Text as one line that is safe in the user's terminal: finished escape sequences removed, every other
-    unprintable or blank character (controls, newlines, bidi overrides) a space, whitespace collapsed."""
+    """Text as one line that is safe in the user's terminal."""
     return " ".join("".join(c if _visible(c) else " " for c in _ESCAPES.sub("", str(text or ""))).split())
 
 

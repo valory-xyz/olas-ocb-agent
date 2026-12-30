@@ -21,9 +21,12 @@ from connect.mech_allowances import deposit_cap
 from connect.mech_budget import DEFAULT_MAX_PAYMENT
 from connect.mech_types import PricedMech
 from connect.signer import Signer, SignerError
+from connect.simulate import NATIVE_LOG_ADDRESS
+from connect.simulate import TRANSFER as TRANSFER_EVENT
 from eth_abi import decode
 from eth_account import Account
 from eth_account.typed_transactions import TypedTransaction
+from eth_keys import keys
 from hexbytes import HexBytes
 
 from olas_ocb_agent.broker import Broker
@@ -128,16 +131,16 @@ BASE = {
 
 
 # execTransaction's: to, value, data, operation, the gas refund (5), signatures
+EXEC_SELECTOR = "6a761202"
 EXEC_TYPES = ["address", "uint256", "bytes", "uint8", *["uint256"] * 3, *["address"] * 2, "bytes"]
-MOVED = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"  # the Transfer event
 BLOCK = {"number": "0x1", "timestamp": "0x1", "baseFeePerGas": "0x1"}
 
 
 def simulated(call) -> dict:
     """A simulated call that succeeds and moves its own value."""
     moved = {
-        "address": "0x" + "ee" * 20,  # how a node logs a native transfer
-        "topics": [MOVED, *("0x" + word(call[end]) for end in ("from", "to"))],
+        "address": NATIVE_LOG_ADDRESS,
+        "topics": [TRANSFER_EVENT, *("0x" + word(call[end]) for end in ("from", "to"))],
         "data": "0x" + word(int(call.get("value", "0x0"), 16)),
     }
     return {"status": "0x1", "gasUsed": "0x1", "returnData": "0x" + word(0), "logs": [moved]}
@@ -163,7 +166,7 @@ def chain_stand_in(signed):
 
 @pytest.fixture(scope="module")
 def rig():
-    """The released Connect behind OCB's broker, its signer's calls recorded; only the mech sender is replaced."""
+    """The released Connect behind OCB's broker, with stand-ins for its mech sender and the chain."""
     recorded, signed, decisions = [], [], []
 
     def recorder(kind, original):
@@ -276,25 +279,29 @@ def signed_call(rig) -> dict:
     assert Account.recover_transaction(raw) == rig.signer
     tx = TypedTransaction.from_bytes(raw).as_dict()
     to, value, data, operation = "0x" + tx["to"].hex(), tx["value"], HexBytes(tx["data"]), 0
-    if to == SAFE.lower():
-        assert value == 0 and data[:4].hex().removeprefix("0x") == "6a761202"  # execTransaction
+    via_safe = to == SAFE.lower()
+    if via_safe:
+        assert value == 0 and data[:4] == bytes.fromhex(EXEC_SELECTOR)
         to, value, data, operation, *gas_refund, _ = decode(EXEC_TYPES, data[4:])
         assert gas_refund == [0, 0, 0, "0x" + "0" * 40, "0x" + "0" * 40]
     call = {"chain": tx["chainId"], "to": to.lower(), "value": value, "data": data.hex().removeprefix("0x")}
-    return call | {"operation": operation, "gas": tx["gas"]}
+    return call | {"operation": operation, "gas": tx["gas"], "via_safe": via_safe}
 
 
 def check_signed(rig, view, answer):
     """What Connect signed is what the prompt's view says."""
     used = view.used
     if view.kind == "digest":
-        signature = HexBytes(re.search(r"0x[0-9a-f]{130}", answer)[0])
-        assert Account._recover_hash(HexBytes(used["digest"]), signature=signature) == rig.signer
+        *rs, v = HexBytes(re.search(r"0x[0-9a-f]{130}", answer)[0])
+        signature = keys.Signature(bytes([*rs, v - 27]))
+        key = signature.recover_public_key_from_msg_hash(bytes(HexBytes(used["digest"])))
+        assert key.to_checksum_address() == rig.signer
         return
     call = signed_call(rig)
     assert used.get("gas") in (None, call.pop("gas"))
-    to = used["target" if view.tool == "safe_transaction" else "to"].lower()
-    said = {"chain": 100, "to": to, "value": view.coin, "data": view.calldata}
+    via_safe = view.tool == "safe_transaction"
+    to = used["target" if via_safe else "to"].lower()
+    said = {"chain": 100, "to": to, "value": view.coin, "data": view.calldata, "via_safe": via_safe}
     assert call == said | {"operation": used.get("operation") or 0}
 
 
@@ -412,7 +419,8 @@ def test_connect_sends_to_the_target_when_to_differs(rig):
     rig.signed.clear()
     with pytest.raises(ConnectError):
         rig.upstream.call_tool("safe_transaction", args)
-    assert signed_call(rig)["to"] == A.lower()
+    call = signed_call(rig)
+    assert call["via_safe"] and call["to"] == A.lower()
     d, record, _ = ask(rig, "mcp", "safe_transaction", args)
     assert d.by == "second-address" and record is None
 

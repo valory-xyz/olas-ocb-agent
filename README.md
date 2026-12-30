@@ -378,8 +378,8 @@ scripts/check.sh
 - Tests run against `tests/mock_connect/`, the agent's own Connect test double, kept in this repository: a local
   server with Connect's MCP tools, REST routes and chat completions endpoint on a fake chain (no network, no money).
 - `scripts/check_released_connect.sh` runs the approval prompt against the newest `olas-connect` on PyPI, in its own
-  environment: what the prompt says must be what Connect's signer gets. A value tool or an argument Connect adds fails
-  it until it has a case in `tests/connect_release/`.
+  environment: what the prompt says must be what Connect signs, or what its mech sender gets. A value
+  tool or an argument Connect adds fails it until it has a case in `tests/connect_release/`.
 
 ## Contributing and security
 
