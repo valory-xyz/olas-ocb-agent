@@ -35,13 +35,13 @@ RPC_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeErro
 
 
 class Warnings:
-    """What a lookup for the prompt or for the model's prices failed on, on stderr: one line per cause. An exception is
-    named by its kind only: its text may quote an RPC's URL, which can hold a key, or the call."""
+    """Failed lookups on stderr, one line per cause."""
 
     def __init__(self):
         self._said: set[str] = set()
 
     def __call__(self, what: str, why: Exception | str) -> None:
+        # an exception's text may quote the call, or an RPC's URL, which can hold a key
         text = why if isinstance(why, str) else type(why).__name__
         line = f"ocb-agent: warning: couldn't read {what} ({clean_reason(text)})"
         if line not in self._said:

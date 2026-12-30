@@ -314,8 +314,7 @@ class Broker:
     def _forward(
         self, ticket: Ticket, d: Decision, name: str, args: dict, surface: Surface, call
     ) -> tuple[str | None, object]:
-        """(None, Connect's answer), or (why the call wasn't sent, None), which is logged and reported unless the call
-        only reads."""
+        """(None, Connect's answer), or (why the call wasn't sent, None)."""
         rule, res = self._send_upstream(ticket, d, name, args, call)
         if rule is None:
             return None, res

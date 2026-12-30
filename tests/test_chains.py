@@ -3,7 +3,7 @@ OnchainBench)."""
 
 import pytest
 from mock_connect.server import DEAR_MECH, PRED_MECH, USDC, MockConnect, MockState, chain_profile
-from policy_calls import decide
+from policy_calls import decide, raise_
 
 from olas_ocb_agent import cli
 from olas_ocb_agent.chains import CHAT_MECHS, OLAS_EVM_CHAINS, native_usd, parse_prices
@@ -61,10 +61,6 @@ def test_mech_requests_need_no_named_mech_in_the_broker():
 # ---- runtime's token lookup ----------------------------------------------------------
 
 
-def _raise(e):
-    raise e
-
-
 def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
     m = MockConnect(MockState(chain="base"))  # base: mechs paid in the mock USDC
     try:
@@ -74,20 +70,25 @@ def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
         assert look("base", PRED_MECH) == (6, 1.0, "USDC")  # USDC: decimals and symbol read via the mock RPC
         assert look("base", PRED_MECH.upper().replace("X", "x")) == (6, 1.0, "USDC")  # cached, case-insensitive
         assert look("base", "0x" + "99" * 20) is None  # unknown mech: Connect refuses
-        assert mech_asset_lookup(c, {}, {})("base", PRED_MECH) is None  # no RPC for the chain
+        said = []
+        warn = lambda what, why: said.append(why)  # noqa: E731 - one expression
+        assert mech_asset_lookup(c, {}, {}, warn)("base", PRED_MECH) is None
+        assert said.pop() == "Connect names no RPC for its chain"
         bad = {"base": {"rpc": m.url.removesuffix("/mcp/") + "/rpc"}}
         m.s.mechs[PRED_MECH]["price"] = 1
-        rpc, said = m.rpc, []
-        look = mech_asset_lookup(c, bad, {}, lambda what, why: said.append(why))
+        rpc = m.rpc
+        look = mech_asset_lookup(c, bad, {}, warn)
         monkeypatch.setattr(m, "rpc", lambda req: {"jsonrpc": "2.0", "id": 1, "error": {}})
         assert look("base", PRED_MECH) is None and isinstance(said[0], KeyError)  # RPC can't answer
         monkeypatch.setattr(m, "rpc", rpc)
         assert look("base", PRED_MECH) == (6, 1.0, "USDC") and len(said) == 1  # tried again
         call_tool, answers = c.call_tool, [ConnectError("down")]
-        monkeypatch.setattr(c, "call_tool", lambda *a: _raise(answers.pop()) if answers else call_tool(*a))
-        look = mech_asset_lookup(c, bad, {}, lambda what, why: said.append(why))
+        monkeypatch.setattr(c, "call_tool", lambda *a: raise_(answers.pop()) if answers else call_tool(*a))
+        look = mech_asset_lookup(c, bad, {}, warn)
         assert look("base", PRED_MECH) is None and isinstance(said[1], ConnectError)
         assert look("base", PRED_MECH) == (6, 1.0, "USDC")
+        monkeypatch.setattr(c, "call_tool", lambda *a: {"payment_token": None, "default_max_payment": 5})
+        assert mech_asset_lookup(c, bad, {}, warn)("base", PRED_MECH) is None and said[2] == "Connect names no token"
     finally:
         m.stop()
     g = MockConnect(MockState())  # gnosis: native xDAI

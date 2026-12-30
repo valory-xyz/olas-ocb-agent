@@ -428,8 +428,7 @@ module ocb_agent {
     keepP, keepM,
   }
 
-  // the shell's deadline check kills the command. The kill note names the calls it already sent (NOTE_SENT), so none
-  // of them is a bare timeout to the agent
+  // the kill note names the calls already sent (NOTE_SENT), so none of them is a bare timeout to the agent
   action shellDeadline = all {
     deadlineDue(t),
     all {

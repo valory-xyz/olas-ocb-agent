@@ -49,7 +49,7 @@ class TokenName:
 class MechTerms(NamedTuple):
     """What Connect's `mech_tools` says of a mech's payments."""
 
-    payment_token: str | None  # "native", a token address, or None when Connect knows none
+    payment_token: str | None  # "native", a token address, or None when unknown
     default_max_payment: int | None
 
 
@@ -80,9 +80,9 @@ TEXT_MAX = 200  # characters shown of any one value; a valid address, amount or 
 # terminal escape sequences (CSI such as colours and cursor moves, OSC such as titles and links), removed whole
 _ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9b[0-?]*[ -/]*[@-~]?")
 # printable by Unicode, drawn as empty space or not at all (variation selectors, say)
-_BLANKS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0") | {
-    chr(c) for r in (range(0xFE00, 0xFE10), range(0xE0100, 0xE01F0)) for c in r
-}
+_BLANKS = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0\U00013441\U00013442\U00016fe4\U0001d159"
+) | {chr(c) for r in (range(0xFE00, 0xFE10), range(0xE0100, 0xE01F0)) for c in r}
 _CUT_ADDRESS = re.compile(r"0x[0-9a-fA-F]{0,39}$")
 
 
@@ -103,8 +103,7 @@ def clean_reason(text) -> str:
 
 
 def shown(value) -> str:
-    """An argument's value on one line, cut when long. What can't be seen is spelled out (`\\u200b`), since Connect gets
-    it too; plain spaces, tabs and newlines are one space."""
+    """An argument's value on one line, cut when long; what can't be seen is spelled out, since Connect gets it."""
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
     s = " ".join("".join(c if _visible(c) or c in "\t\n\r" else _spelled(c) for c in text).split())
     if len(s) <= TEXT_MAX:

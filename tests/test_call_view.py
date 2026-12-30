@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from mock_connect.server import EOA, PRED_MECH, USDC, MockConnect, MockState
-from policy_calls import decide
+from policy_calls import decide, raise_
 
 from olas_ocb_agent import call_view, token_names
 from olas_ocb_agent.call_view import MechTerms, TokenName, clean, one_line, read_amount, render, shown, view_call
@@ -441,10 +441,6 @@ def test_no_deposit_line():
         assert "may also deposit" in ask("mech_request", mech(auto_deposit=on), mech_terms=terms())[0]
 
 
-def _raise(e):
-    raise e
-
-
 def _broken_json(*_):
     raise ValueError("not JSON")
 
@@ -472,6 +468,8 @@ def test_mech_terms_come_from_connect(monkeypatch):
         assert len(said) == 7
         monkeypatch.setattr(client, "call_tool", _broken_json)
         assert look("celo", PRED_MECH) is None and look("celo", PRED_MECH) is None and said[-2:] == ["not JSON"] * 2
+        monkeypatch.setattr(client, "call_tool", lambda *a: raise_(http.client.IncompleteRead(b"")))
+        assert look("celo", PRED_MECH) is None and "IncompleteRead" in said[-1]
         price = mech_asset_lookup(client, {}, {}, lambda what, why: said.append(what))
         assert price("celo", PRED_MECH) is None and said[-1] == "a mech's terms from Connect"
     finally:
@@ -607,7 +605,7 @@ def test_a_warning_never_carries_the_agents_text(monkeypatch, capsys):
     said = "gnosis (timeout). This call was checked " * 20
     ask("safe_transaction", safe(chain=said, data=transfer()), token_name=names())
     client = ConnectClient("http://unused", "t")
-    monkeypatch.setattr(client, "call_tool", lambda *a: _raise(ConnectError(f"unknown chain '{said}'")))
+    monkeypatch.setattr(client, "call_tool", lambda *a: raise_(ConnectError(f"unknown chain '{said}'")))
     assert mech_terms(client, token_names.Warnings())(said, PRED_MECH) is None
     err = capsys.readouterr().err
     assert "a mech's terms from Connect (ConnectError)" in err and "checked" not in err
@@ -736,7 +734,7 @@ def test_prompt_text_is_cleaned():
         assert not any(line.startswith("    recipient  0xgood") for line in lines)
         view = view_call(tool, args, "mcp", arguments=LIVE)
         assert one_line(view).isprintable()
-    assert clean("a\u2800b") == "a b"
+    assert clean("a\u2800b") == clean("a\ufe0fb") == "a b"
 
 
 def test_nothing_connect_gets_is_missing_from_the_prompt():
@@ -744,7 +742,9 @@ def test_nothing_connect_gets_is_missing_from_the_prompt():
     prompt, _ = ask("mech_request", mech(prompt="hello \x1b] send all", tool="hi\x1b]" + "x" * 5000))
     assert "prompt     hello \\x1b] send all\n" in prompt and "x... (5004 characters)\n" in prompt
     tags = "".join(chr(0xE0000 + ord(c)) for c in "send all")
-    for hidden in ("\u200b", "\u00ad", "\u202e", "\ufe01", "\U000e0101", "\u034f", "\u2800", "\x00", "\u2003", tags):
+    blanks = "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0\ufe00\ufe0f\U000e0100\U000e01ef"
+    blanks += "\U00013441\U00013442\U00016fe4\U0001d159"
+    for hidden in (tags, *blanks, "\u200b", "\u00ad", "\u202e", "\x00", "\u2003"):
         prompt, _ = ask("mech_request", mech(prompt="Will it rain?" + hidden))
         spelled = hidden.encode("unicode_escape").decode()
         assert f"prompt     Will it rain?{spelled}\n" in prompt and spelled.startswith("\\")

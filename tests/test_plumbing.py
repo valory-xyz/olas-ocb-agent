@@ -342,7 +342,8 @@ def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch, c
     # no chains known: the default native cap is $0.10 at the table's priciest native coin (ETH at $3000)
     assert rt.policy.caps.native_per_session == int(0.10 / 3000 * 10**18) and rt.policy.token_capped
     rt.close()
-    assert "couldn't read Connect's GET /wallet" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "couldn't read Connect's GET /wallet" in err and "(OSError: down)" in err
     odd = lambda self, method, path, payload=None: (  # noqa: E731 - one expression
         {"chains": ["gnosis"]} if path == "/wallet" else real(self, method, path, payload)
     )

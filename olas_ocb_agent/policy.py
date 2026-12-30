@@ -138,9 +138,7 @@ class Policy:
             return self._turn
 
     def end_turn(self, rule: str = TURN_ENDED) -> None:
-        """The turn is over: its open question closes, refused by `rule`, and its later calls that need asking are
-        refused. Returns once no prompt is up (on native Windows its reader may still wait for a line). Ending a turn
-        that is over only waits for that."""
+        """End the turn, refusing its open question by `rule`; returns once no prompt is up."""
         with self._turns:
             if self._end_rule is None:
                 self._end_rule = rule

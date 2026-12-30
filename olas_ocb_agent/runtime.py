@@ -537,7 +537,7 @@ def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None)
         if key not in cache:
             try:
                 info = upstream.call_tool("mech_tools", {"chain": chain, "priority_mech": mech})
-            except (ConnectError, ValueError) as e:  # a ValueError: the answer isn't JSON
+            except (ConnectError, *RPC_ERRORS) as e:  # besides Connect's own: an answer cut short, or that isn't one
                 warn(what, e)
                 return None
             if not isinstance(info, dict):
@@ -557,22 +557,22 @@ def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None)
 
 
 def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict, warn: Callable = lambda what, why: None):
-    """(chain, mech) -> (decimals, USD price) of the mech's payment asset, read through Connect and the chain: prices
-    a connect: model's payments, never the approval prompt's amounts.
-
-    `payment_token` comes from Connect's `mech_tools`; a token's decimals and symbol are read on-chain via
-    the chain's RPC from Connect's /wallet. Stablecoins (by symbol) count at $1; anything else is unknown.
-    Results are cached per (chain, mech); a failure returns None, warns, and is tried again next time.
-    """
+    """(chain, mech) -> (decimals, USD price, symbol) of what the mech is paid in, for a connect: model's payments;
+    None, and a warning, when it can't be read."""
     cache: dict = {}
 
     tokens, terms = token_lookup(chains, warn), mech_terms(upstream, warn)
 
     def resolve(chain, mech):
-        token = str(found.payment_token or "") if (found := terms(chain, mech)) else ""
-        if token == "native":
+        if (found := terms(chain, mech)) is None:
+            return None
+        token = found.payment_token
+        if token is None:
+            warn("what a mech is paid in", "Connect names no token")
+            return None
+        if token == NATIVE:
             return 18, native_usd(chain, prices), native_symbol(chain)
-        t = tokens(chain, token) if token.startswith("0x") else None
+        t = tokens(chain, token)
         return None if t is None else (t[0], t[2], t[1])
 
     def lookup(chain: str | None, mech: str):

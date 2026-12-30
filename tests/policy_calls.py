@@ -13,3 +13,8 @@ def decide(
     if sent and d.allowed:
         policy.sent(tool, args)
     return d
+
+
+def raise_(e: Exception):
+    """For a lambda that fails."""
+    raise e
