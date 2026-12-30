@@ -73,8 +73,7 @@ def hash_in(text: str) -> str | None:
 
 
 def ran_nothing(e: BaseException) -> bool:
-    """Whether a send that raised ran nothing for sure: it never left (`unsent`), or Connect refused it (HTTP 4xx, or a
-    JSON-RPC protocol error) without saying that the transaction may have been sent."""
+    """Whether a send that raised surely ran nothing: it never left, or Connect refused it."""
     if not isinstance(e, ConnectError):
         return False
     if e.unsent:

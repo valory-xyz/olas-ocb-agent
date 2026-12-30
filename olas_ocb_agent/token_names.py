@@ -30,9 +30,8 @@ MAX_DECIMALS = 77  # 10**77 is the largest power of ten in a uint256
 AGENT = "olas-ocb-agent"
 
 
-# what a read from an RPC or from Connect can raise: a lost connection, an answer cut short, or one that isn't the
-# expected JSON (a TypeError: {"result": null})
-READ_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError)
+# what a failed read can raise besides Connect's own ConnectError; the last three: JSON of another shape
+READ_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError)
 
 
 class Warnings:

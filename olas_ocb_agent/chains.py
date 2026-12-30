@@ -9,9 +9,9 @@
   every mech request names its mech.
 - **Chat mechs** are the ones Pearl Connect ships, one per chain: `connect:chat` with no address uses the safe
   chain's.
-- **Prices are rough**: they show the approval prompt's native amounts in USD and set the default native cap ($0.10
-  at the priciest native coin among the wallet's chains; the caps themselves are Connect's, in base units). A
-  supported-chains list published by Connect would replace this table.
+- **Prices are rough**: they show the approval prompt's native amounts in USD, price a `connect:` model's payments and
+  set the default native cap ($0.10 at the priciest native coin among the wallet's chains; the caps themselves are
+  Connect's, in base units). A supported-chains list published by Connect would replace this table.
 """
 
 from __future__ import annotations

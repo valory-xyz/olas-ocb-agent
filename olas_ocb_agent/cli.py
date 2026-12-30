@@ -693,7 +693,7 @@ def main(argv=None) -> int:
         action="append",
         metavar="CHAIN=PRICE",
         help="USD price of a chain's native token (any EVM chain; repeatable), for the approval prompt's native "
-        "amounts and the default native cap; overrides olas_ocb_agent/chains.py",
+        "amounts, a connect: model's budget and the default native cap; overrides olas_ocb_agent/chains.py",
     )
     ap.add_argument(
         "--model-budget",

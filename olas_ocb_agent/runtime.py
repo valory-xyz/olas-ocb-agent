@@ -527,18 +527,18 @@ def check_spend_unit(state: dict, unit: str | None) -> None:
         )
 
 
-def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None, chains: Iterable[str] = ()):
-    """(chain, mech) -> its MechTerms from Connect's `mech_tools`, None when unreadable; only complete ones are kept.
-    chains: Connect's own."""
+def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None, connect_chains: Iterable[str] = ()):
+    """(chain, mech) -> its MechTerms from Connect's `mech_tools`, None when unreadable; only complete ones are kept."""
     cache: dict = {}
-    known = {*OLAS_EVM_CHAINS, *(c.lower() for c in chains)}
+    known = {*OLAS_EVM_CHAINS, *(c.lower() for c in connect_chains)}
 
     def lookup(chain: str, mech: str) -> MechTerms | None:
         key = (chain, mech.lower())
         if key in cache:
             return cache[key]
-        # any other chain's name is only the agent's text
-        what = f"a mech's terms from Connect on {chain if chain in known else 'an unknown chain'}"
+        # anything else is only the agent's text
+        of, where = mech if is_address(mech) else "a mech", chain if chain in known else "an unknown chain"
+        what = f"the terms of {of} on {where}, from Connect"
         try:
             info = upstream.call_tool("mech_tools", {"chain": chain, "priority_mech": mech})
         except (ConnectError, *READ_ERRORS) as e:
@@ -564,8 +564,7 @@ def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None,
 
 
 def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict, warn: Callable = lambda what, why: None):
-    """(chain, mech) -> (decimals, USD price, symbol) of what the mech is paid in, for a connect: model's payments;
-    None when it can't be read. A warning says why it, or its price, is missing."""
+    """(chain, mech) -> (decimals, USD price or None, symbol) of what it is paid in; None when it can't be read."""
     cache: dict = {}
 
     tokens, terms = token_lookup(chains, warn), mech_terms(upstream, warn, chains)
@@ -604,7 +603,7 @@ def token_lookup(chains: dict, warn: Callable = lambda what, why: None):
     cache: dict = {}
 
     def resolve(chain, token):
-        what = f"the decimals and symbol of a mech's payment token on {chain}"
+        what = f"the decimals and symbol of {token}, a mech's payment token on {chain}"
         rpc = (chains.get(chain) or {}).get("rpc")
         if not rpc:
             warn(what, "Connect names no RPC for that chain")

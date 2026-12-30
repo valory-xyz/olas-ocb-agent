@@ -89,9 +89,9 @@ def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
         assert look("base", PRED_MECH) is None and isinstance(said[1], ConnectError)
         assert look("base", PRED_MECH) == (6, 1.0, "USDC")
         monkeypatch.setattr(c, "call_tool", lambda *a: {"payment_token": None, "default_max_payment": 5})
-        assert (
-            mech_asset_lookup(c, bad, {}, warn)("base", PRED_MECH) is None and said[2] == "Connect names no valid token"
-        )
+        look = mech_asset_lookup(c, bad, {}, lambda what, why: said.append((what, why)))
+        assert look("base", PRED_MECH) is None
+        assert said[2] == ("what a mech on base is paid in", "Connect names no valid token")
     finally:
         m.stop()
     g = MockConnect(MockState())  # gnosis: native xDAI
@@ -122,7 +122,7 @@ def test_a_payment_without_a_price_is_said_with_its_chain(monkeypatch, capsys):
     look = mech_asset_lookup(c, {k: {"rpc": "http://rpc"} for k in ("base", "mode")}, {}, Warnings())
     assert look("base", PRED_MECH) is None and look("mode", PRED_MECH) is None
     err = capsys.readouterr().err
-    assert "token on base (OSError)" in err and "token on mode (OSError)" in err
+    assert f"{olas}, a mech's payment token on base (OSError)" in err and "token on mode (OSError)" in err
 
 
 def test_the_model_budget_is_in_usd_and_native_prices_are_kept(connect_ws, mock):

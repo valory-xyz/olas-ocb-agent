@@ -103,8 +103,7 @@ def clean_reason(text) -> str:
 
 
 def shown(value) -> str:
-    """An argument's value on one line, cut when long. What can't be seen is spelled out, since Connect gets it; tabs,
-    line breaks and runs of spaces are only one space."""
+    """An argument's value on one line, cut when long; what can't be seen is spelled out, whitespace aside."""
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
     s = " ".join("".join(c if _visible(c) or c in "\t\n\r" else _spelled(c) for c in text).split())
     if len(s) <= TEXT_MAX:
@@ -371,8 +370,7 @@ def _field(label: str, text: str) -> str:
     return f"{label:<10} {text}"
 
 
-def _argument(view: CallView, label: str, key: str) -> list[str]:
-    """An argument's line; none when the agent left it out."""
+def _line_if_given(view: CallView, label: str, key: str) -> list[str]:
     return [_field(label, shown(view.used[key]))] if key in view.used else []
 
 
@@ -400,9 +398,9 @@ def render(view: CallView, caps: str, note: str | None) -> str:
 
 
 def _transfer_lines(view: CallView) -> list[str]:
-    lines = _argument(view, "chain", "chain")
+    lines = _line_if_given(view, "chain", "chain")
     if view.kind == "coin":
-        lines += [*_argument(view, "recipient", SENDS[view.tool]), _field("amount", _coin(view))]
+        lines += [*_line_if_given(view, "recipient", SENDS[view.tool]), _field("amount", _coin(view))]
         return lines + ([_field("calldata", "none")] if "data" in view.used else [])
     lines.append(_field("token", _token(view.token)))
     if view.owner:
@@ -421,7 +419,7 @@ def _transfer_lines(view: CallView) -> list[str]:
 
 
 def _unread_lines(view: CallView) -> list[str]:
-    lines = [*_argument(view, "chain", "chain"), *_argument(view, "contract", SENDS[view.tool]), UNREAD]
+    lines = [*_line_if_given(view, "chain", "chain"), *_line_if_given(view, "contract", SENDS[view.tool]), UNREAD]
     lines.append(_field("value", _coin(view, usd=False)))
     if view.calldata is None:
         return [*lines, _field("calldata", f"{shown(view.used['data'])} (not plain hex)")]
@@ -431,8 +429,8 @@ def _unread_lines(view: CallView) -> list[str]:
 
 def _mech_lines(view: CallView) -> list[str]:
     used = view.used
-    lines = [*_argument(view, "chain", "chain"), *_argument(view, "mech", "priority_mech")]
-    lines += [*_argument(view, "tool", "tool"), *_argument(view, "prompt", "prompt")]
+    lines = [*_line_if_given(view, "chain", "chain"), *_line_if_given(view, "mech", "priority_mech")]
+    lines += [*_line_if_given(view, "tool", "tool"), *_line_if_given(view, "prompt", "prompt")]
     if view.token and view.token.address != NATIVE:
         lines.append(_field("paid in", _token(view.token)))
     if view.max_price is not None:
@@ -450,7 +448,7 @@ def _mech_lines(view: CallView) -> list[str]:
 
 
 def _digest_lines(view: CallView) -> list[str]:
-    return [_field("digest", _digest(view))]
+    return _line_if_given(view, "digest", "digest")
 
 
 def _digest(view: CallView) -> str:
