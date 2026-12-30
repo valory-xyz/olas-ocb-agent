@@ -22,6 +22,7 @@ from .connect_client import NO_REDIRECTS
 LISTS_URL = "https://tokens.coingecko.com/{slug}/all.json"
 LIST_WAIT_S = 5.0  # how long a prompt waits for a list
 DOWNLOAD_S = 120.0  # how long its download may take: a later prompt finds it done
+STALLED_S = 10.0  # how long the download may go without an answer: a dead connection makes way for a new one
 LIST_MAX_BYTES = 10 * 1024 * 1024
 RPC_TIMEOUT_S = 5.0
 DECIMALS = "0x313ce567"  # decimals()
@@ -34,13 +35,14 @@ RPC_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeErro
 
 
 class Warnings:
-    """What a lookup for the prompt failed on, on stderr: one line per cause."""
+    """What a lookup for the prompt or for the model's prices failed on, on stderr: one line per cause. An exception is
+    named by its kind only: its text may quote an RPC's URL, which can hold a key, or the call."""
 
     def __init__(self):
         self._said: set[str] = set()
 
     def __call__(self, what: str, why: Exception | str) -> None:
-        text = why if isinstance(why, str) else f"{type(why).__name__}: {why}"
+        text = why if isinstance(why, str) else type(why).__name__
         line = f"ocb-agent: warning: couldn't read {what} ({clean_reason(text)})"
         if line not in self._said:
             self._said.add(line)
@@ -51,7 +53,7 @@ def fetch_list(slug: str) -> bytes:
     """A chain's list, as sent; ValueError or OSError when it is too large, too slow or not there."""
     req = urllib.request.Request(LISTS_URL.format(slug=slug), headers={"User-Agent": AGENT})
     end, chunks, size = time.monotonic() + DOWNLOAD_S, [], 0
-    with NO_REDIRECTS.open(req, timeout=DOWNLOAD_S) as r:
+    with NO_REDIRECTS.open(req, timeout=STALLED_S) as r:
         while chunk := r.read1(65536):
             chunks.append(chunk)
             size += len(chunk)
@@ -118,7 +120,7 @@ class TokenNames:
         return TokenName(status, address, decimals=self._read_decimals(chain, address))
 
     def _list(self, chain: str) -> dict[str, TokenName] | None:
-        """The chain's list; None when there is none, or it can't be loaded in time (the next prompt tries again)."""
+        """The chain's list; None when there is none, or it isn't here in time (a later prompt looks again)."""
         slug = info.token_list if (info := OLAS_EVM_CHAINS.get(chain)) else None
         if slug is None or slug in self._lists:
             return self._lists.get(slug)
@@ -129,7 +131,7 @@ class TokenNames:
         thread.join(self._wait)
         what = f"CoinGecko's token list for {slug}"
         if e := self._failed.pop(slug, None):  # said here, before the prompt is up, not from the download's thread
-            self._warn(what, e)
+            self._warn(what, f"{type(e).__name__}: {e}")
         if thread.is_alive():
             self._warn(what, f"not here after {self._wait:g} seconds; its download goes on")
         return self._lists.get(slug)
@@ -150,8 +152,8 @@ class TokenNames:
                 return None
             try:
                 n = read_decimals(entry["rpc"], address, RPC_TIMEOUT_S)
-            except RPC_ERRORS as e:  # its text could name the RPC's URL, which may hold a key
-                self._warn(f"a token's decimals through the RPC of {chain}", type(e).__name__)
+            except RPC_ERRORS as e:
+                self._warn(f"a token's decimals through the RPC of {chain}", e)
                 return None
             self._decimals[key] = n
         return self._decimals[key]

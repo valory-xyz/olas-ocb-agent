@@ -343,15 +343,16 @@ module ocb_agent {
 
   // ================================================================ deadlines (shell.py, broker.py, cli.py)
   pure def waiting(tt: Turn): bool = tt.calls.select(c => c.state == "waiting").length() > 0
-  // a call the broker is still handling (Broker.busy): waiting, or queued behind the upstream lock
-  pure def pending(tt: Turn): bool = tt.calls.select(c => c.state == "waiting" or c.state == "queued").length() > 0
+  // the calls the broker is still handling (Broker.busy): waiting, or queued behind the upstream lock
+  pure def unfinished(tt: Turn): List[Call] = tt.calls.select(c => c.state == "waiting" or c.state == "queued")
+  pure def pending(tt: Turn): bool = unfinished(tt).length() > 0
 
   action startCommand = all {
     t.cmdStart < 0, not(t.turnOver),
     // a new command: its own calls (Broker.command_started) beside a background command's not yet sent, and no held
     // time yet
     t' = t.with("cmdStart", t.now).with("cmdKilled", false).with("heldTicks", 0)
-          .with("calls", t.calls.select(c => c.state == "waiting" or c.state == "queued")),
+          .with("calls", unfinished(t)),
     keepP, keepM,
   }
 
@@ -365,6 +366,13 @@ module ocb_agent {
 
   // its command was killed since it arrived
   pure def killed(tt: Turn, c: Call): bool = c.epoch != tt.epoch
+  // the kill declines the waiting calls at once; a queued call learns of it only at the send (RECHECK_AT_SEND)
+  pure def killCommand(tt: Turn): Turn = {
+    val calls = if (KILL_CANCELS)
+                  tt.calls.foldl([], (acc, c) => acc.append(if (c.state == "waiting") { ...c, state: "declined" } else c))
+                else tt.calls
+    tt.with("cmdStart", -1).with("cmdKilled", true).with("epoch", tt.epoch + 1).with("calls", calls)
+  }
   // the turn a call arrived in is still running (Policy.closed)
   pure def inTurn(tt: Turn, c: Call): bool = not(tt.turnOver) and c.turn == tt.turnNo
 
@@ -420,18 +428,14 @@ module ocb_agent {
     keepP, keepM,
   }
 
-  // the shell's deadline check: the kill declines the waiting calls at once; a queued call is past that check and
-  // learns of the kill only at the send (RECHECK_AT_SEND). The kill note names the calls the command already sent
-  // (NOTE_SENT), so none of them is a bare timeout to the agent
+  // the shell's deadline check kills the command. The kill note names the calls it already sent (NOTE_SENT), so none
+  // of them is a bare timeout to the agent
   action shellDeadline = all {
     deadlineDue(t),
     all {
-      val calls = if (KILL_CANCELS)
-                    t.calls.foldl([], (acc, c) => acc.append(if (c.state == "waiting") { ...c, state: "declined" } else c))
-                  else t.calls
       val work = t.now - t.cmdStart - t.heldTicks         // the command's own ticks, holds aside
       val sentAny = t.calls.select(c => c.state == "sent").length() > 0
-      t' = t.with("cmdStart", -1).with("cmdKilled", true).with("epoch", t.epoch + 1).with("calls", calls)
+      t' = killCommand(t)
             .with("killedEarly", t.killedEarly or (t.now < hardCap(t) and work < T_SHELL))
             .with("unnoted", t.unnoted or (sentAny and not(NOTE_SENT))),
     },
@@ -456,12 +460,8 @@ module ocb_agent {
   // the user stops the turn (Ctrl-C), or its time is up: the running command is killed
   action stopTurn = all {
     not(t.turnOver),
-    val running = t.cmdStart >= 0
-    val calls = if (running and KILL_CANCELS)
-                  t.calls.foldl([], (acc, c) => acc.append(if (c.state == "waiting") { ...c, state: "declined" } else c))
-                else t.calls
-    t' = t.with("turnOver", true).with("cmdStart", -1).with("cmdKilled", t.cmdKilled or running).with("calls", calls)
-          .with("epoch", if (running) t.epoch + 1 else t.epoch),
+    val stopped = if (t.cmdStart >= 0) killCommand(t) else t
+    t' = stopped.with("turnOver", true),
     keepP, keepM,
   }
 

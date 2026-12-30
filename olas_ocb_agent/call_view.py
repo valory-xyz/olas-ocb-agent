@@ -79,18 +79,21 @@ class CallView:
 TEXT_MAX = 200  # characters shown of any one value; a valid address, amount or digest is shorter
 # terminal escape sequences (CSI such as colours and cursor moves, OSC such as titles and links), removed whole
 _ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9b[0-?]*[ -/]*[@-~]?")
-_BLANKS = frozenset("\u115f\u1160\u2800\u3164\uffa0")  # printable by Unicode, drawn as empty space
+# printable by Unicode, drawn as empty space or not at all (variation selectors, say)
+_BLANKS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0") | {
+    chr(c) for r in (range(0xFE00, 0xFE10), range(0xE0100, 0xE01F0)) for c in r
+}
 _CUT_ADDRESS = re.compile(r"0x[0-9a-fA-F]{0,39}$")
 
 
 def clean(text) -> str:
     """Text as one line that is safe in the user's terminal: escape sequences removed, every other unprintable or
     blank character (controls, newlines, bidi overrides) a space, whitespace collapsed."""
-    return _printable(_ESCAPES.sub("", str(text or "")))
+    return " ".join("".join(c if _visible(c) else " " for c in _ESCAPES.sub("", str(text or ""))).split())
 
 
-def _printable(s: str) -> str:
-    return " ".join("".join(c if c.isprintable() and c not in _BLANKS else " " for c in s).split())
+def _visible(c: str) -> bool:
+    return c.isprintable() and c not in _BLANKS
 
 
 def clean_reason(text) -> str:
@@ -100,12 +103,17 @@ def clean_reason(text) -> str:
 
 
 def shown(value) -> str:
-    """An argument's value on one line, cut when long; an escape sequence's text stays, since Connect gets it too."""
+    """An argument's value on one line, cut when long. What can't be seen is spelled out (`\\u200b`), since Connect gets
+    it too; plain spaces, tabs and newlines are one space."""
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-    s = _printable(text)
+    s = " ".join("".join(c if _visible(c) or c in "\t\n\r" else _spelled(c) for c in text).split())
     if len(s) <= TEXT_MAX:
         return s or '""'
     return f"{_CUT_ADDRESS.sub('', s[:TEXT_MAX])}... ({len(text)} characters)"
+
+
+def _spelled(c: str) -> str:
+    return c.encode("unicode_escape").decode()
 
 
 # ---- reading arguments as Connect does ---------------------------------------------------------------------------
@@ -233,23 +241,23 @@ def view_call(
     none = {"recipient": None, "token": None, "amount": None, "max_price": None, "max_deposit": None}
     base |= none | {"native_usd": native_usd(chain, native_prices)}
 
-    def named(address: str) -> TokenName:
+    def looked_up(what: str, lookup: Callable | None, address: str):
+        if lookup is None or not chain:
+            return None
         try:
-            if token is not None and chain:
-                return token(chain, address)
-        except Exception as e:  # noqa: BLE001 - must not stop the question: the name is unchecked
-            failed("a token's name", e)
-        return TokenName("unchecked", address)
+            return lookup(chain, address)
+        except Exception as e:  # noqa: BLE001 - must not stop the question: what was looked up is unknown
+            failed(what, e)
+            return None
+
+    def named(address: str) -> TokenName:
+        return looked_up("a token's name", token, address) or TokenName("unchecked", address)
 
     if tool in SENDS:
         return CallView(**base | _read_send(used, SENDS[tool], surface, named))
     if tool == "mech_request":
-        terms = None
-        if mech is not None and chain and is_address(used.get("priority_mech")):
-            try:
-                terms = mech(chain, used["priority_mech"])
-            except Exception as e:  # noqa: BLE001 - as above: the terms are unknown
-                failed("the mech's terms", e)
+        address = used.get("priority_mech")
+        terms = looked_up("the mech's terms", mech, address) if is_address(address) else None
         return CallView(**base | _read_mech(used, chain, terms, named))
     return CallView(**base | {"kind": "digest" if tool == "sign_message" else "other"})
 
@@ -470,7 +478,6 @@ def _token(token: TokenName) -> str:
 
 
 def _units(n: int, token: TokenName) -> str:
-    """An amount of a token, as the prompt shows it."""
     if token.decimals is None:
         return f"{n} base units"
     if token.status == "listed":

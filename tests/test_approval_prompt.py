@@ -171,10 +171,13 @@ def test_a_line_sent_in_parts_is_read_whole(terminal):
     assert asking.result().allowed
 
 
-def test_no_answer_in_time_is_not_a_decline(terminal):
+def test_no_answer_in_time_is_not_a_decline(terminal, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now[0]))
     asking = Asking(Policy(), timeout=1.0)
     terminal.wait_for("[y/N")
     terminal.type("half a li")
+    now[0] = 2.0  # the time is up
     d = asking.result()
     assert d.by == APPROVAL_TIMEOUT and "nobody answered" in d.rule and "10 minutes" in d.rule
     assert "no answer in time: refused, not declined" in terminal.out()
@@ -278,7 +281,10 @@ def test_an_approver_that_fails_leaves_no_prompt_open():
     p = Policy(approver=broken)
     d = decide(p, "safe_transaction", TX)
     assert (
-        not d.allowed and d.by == "undecided-call" and "OSError in broken" in d.rule and p.log[-1]["allowed"] is False
+        not d.allowed
+        and d.by == "undecided-call"
+        and "OSError in _ask, policy.py:" in d.rule
+        and p.log[-1]["allowed"] is False
     )
     ending = threading.Thread(target=p.end_turn, daemon=True)
     ending.start()
@@ -530,7 +536,7 @@ def test_only_a_clear_refusal_is_forgotten(asked_ws, monkeypatch, answer, questi
 
 
 def test_a_call_that_never_left_is_marked(mock, monkeypatch):
-    """No connection, or a session that couldn't be opened: the call itself wasn't sent. A reset during it isn't one."""
+    """No connection, or a session that couldn't be opened: the call itself wasn't sent."""
     closed = socket.create_server(("127.0.0.1", 0))
     url = f"http://127.0.0.1:{closed.getsockname()[1]}/mcp/"
     closed.close()
@@ -545,6 +551,18 @@ def test_a_call_that_never_left_is_marked(mock, monkeypatch):
         assert e.value.unsent
 
 
+def _calls_fail(monkeypatch, client, error):
+    """Every request of that client's fails so; others still work."""
+    real = connect_client.NO_REDIRECTS.open
+
+    def fail(req, timeout):
+        if req.full_url == client.mcp_url:
+            raise error
+        return real(req, timeout=timeout)
+
+    monkeypatch.setattr(connect_client.NO_REDIRECTS, "open", fail)
+
+
 @pytest.mark.parametrize("why", ["refused", "expired"])
 def test_a_call_that_never_left_an_open_session_is_asked_about_again(asked_ws, monkeypatch, why):
     rt, asked = asked_ws
@@ -553,15 +571,7 @@ def test_a_call_that_never_left_an_open_session_is_asked_about_again(asked_ws, m
     if why == "expired":
         client.expires_at = client.clock() - 1
     else:
-        refused = urllib.error.URLError(ConnectionRefusedError())
-        real = connect_client.NO_REDIRECTS.open
-
-        def refuse(req, timeout):
-            if req.full_url == client.mcp_url:
-                raise refused
-            return real(req, timeout=timeout)
-
-        monkeypatch.setattr(connect_client.NO_REDIRECTS, "open", refuse)
+        _calls_fail(monkeypatch, client, urllib.error.URLError(ConnectionRefusedError()))
     for _ in range(2):
         assert _broker_call(rt, TX)["isError"]
     assert len(asked) == 2
@@ -571,14 +581,7 @@ def test_a_call_that_never_left_an_open_session_is_asked_about_again(asked_ws, m
 def test_a_call_that_may_have_left_is_not_asked_about_again(asked_ws, monkeypatch, error):
     rt, asked = asked_ws
     rt.broker.upstream.initialize()
-    real, url = connect_client.NO_REDIRECTS.open, rt.broker.upstream.mcp_url
-
-    def lost(req, timeout):
-        if req.full_url == url:
-            raise error
-        return real(req, timeout=timeout)
-
-    monkeypatch.setattr(connect_client.NO_REDIRECTS, "open", lost)
+    _calls_fail(monkeypatch, rt.broker.upstream, error)
     with pytest.raises(ConnectError) as e:
         rt.broker.upstream.call_tool_raw("safe_transaction", TX)
     assert not e.value.unsent

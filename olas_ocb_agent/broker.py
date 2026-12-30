@@ -72,12 +72,14 @@ def hash_in(text: str) -> str | None:
     return m.group(0) if m else None
 
 
-def refused_by_connect(e: BaseException) -> bool:
+def ran_nothing(e: BaseException) -> bool:
     """Whether a send that raised ran nothing for sure: it never left (`unsent`), or Connect refused it (an HTTP 4xx, a
     JSON-RPC protocol error)."""
-    if not isinstance(e, ConnectError) or send_unknown(str(e)):
+    if not isinstance(e, ConnectError):
         return False
-    return e.unsent or e.code in REFUSED_RPC_CODES or str(e).startswith("HTTP 4")
+    if e.unsent:
+        return True
+    return not send_unknown(str(e)) and (e.code in REFUSED_RPC_CODES or str(e).startswith("HTTP 4"))
 
 
 def has_intent(args) -> bool:
@@ -312,13 +314,14 @@ class Broker:
     def _forward(
         self, ticket: Ticket, d: Decision, name: str, args: dict, surface: Surface, call
     ) -> tuple[str | None, object]:
-        """(None, Connect's answer), or (why the call wasn't sent, None), which is logged and reported."""
+        """(None, Connect's answer), or (why the call wasn't sent, None), which is logged and reported unless the call
+        only reads."""
         rule, res = self._send_upstream(ticket, d, name, args, call)
         if rule is None:
             return None, res
         why = KILLED if rule == COMMAND_KILLED else UNANSWERED[rule]
-        if d.by != "read-only":  # outside the lock: the policy has its own
-            self.policy.unsent(name, args, surface, why, rule)
+        if d.by != "read-only":
+            self.policy.unsent(name, args, surface, why, rule)  # outside the upstream lock: the policy has its own
             self.refused(name, args, why)
         return why, None
 
@@ -346,7 +349,7 @@ class Broker:
                 elif failed and name in VALUE_TOOLS and send_unknown(text := decode_tool_result(res)):
                     lost, tx = True, hash_in(text)  # Connect's answer: the transaction may have been sent
             except BaseException as e:
-                lost = name in VALUE_TOOLS and not refused_by_connect(e)  # it may have run: its outcome is unknown
+                lost = name in VALUE_TOOLS and not ran_nothing(e)  # it may have run: its outcome is unknown
                 tx = hash_in(str(e)) if lost else None
                 raise
             finally:

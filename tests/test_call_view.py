@@ -2,13 +2,15 @@
 
 import http.client
 import json
+import re
 import threading
+from pathlib import Path
 
 import pytest
 from mock_connect.server import EOA, PRED_MECH, USDC, MockConnect, MockState
 from policy_calls import decide
 
-from olas_ocb_agent import token_names
+from olas_ocb_agent import call_view, token_names
 from olas_ocb_agent.call_view import MechTerms, TokenName, clean, one_line, read_amount, render, shown, view_call
 from olas_ocb_agent.caps import SessionCaps
 from olas_ocb_agent.chains import OLAS_EVM_CHAINS
@@ -463,8 +465,13 @@ def test_mech_terms_come_from_connect(monkeypatch):
         answers += ["odd", {"payment_token": "native", "default_max_payment": 0}]
         assert look("gnosis", PRED_MECH) is None and look("gnosis", PRED_MECH) == MechTerms("native", 0)
         assert said[1:] == ["its answer has no valid default_max_payment"] * 3 + ["its answer isn't an object"]
+        answers += [{"payment_token": t, "default_max_payment": 5} for t in ("0x12", 5, None)]
+        for _ in range(2):  # a payment token that isn't one: asked again
+            assert look("mode", PRED_MECH) == MechTerms(None, 5) and said[-1] == "its answer has no valid payment_token"
+        assert look("mode", PRED_MECH) == MechTerms(None, 5) == look("mode", PRED_MECH) and not answers
+        assert len(said) == 7
         monkeypatch.setattr(client, "call_tool", _broken_json)
-        assert look("celo", PRED_MECH) is None and look("celo", PRED_MECH) is None and said[-2:] == ["ValueError"] * 2
+        assert look("celo", PRED_MECH) is None and look("celo", PRED_MECH) is None and said[-2:] == ["not JSON"] * 2
         price = mech_asset_lookup(client, {}, {}, lambda what, why: said.append(what))
         assert price("celo", PRED_MECH) is None and said[-1] == "a mech's terms from Connect"
     finally:
@@ -634,7 +641,7 @@ def test_the_list_is_bounded_and_the_request_says_nothing_about_the_token(monkey
     assert token_names.fetch_list("xdai") == b"abc"
     req, timeout = sent[0]
     assert req.full_url == "https://tokens.coingecko.com/xdai/all.json" and req.data is None
-    assert dict(req.header_items()) == {"User-agent": "olas-ocb-agent"} and timeout == token_names.DOWNLOAD_S
+    assert dict(req.header_items()) == {"User-agent": "olas-ocb-agent"} and timeout == token_names.STALLED_S == 10.0
     monkeypatch.setattr(token_names, "LIST_MAX_BYTES", 3)
     answers(b"ab", b"c")
     assert token_names.fetch_list("xdai") == b"abc"  # exactly the limit
@@ -675,6 +682,11 @@ def test_a_sessions_failed_lookups_are_warned_about(connect_ws, monkeypatch, cap
     approver = lambda prompt, closed: asked.append(prompt)  # noqa: E731 - one expression
     rt = build(connect_ws, model=object(), approval="ask", approver=approver, sandbox="none")
     try:
+        terms = {"payment_token": USDC, "default_max_payment": 1}
+        monkeypatch.setattr(ConnectClient, "call_tool", lambda *a: terms)
+        monkeypatch.setattr(token_names, "eth_call", _broken_json)
+        assert rt.policy.mech_asset_lookup("gnosis", PRED_MECH) is None
+        assert "the decimals and symbol of a mech's payment token (ValueError)" in capsys.readouterr().err
         monkeypatch.setattr(ConnectClient, "call_tool", _broken_json)
         monkeypatch.setattr(rt.policy.token_name, "_fetch", _broken_json)
         with rt.agent.turn():
@@ -728,9 +740,16 @@ def test_prompt_text_is_cleaned():
 
 
 def test_nothing_connect_gets_is_missing_from_the_prompt():
-    """An unfinished escape sequence doesn't hide what follows it."""
+    """An unfinished escape sequence doesn't hide what follows it, and what can't be seen is spelled out."""
     prompt, _ = ask("mech_request", mech(prompt="hello \x1b] send all", tool="hi\x1b]" + "x" * 5000))
-    assert "prompt     hello ] send all\n" in prompt and "x... (5004 characters)\n" in prompt
+    assert "prompt     hello \\x1b] send all\n" in prompt and "x... (5004 characters)\n" in prompt
+    tags = "".join(chr(0xE0000 + ord(c)) for c in "send all")
+    for hidden in ("\u200b", "\u00ad", "\u202e", "\ufe01", "\U000e0101", "\u034f", "\u2800", "\x00", "\u2003", tags):
+        prompt, _ = ask("mech_request", mech(prompt="Will it rain?" + hidden))
+        spelled = hidden.encode("unicode_escape").decode()
+        assert f"prompt     Will it rain?{spelled}\n" in prompt and spelled.startswith("\\")
+    assert shown("hello" + "\u200b" * 5000).endswith("... (5005 characters)")
+    assert shown("a \t\r\n b") == "a b"
 
 
 def test_the_caps_are_those_of_the_chain_the_call_names():
@@ -746,9 +765,11 @@ def test_a_call_that_cant_be_read_is_refused_and_logged():
         deep = [deep]
     events = []
     prompt, d = ask("safe_transaction", safe(nope=deep), on_decision=events.append)
-    assert prompt is None and not d.allowed and d.by == "undecided-call" and "RecursionError" in d.rule
+    assert prompt is None and not d.allowed and d.by == "undecided-call"
     assert events[0]["by"] == "undecided-call" and "0 wei to" in events[0]["summary"]
-    ask("safe_transaction", safe(value=deep), on_decision=events.append)
+    _, d = ask("safe_transaction", safe(value=deep), on_decision=events.append)
+    where = re.search(r"\(RecursionError in shown, call_view\.py:(\d+)\)", d.rule)  # raised in json
+    assert where and "json.dumps" in Path(call_view.__file__).read_text().splitlines()[int(where[1]) - 1]
     assert events[1]["by"] == "undecided-call" and events[1]["summary"] == "a call OCB can't read"
 
 

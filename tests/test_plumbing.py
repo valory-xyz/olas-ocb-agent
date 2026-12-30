@@ -601,7 +601,7 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
     counts as a hold."""
     import time
 
-    from olas_ocb_agent.broker import Broker, refused_by_connect
+    from olas_ocb_agent.broker import Broker, ran_nothing
     from olas_ocb_agent.policy import Policy
 
     class Upstream:
@@ -659,8 +659,8 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
         assert _idle(b) and b.held() - held > 0.04
     finally:
         b.stop()
-    assert refused_by_connect(ConnectError("rule 'token-expired': the session token expired", unsent=True))
-    assert not refused_by_connect(ConnectError("HTTP 502: bad gateway")) and not refused_by_connect(OSError())
+    assert ran_nothing(ConnectError("rule 'token-expired': the session token expired", unsent=True))
+    assert not ran_nothing(ConnectError("HTTP 502: bad gateway")) and not ran_nothing(OSError())
 
 
 SENT_AS = "0x" + "5" * 64
@@ -678,7 +678,7 @@ SEND_UNKNOWN_TEXTS = {
 def test_the_kill_note_names_a_send_connect_says_may_have_landed(route, words):
     """Connect's error answer that a broadcast may have landed (HTTP 400 over REST, isError over MCP) is no refusal:
     the call is listed with the unknown outcomes, with the hash Connect names. Other error answers ran nothing."""
-    from olas_ocb_agent.broker import Broker, refused_by_connect
+    from olas_ocb_agent.broker import Broker, ran_nothing
     from olas_ocb_agent.policy import Policy
 
     text = SEND_UNKNOWN_TEXTS[words]
@@ -709,7 +709,8 @@ def test_the_kill_note_names_a_send_connect_says_may_have_landed(route, words):
         assert "REFUSED" not in note
     finally:
         b.stop()
-    assert not refused_by_connect(ConnectError(f"HTTP 400: {text}"))
+    assert not ran_nothing(ConnectError(f"HTTP 400: {text}"))
+    assert ran_nothing(ConnectError(f"initialize: {text}", unsent=True))  # it never left, whatever the text says
 
 
 def test_the_timeout_observation_carries_the_brokers_note(tmp_path):

@@ -18,6 +18,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .call_view import (
     CallView,
@@ -138,7 +139,8 @@ class Policy:
 
     def end_turn(self, rule: str = TURN_ENDED) -> None:
         """The turn is over: its open question closes, refused by `rule`, and its later calls that need asking are
-        refused. Returns once no prompt reads the keyboard. Ending a turn that is over only waits for that."""
+        refused. Returns once no prompt is up (on native Windows its reader may still wait for a line). Ending a turn
+        that is over only waits for that."""
         with self._turns:
             if self._end_rule is None:
                 self._end_rule = rule
@@ -195,8 +197,8 @@ class Policy:
             except Exception as e:
                 if not isinstance(args, dict):  # a malformed request, which the broker answers as one
                     raise
-                at = traceback.extract_tb(e.__traceback__)[-1]  # not its text, which may quote anything
-                why = f"OCB couldn't decide on this call ({type(e).__name__} in {at.name}, line {at.lineno})"
+                # without the exception's text, which may quote anything
+                why = f"OCB couldn't decide on this call ({type(e).__name__} in {_raised_in(e)})"
                 d = Decision(False, f"broker: rule '{UNDECIDED}': {why}; not sent", UNDECIDED)
             self.log.append({"tool": tool, "args": args, "allowed": d.allowed, "rule": d.rule})
             if d.by != "read-only" and self.on_decision is not None:
@@ -272,6 +274,12 @@ class Policy:
         about."""
         if _repeatable(tool, args):
             self.approved.add(_args_hash(tool, args))
+
+
+def _raised_in(e: Exception) -> str:
+    """The last place in OCB's own code that an exception came through."""
+    frames = [f for f in traceback.extract_tb(e.__traceback__) if Path(f.filename).parent == Path(__file__).parent]
+    return f"{frames[-1].name}, {Path(frames[-1].filename).name}:{frames[-1].lineno}"
 
 
 def _repeatable(tool: str, args: dict) -> bool:

@@ -7,7 +7,7 @@ from policy_calls import decide
 
 from olas_ocb_agent import cli
 from olas_ocb_agent.chains import CHAT_MECHS, OLAS_EVM_CHAINS, native_usd, parse_prices
-from olas_ocb_agent.connect_client import ConnectClient
+from olas_ocb_agent.connect_client import ConnectClient, ConnectError
 from olas_ocb_agent.model import ScriptedModel
 from olas_ocb_agent.policy import Policy
 from olas_ocb_agent.runtime import _decode_symbol, build, mech_asset_lookup
@@ -61,6 +61,10 @@ def test_mech_requests_need_no_named_mech_in_the_broker():
 # ---- runtime's token lookup ----------------------------------------------------------
 
 
+def _raise(e):
+    raise e
+
+
 def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
     m = MockConnect(MockState(chain="base"))  # base: mechs paid in the mock USDC
     try:
@@ -73,8 +77,17 @@ def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
         assert mech_asset_lookup(c, {}, {})("base", PRED_MECH) is None  # no RPC for the chain
         bad = {"base": {"rpc": m.url.removesuffix("/mcp/") + "/rpc"}}
         m.s.mechs[PRED_MECH]["price"] = 1
+        rpc, said = m.rpc, []
+        look = mech_asset_lookup(c, bad, {}, lambda what, why: said.append(why))
         monkeypatch.setattr(m, "rpc", lambda req: {"jsonrpc": "2.0", "id": 1, "error": {}})
-        assert mech_asset_lookup(c, bad, {})("base", PRED_MECH) is None  # RPC can't answer
+        assert look("base", PRED_MECH) is None and isinstance(said[0], KeyError)  # RPC can't answer
+        monkeypatch.setattr(m, "rpc", rpc)
+        assert look("base", PRED_MECH) == (6, 1.0, "USDC") and len(said) == 1  # tried again
+        call_tool, answers = c.call_tool, [ConnectError("down")]
+        monkeypatch.setattr(c, "call_tool", lambda *a: _raise(answers.pop()) if answers else call_tool(*a))
+        look = mech_asset_lookup(c, bad, {}, lambda what, why: said.append(why))
+        assert look("base", PRED_MECH) is None and isinstance(said[1], ConnectError)
+        assert look("base", PRED_MECH) == (6, 1.0, "USDC")
     finally:
         m.stop()
     g = MockConnect(MockState())  # gnosis: native xDAI

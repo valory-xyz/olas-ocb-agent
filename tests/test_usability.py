@@ -1245,17 +1245,25 @@ def test_a_failed_token_lookup_is_tried_again(mock):
 
 
 @pytest.mark.parametrize("answer", [None, hex(78), http.client.BadStatusLine("x")])
-def test_a_null_rpc_result_is_an_unknown_token(monkeypatch, answer):
-    """An RPC that answers {"result": null}, say: the token is unknown (None), not an exception up the pricer."""
-    from olas_ocb_agent import token_names
+def test_unreadable_decimals_are_an_unknown_token(monkeypatch, answer):
+    """The token is unknown (None), with a warning, not an exception up the pricer."""
+    from olas_ocb_agent import runtime, token_names
 
-    def eth_call(*_):
+    said = []
+
+    def eth_call(rpc, to, data, timeout):
+        if data != token_names.DECIMALS:
+            return "0x" + b"USDC".hex().ljust(64, "0")
         if isinstance(answer, Exception):
             raise answer
         return answer
 
-    monkeypatch.setattr(token_names, "eth_call", eth_call)
-    assert token_lookup({"gnosis": {"rpc": "http://rpc"}})("gnosis", USDC) is None
+    for module in (token_names, runtime):
+        monkeypatch.setattr(module, "eth_call", eth_call)
+    look = token_lookup({"gnosis": {"rpc": "http://rpc"}}, lambda what, why: said.append(why))
+    assert look("gnosis", USDC) is None and isinstance(said[0], token_names.RPC_ERRORS)
+    answer = hex(77)
+    assert look("gnosis", USDC) == (77, "USDC", 1.0) and len(said) == 1
 
 
 def test_a_compaction_keeps_the_dropped_tail_on_the_record_only(tmp_path):

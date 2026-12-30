@@ -332,7 +332,8 @@ The policy sits in front of Connect's checks, never instead of them.
     call is shown as one OCB can't read, with its contract, value, selector and size;
   - a mech request shows the most that can leave the safe: the price limit, and the larger of it and the mech's
     `default_max_payment` for a deposit;
-  - text from the agent, Connect, a list or a token is one line without control characters. A long value is cut, with
+  - text from the agent, Connect, a list or a token is one line without control characters. In an argument, a
+    character that can't be seen is spelled out (`\u200b`). A long value is cut, with
     its full length and never inside an address; a valid address, amount or digest always fits. The agent's note is
     cut without its length.
 - **Refused before asking** (in `ask` only): `second-address` (an ignored argument holds an address other than those
@@ -389,7 +390,7 @@ The policy sits in front of Connect's checks, never instead of them.
   landed", an HTTP 400 or `isError` result listed as unknown with its hash) and the one being sent at the kill.
   A call is listed only under the command it arrived under, not one started since (a backgrounded `pearl`).
 - **A call OCB can't decide on is refused** (`undecided-call`: reading it or asking about it
-  failed), logged and reported like any other refusal.
+  failed, with the place in OCB), logged and reported like any other refusal.
 - **Every decision is logged:** each policy decision on a call (read-only passes aside) is an `approval` event in
   the session JSONL: tool, request_id, a short summary in base units, `prompt` (the text as the user saw it, null when
   nobody was asked or asking failed), `allowed`, `by` (`user`, `auto`, `approved-before` or the refusal's rule), `rule` and `wait_s`. An
@@ -406,9 +407,9 @@ The policy sits in front of Connect's checks, never instead of them.
 
 Any EVM chain in principle, 9 EVM chains out of the box (Ethereum, Gnosis, Polygon, Arbitrum, Optimism, Base, Celo,
 Mode, Robinhood). The chain always comes from Connect, never from the agent. `chains.py` is data only (per
-chain: the native symbol, a rough USD price, the default mech payment asset and CoinGecko's name for it), used for the
-approval prompt's native amounts and token names, a `connect:` model's budget and the default native cap; other chains
-need `--native-usd`. Mech payment assets are read from the mech itself. A Connect that publishes its own chain list would make the table a fallback.
+chain: the native symbol, a rough USD price and CoinGecko's name for it), used for the approval prompt's native amounts and
+token names, a `connect:` model's budget and the default native cap; other chains need `--native-usd`. Mech payment
+assets are read from the mech itself. A Connect that publishes its own chain list would make the table a fallback.
 
 ## Known gaps, and what closes them
 
