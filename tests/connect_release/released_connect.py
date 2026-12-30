@@ -1,4 +1,6 @@
-"""The approval prompt against the released Connect: what it says is what Connect's signer or mech sender gets.
+"""The approval prompt against the released Connect: what it says is what Connect signs, or its mech sender gets.
+
+Connect signs with a key it makes for the test. A stand-in for the chain takes what is signed; nothing is sent.
 
 Run by scripts/check_released_connect.sh, not with the normal suite.
 """
@@ -19,6 +21,10 @@ from connect.mech_allowances import deposit_cap
 from connect.mech_budget import DEFAULT_MAX_PAYMENT
 from connect.mech_types import PricedMech
 from connect.signer import Signer, SignerError
+from eth_abi import decode
+from eth_account import Account
+from eth_account.typed_transactions import TypedTransaction
+from hexbytes import HexBytes
 
 from olas_ocb_agent.broker import Broker
 from olas_ocb_agent.call_view import HIDDEN, REST_ARGUMENTS, MechTerms, TokenName, view_call
@@ -121,15 +127,51 @@ BASE = {
 }
 
 
+# execTransaction's: to, value, data, operation, the gas refund (5), signatures
+EXEC_TYPES = ["address", "uint256", "bytes", "uint8", *["uint256"] * 3, *["address"] * 2, "bytes"]
+MOVED = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"  # the Transfer event
+BLOCK = {"number": "0x1", "timestamp": "0x1", "baseFeePerGas": "0x1"}
+
+
+def simulated(call) -> dict:
+    """A simulated call that succeeds and moves its own value."""
+    moved = {
+        "address": "0x" + "ee" * 20,  # how a node logs a native transfer
+        "topics": [MOVED, *("0x" + word(call[end]) for end in ("from", "to"))],
+        "data": "0x" + word(int(call.get("value", "0x0"), 16)),
+    }
+    return {"status": "0x1", "gasUsed": "0x1", "returnData": "0x" + word(0), "logs": [moved]}
+
+
+def chain_stand_in(signed):
+    """An RPC that keeps each signed transaction in `signed` and answers that it wasn't taken."""
+
+    def rpc(method, params):
+        if method == "eth_sendRawTransaction":
+            signed.append(HexBytes(params[0]))
+            return {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": RECORDED}}
+        if method == "eth_simulateV1":
+            result = [{"calls": [simulated(call) for call in params[0]["blockStateCalls"][0]["calls"]]}]
+        else:
+            result = {"eth_chainId": "0x64", "eth_getCode": "0x", "eth_getBlockByNumber": BLOCK}.get(
+                method, "0x" + word(1) if method == "eth_call" else "0x1"
+            )
+        return {"jsonrpc": "2.0", "id": 1, "result": result}
+
+    return rpc
+
+
 @pytest.fixture(scope="module")
 def rig():
-    """The released Connect with recorders in place of its senders, behind OCB's broker."""
-    recorded, decisions = [], []
+    """The released Connect behind OCB's broker, its signer's calls recorded; only the mech sender is replaced."""
+    recorded, signed, decisions = [], [], []
 
-    def recorder(kind):
+    def recorder(kind, original):
         def record(self, *args, **kwargs):
             recorded.append((kind, args, kwargs))
-            raise SignerError(RECORDED)
+            if kind == "mech":
+                raise SignerError(RECORDED)
+            return original(self, *args, **kwargs)
 
         return record
 
@@ -141,12 +183,10 @@ def rig():
         (MechService, "request", "mech"),
     ]:
         assert callable(getattr(owner, name))
-        patch.setattr(owner, name, recorder(kind))
+        patch.setattr(owner, name, recorder(kind, getattr(owner, name)))
     patch.setattr(connect.testing, "TEST_INTERFACE", switches.PRODUCTION)  # as released, not Connect's test settings
 
-    def rpc(method, params):
-        return {"jsonrpc": "2.0", "id": 1, "result": "0x" + word(1)}
-
+    rpc = chain_stand_in(signed)
     chain = connect.testing.chain("gnosis", "http://127.0.0.1:1", 100, SAFE, "xDAI", transport=rpc)
     app = connect.testing.build(chains=[chain])
     listener = socket.socket()
@@ -177,7 +217,9 @@ def rig():
         upstream=upstream,
         policy=policy,
         client=ConnectClient(broker.url, broker.token),
+        signer=app.signer.address,
         recorded=recorded,
+        signed=signed,
         decisions=decisions,
     )
     broker.stop()
@@ -188,7 +230,7 @@ def rig():
 
 def ask(rig, surface, tool, args):
     """(OCB's decision, what Connect's sender got or None, Connect's answer)."""
-    rig.recorded.clear(), rig.decisions.clear(), rig.policy.approved.clear()
+    rig.recorded.clear(), rig.signed.clear(), rig.decisions.clear(), rig.policy.approved.clear()
     try:
         if surface == "mcp":
             answer = json.dumps(rig.client.call_tool_raw(tool, args))
@@ -197,7 +239,7 @@ def ask(rig, surface, tool, args):
             answer = json.dumps(rig.client.rest("POST", route, args))
     except ConnectError as e:
         answer = str(e)
-    assert len(rig.decisions) == 1 and len(rig.recorded) <= 1
+    assert len(rig.decisions) == 1 and len(rig.recorded) <= 1 and len(rig.signed) <= 1
     return rig.decisions[0], (rig.recorded or [None])[0], answer
 
 
@@ -228,6 +270,44 @@ def says(view) -> dict:
     return sent | {k: used.get(k) or None for k in ("request_id", "intent", "gas", "operation")}
 
 
+def signed_call(rig) -> dict:
+    """The call in the one transaction Connect signed; for the safe, the call the safe makes."""
+    (raw,) = rig.signed
+    assert Account.recover_transaction(raw) == rig.signer
+    tx = TypedTransaction.from_bytes(raw).as_dict()
+    to, value, data, operation = "0x" + tx["to"].hex(), tx["value"], HexBytes(tx["data"]), 0
+    if to == SAFE.lower():
+        assert value == 0 and data[:4].hex().removeprefix("0x") == "6a761202"  # execTransaction
+        to, value, data, operation, *gas_refund, _ = decode(EXEC_TYPES, data[4:])
+        assert gas_refund == [0, 0, 0, "0x" + "0" * 40, "0x" + "0" * 40]
+    call = {"chain": tx["chainId"], "to": to.lower(), "value": value, "data": data.hex().removeprefix("0x")}
+    return call | {"operation": operation, "gas": tx["gas"]}
+
+
+def check_signed(rig, view, answer):
+    """What Connect signed is what the prompt's view says."""
+    used = view.used
+    if view.kind == "digest":
+        signature = HexBytes(re.search(r"0x[0-9a-f]{130}", answer)[0])
+        assert Account._recover_hash(HexBytes(used["digest"]), signature=signature) == rig.signer
+        return
+    call = signed_call(rig)
+    assert used.get("gas") in (None, call.pop("gas"))
+    to = used["target" if view.tool == "safe_transaction" else "to"].lower()
+    said = {"chain": 100, "to": to, "value": view.coin, "data": view.calldata}
+    assert call == said | {"operation": used.get("operation") or 0}
+
+
+# what reaches Connect's signer and is refused there; everything else that reaches it is signed
+UNSIGNED = [
+    ("chain", "nowhere"),
+    ("operation", 1),
+    *(("data", bad) for bad in ("0xzz", "0x1", " ab")),
+    ("target", "0x12"),
+    ("digest", "0x11"),
+]
+
+
 CALLS = [
     pytest.param(surface, tool, name, value, id=f"{surface}-{tool}-{name}-{i}")
     for (surface, tool), arguments in CASES.items()
@@ -247,7 +327,7 @@ def test_prompt_matches_connect(rig, surface, tool, name, value):
     d, record, answer = ask(rig, surface, tool, args)
     assert d.by == "user" and d.view.args_checked and not d.view.ignored
     if record is None:
-        assert RECORDED not in answer
+        assert not rig.signed and RECORDED not in answer
         # Connect refused it. An amount it refuses is never shown as one that could be sent
         if name == "value":
             assert d.view.coin is None and "not a valid amount" in d.prompt
@@ -264,6 +344,10 @@ def test_prompt_matches_connect(rig, surface, tool, name, value):
         assert {k: v for k, v in says(d.view).items() if k != "data"} == sent
     else:
         assert says(d.view) == sent
+    if (name, value) in UNSIGNED:
+        assert not rig.signed and "signature" not in answer
+    elif sent["kind"] != "mech":
+        check_signed(rig, d.view, answer)
     if name == "data" and value and value[-8:] == TRANSFER[-8:]:
         assert (d.view.kind, d.view.recipient, d.view.amount, d.view.token.address) == ("transfer", B, 25, A)
     if name == "data" and value and value[-8:] == TRANSFER_FROM[-8:]:
@@ -325,9 +409,10 @@ def test_an_ignored_argument_changes_nothing(rig, tool):
 def test_connect_sends_to_the_target_when_to_differs(rig):
     """The address OCB calls ignored is the one Connect ignores; OCB refuses the call before asking."""
     args = BASE["safe_transaction"] | {"to": B}
-    with pytest.raises(ConnectError, match=RECORDED):
+    rig.signed.clear()
+    with pytest.raises(ConnectError):
         rig.upstream.call_tool("safe_transaction", args)
-    assert got(rig.recorded[-1])["address"] == A
+    assert signed_call(rig)["to"] == A.lower()
     d, record, _ = ask(rig, "mcp", "safe_transaction", args)
     assert d.by == "second-address" and record is None
 

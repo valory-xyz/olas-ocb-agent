@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Callable
 
 from . import __version__
-from .call_view import clean_reason
+from .call_view import clean_cut
 from .caps import explain
 from .connect_client import NO_REDIRECTS, ConnectClient, expired, never_sent
 
@@ -267,9 +267,9 @@ class ConnectRefusal:
         run = self.failed_run() if paid is AnswerUnusable else None
         # classified on the whole text: the provider's failure may be named after the cut
         if run is not None and PROVIDER_FAILURE.search(run):  # not a cut-off reply: asking again would fail the same
-            paid, hint = ConnectUnavailable, f"the chat mech's model provider failed: {clean_reason(run)}"
+            paid, hint = ConnectUnavailable, f"the chat mech's model provider failed: {clean_cut(run)}"
         elif run is not None:
-            hint = f"{hint}; the mech reported: {clean_reason(run)}"
+            hint = f"{hint}; the mech reported: {clean_cut(run)}"
         if self.priced:
             return paid(
                 f"Connect's model call failed: {self.message} ({hint + '; ' if hint else ''}it was paid for: not "

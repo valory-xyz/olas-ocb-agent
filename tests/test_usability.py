@@ -119,17 +119,20 @@ def test_amounts_read_like_money():
 
 
 def test_the_agents_reason_is_one_bounded_line_without_terminal_escapes():
-    from olas_ocb_agent.call_view import TEXT_MAX, clean_reason
+    from olas_ocb_agent.call_view import TEXT_MAX, clean_cut
 
-    assert clean_reason(None) == "" and clean_reason("  ") == ""
-    assert clean_reason("pay\nthe\tmech\x07 \x1b[2J\x1b[31mnow\x1b[0m") == "pay the mech now"
-    assert clean_reason("a\x1b]0;title\x07b \x9b31mc ‮evil") == "ab c evil"  # OSC, C1 CSI, bidi override
-    assert clean_reason("x" * TEXT_MAX) == "x" * TEXT_MAX
-    assert clean_reason("x" * 500) == "x" * TEXT_MAX + "... (500 characters)"
-    assert clean_reason("\x1b[31m" + "x" * 500).endswith("x... (505 characters)")  # the length as it was given
+    assert clean_cut(None) == "" and clean_cut("  ") == ""
+    assert clean_cut("pay\nthe\tmech\x07 \x1b[2J\x1b[31mnow\x1b[0m") == "pay the mech now"
+    assert clean_cut("a\x1b]0;title\x07b \x9b31mc ‮evil") == "ab c evil"  # OSC, C1 CSI, bidi override
+    assert clean_cut("\x1b]rate limit exceeded") == "]rate limit exceeded"  # unfinished: the text stays
+    assert clean_cut("pay \x1b[31") == "pay [31" and clean_cut("pay \x9b31") == "pay 31"
+    assert clean_cut("pay the mech \x1b]" + "x" * 5000) == "pay the mech ]" + "x" * 186 + "... (5015 characters)"
+    assert clean_cut("x" * TEXT_MAX) == "x" * TEXT_MAX
+    assert clean_cut("x" * 500) == "x" * TEXT_MAX + "... (500 characters)"
+    assert clean_cut("\x1b[31m" + "x" * 500).endswith("x... (505 characters)")  # the length as it was given
     address = "0x" + "a" * 40
-    assert clean_reason("x" * 170 + f" to {address}") == "x" * 170 + " to ... (216 characters)"
-    assert clean_reason("x" * 154 + f" to {address} now") == "x" * 154 + f" to {address}... (204 characters)"
+    assert clean_cut("x" * 170 + f" to {address}") == "x" * 170 + " to ... (216 characters)"
+    assert clean_cut("x" * 154 + f" to {address} now") == "x" * 154 + f" to {address}... (204 characters)"
 
 
 def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monkeypatch, capsys):

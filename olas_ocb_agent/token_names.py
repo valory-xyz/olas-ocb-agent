@@ -15,7 +15,7 @@ import urllib.request
 from dataclasses import replace
 
 from . import __version__
-from .call_view import TokenName, clean_reason, is_address
+from .call_view import TokenName, clean_cut, is_address
 from .chains import OLAS_EVM_CHAINS
 from .connect_client import NO_REDIRECTS
 
@@ -43,7 +43,7 @@ class Warnings:
     def __call__(self, what: str, why: Exception | str) -> None:
         # an exception's text may quote the call, or an RPC's URL, which can hold a key
         text = why if isinstance(why, str) else type(why).__name__
-        line = f"ocb-agent: warning: couldn't read {clean_reason(what)} ({clean_reason(text)})"
+        line = f"ocb-agent: warning: couldn't read {clean_cut(what)} ({clean_cut(text)})"
         if line not in self._said:
             self._said.add(line)
             print(line, file=sys.stderr)

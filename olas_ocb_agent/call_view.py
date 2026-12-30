@@ -77,8 +77,9 @@ class CallView:
 # ---- text that is safe in the user's terminal --------------------------------------------------------------------
 
 TEXT_MAX = 200  # characters shown of any one value; a valid address, amount or digest is shorter
-# terminal escape sequences (CSI such as colours and cursor moves, OSC such as titles and links), removed whole
-_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9b[0-?]*[ -/]*[@-~]?")
+# finished terminal escape sequences (CSI such as colours and cursor moves, OSC such as titles and links), removed
+# whole; of an unfinished one only the unprintable character goes, so the text after it stays
+_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x9b[0-?]*[ -/]*[@-~]")
 # printable by Unicode, drawn as empty space or not at all (variation selectors, say)
 _BLANKS = frozenset(
     "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0\U00013441\U00013442\U00016fe4\U0001d159"
@@ -87,8 +88,8 @@ _CUT_ADDRESS = re.compile(r"0x[0-9a-fA-F]{0,39}$")
 
 
 def clean(text) -> str:
-    """Text as one line that is safe in the user's terminal: escape sequences removed, every other unprintable or
-    blank character (controls, newlines, bidi overrides) a space, whitespace collapsed."""
+    """Text as one line that is safe in the user's terminal: finished escape sequences removed, every other
+    unprintable or blank character (controls, newlines, bidi overrides) a space, whitespace collapsed."""
     return " ".join("".join(c if _visible(c) else " " for c in _ESCAPES.sub("", str(text or ""))).split())
 
 
@@ -96,8 +97,8 @@ def _visible(c: str) -> bool:
     return c.isprintable() and c not in _BLANKS
 
 
-def clean_reason(text) -> str:
-    """The agent's reason for a call, or another's text, cleaned and cut when long."""
+def clean_cut(text) -> str:
+    """Text as one safe line, cut when long."""
     return _cut(clean(text), len(str(text or "")))
 
 
@@ -395,7 +396,7 @@ def render(view: CallView, caps: str, note: str | None) -> str:
         more = len(view.ignored) - len(listed)
         lines.append("ignored by Connect: " + ", ".join(listed) + (f", and {more} more" if more else ""))
     lines.append(_field("caps", caps))
-    if why := clean_reason(note):
+    if why := clean_cut(note):
         lines.append(f'agent\'s note (unverified): "{why}"')
     title = TITLES[view.kind].format(who=_who(view), tool=shown(view.tool))
     return "\n    ".join([title, *lines])
