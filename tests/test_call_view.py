@@ -665,7 +665,7 @@ def test_the_list_and_the_decimals_share_one_wait(monkeypatch, capsys):
 def test_a_later_prompt_uses_the_decimals_of_a_slow_rpc(monkeypatch):
     release, asked = threading.Event(), []
 
-    def eth_call(rpc, to, data, timeout):  # answers a second after a prompt stops waiting
+    def eth_call(rpc, to, data, timeout):
         asked.append(to)
         if timeout < token_names.LOOKUP_WAIT_S + 1:
             raise TimeoutError
@@ -701,6 +701,14 @@ def test_a_slow_list_leaves_the_decimals(decimals):
     release = threading.Event()
     assert names(fetch=lambda slug: release.wait(10), wait=0.5)("gnosis", A) == TokenName("unchecked", A, decimals=18)
     release.set()
+
+
+def test_connects_table_comes_before_a_loaded_list(decimals):
+    other = {"symbol": "X", "name": "Token X", "decimals": 2}
+    look = names({A.lower(): USDCE}, fetch=lambda slug: listing((A, other), (B.lower(), other)))
+    assert look("gnosis", B).symbol == "X"  # loads the list
+    assert look("gnosis", A) == TokenName("listed", A, "USDC.e", USDCE["name"], 6, usd_stable=True)
+    assert look("gnosis", B).address == B  # as the call gives it
 
 
 def test_decimals_are_kept_by_chain(monkeypatch):
