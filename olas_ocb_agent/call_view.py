@@ -97,18 +97,22 @@ def _visible(c: str) -> bool:
 
 
 def clean_reason(text) -> str:
-    """The agent's reason for a call, cleaned, in at most TEXT_MAX characters."""
-    s = clean(text)
-    return s if len(s) <= TEXT_MAX else s[: TEXT_MAX - 3] + "..."
+    """The agent's reason for a call, cleaned, cut when long."""
+    return _cut(clean(text), len(str(text or "")))
+
+
+def _cut(s: str, full_length: int) -> str:
+    """At most TEXT_MAX characters, never ending inside an address, then the full length."""
+    if len(s) <= TEXT_MAX:
+        return s
+    return f"{_CUT_ADDRESS.sub('', s[:TEXT_MAX])}... ({full_length} characters)"
 
 
 def shown(value) -> str:
-    """An argument's value on one line, cut when long; what can't be seen is spelled out, whitespace aside."""
+    """An argument's value on one line, cut when long; the unseen is spelled out, except tabs and line breaks."""
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
     s = " ".join("".join(c if _visible(c) or c in "\t\n\r" else _spelled(c) for c in text).split())
-    if len(s) <= TEXT_MAX:
-        return s or '""'
-    return f"{_CUT_ADDRESS.sub('', s[:TEXT_MAX])}... ({len(text)} characters)"
+    return _cut(s, len(text)) or '""'
 
 
 def _spelled(c: str) -> str:
@@ -451,10 +455,6 @@ def _digest_lines(view: CallView) -> list[str]:
     return _line_if_given(view, "digest", "digest")
 
 
-def _digest(view: CallView) -> str:
-    return shown(view.used.get("digest"))
-
-
 def _other_lines(view: CallView) -> list[str]:
     """Every argument Connect acts on that has no line of its own yet, always in the same order."""
     own = {
@@ -515,7 +515,7 @@ def one_line(view: CallView) -> str:
         what = f"mech {_given(view, 'priority_mech')} {where}: tool {_given(view, 'tool')}, "
         return what + f"max price {price}, max deposit {deposit}"
     if view.kind == "digest":
-        return f"sign {_digest(view)}"
+        return f"sign {_given(view, 'digest')}"
     if view.kind == "other":
         return f"{shown(view.tool)} {shown(view.used)}"
     coin = f"{view.coin} wei" if view.coin is not None else f"{shown(view.used['value'])} ({INVALID})"

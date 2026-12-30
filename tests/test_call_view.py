@@ -157,6 +157,7 @@ def test_other_tools_and_digests():
     long = {"digest": "0x" + "1" * 300}  # Connect refuses it; it is still told apart
     assert f"digest     0x{'1' * 198}... (302 characters)\n" in ask("sign_message", long)[0]
     assert one_line(view_call("sign_message", long, "mcp")) == f"sign 0x{'1' * 198}... (302 characters)"
+    assert one_line(view_call("sign_message", {}, "mcp")) == "sign not given"
 
 
 @pytest.mark.parametrize("text", ["null", " null "])
@@ -258,7 +259,7 @@ def test_calldata_that_is_not_hex_and_delegatecalls_are_unread():
     assert "operation  1 (delegatecall: the contract's code runs as the Safe itself)\n" in prompt
     for operation in (2, "1"):
         prompt, _ = ask("safe_transaction", safe(data=transfer(), operation=operation))
-        assert "OCB can't read the details of this call" in prompt
+        assert "OCB can't read the details of this call" in prompt and "delegatecall" not in prompt
     assert "selector   0x12345678\n    size       4 bytes" in ask("safe_transaction", safe(data="0x12345678"))[0]
     assert "selector   none\n    size       1 bytes of calldata\n" in ask("safe_transaction", safe(data="0xab"))[0]
 
@@ -657,6 +658,13 @@ def test_a_warning_never_carries_the_agents_text(monkeypatch, capsys):
     assert mech_terms(client, token_names.Warnings())(said, PRED_MECH) is None
     err = capsys.readouterr().err
     assert f"the terms of {PRED_MECH} on an unknown chain, from Connect (ConnectError)" in err and "checked" not in err
+    assert mech_terms(client, token_names.Warnings())("gnosis", said) is None
+    err = capsys.readouterr().err
+    assert "the terms of a mech on gnosis, from Connect (ConnectError)" in err and "checked" not in err
+    monkeypatch.setattr(client, "call_tool", lambda *a: {"payment_token": None, "default_max_payment": 5})
+    assert mech_asset_lookup(client, {}, {}, token_names.Warnings())("gnosis", said) is None
+    err = capsys.readouterr().err
+    assert "what a mech on gnosis is paid in" in err and "checked" not in err
     token_names.Warnings()("a list\x1b[2J\n" + "y" * 5000, "x" * 5000)
     err = capsys.readouterr().err
     assert len(err) < 500 and err.count("\n") == 1 and "\x1b" not in err

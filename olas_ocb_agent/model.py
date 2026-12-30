@@ -265,7 +265,7 @@ class ConnectRefusal:
         hint = CONNECT_HINTS.get(self.code)
         paid = AnswerUnusable if self.code == "mech-answer-unusable" else ModelError
         run = self.failed_run() if paid is AnswerUnusable else None
-        # the mech's text, classified whole, is shown and kept only cleaned: one line, no escapes, TEXT_MAX chars
+        # the mech's text, classified whole, is shown and kept only cleaned: one line, no escapes, cut when long
         if run is not None and PROVIDER_FAILURE.search(run):  # not a cut-off reply: asking again would fail the same
             paid, hint = ConnectUnavailable, f"the chat mech's model provider failed: {clean_reason(run)}"
         elif run is not None:

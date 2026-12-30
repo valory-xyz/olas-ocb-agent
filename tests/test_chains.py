@@ -91,7 +91,7 @@ def test_mech_asset_lookup_native_token_and_failures(monkeypatch):
         monkeypatch.setattr(c, "call_tool", lambda *a: {"payment_token": None, "default_max_payment": 5})
         look = mech_asset_lookup(c, bad, {}, lambda what, why: said.append((what, why)))
         assert look("base", PRED_MECH) is None
-        assert said[2] == ("what a mech on base is paid in", "Connect names no valid token")
+        assert said[2] == (f"what {PRED_MECH} on base is paid in", "Connect names no valid token")
     finally:
         m.stop()
     g = MockConnect(MockState())  # gnosis: native xDAI

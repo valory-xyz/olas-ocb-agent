@@ -124,8 +124,11 @@ def test_the_agents_reason_is_one_bounded_line_without_terminal_escapes():
     assert clean_reason(None) == "" and clean_reason("  ") == ""
     assert clean_reason("pay\nthe\tmech\x07 \x1b[2J\x1b[31mnow\x1b[0m") == "pay the mech now"
     assert clean_reason("a\x1b]0;title\x07b \x9b31mc ‮evil") == "ab c evil"  # OSC, C1 CSI, bidi override
-    long = clean_reason("x" * 500)
-    assert len(long) == TEXT_MAX and long.endswith("...")
+    assert clean_reason("x" * TEXT_MAX) == "x" * TEXT_MAX
+    assert clean_reason("x" * 500) == "x" * TEXT_MAX + "... (500 characters)"
+    address = "0x" + "a" * 40
+    assert clean_reason("x" * 170 + f" to {address}") == "x" * 170 + " to ... (216 characters)"
+    assert clean_reason("x" * 154 + f" to {address} now") == "x" * 154 + f" to {address}... (204 characters)"
 
 
 def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monkeypatch, capsys):

@@ -338,15 +338,14 @@ The policy sits in front of Connect's checks, never instead of them.
   - text from the agent, Connect, a list or a token is one line without control characters. In an argument, a
     character that can't be seen is spelled out (`\u200b`), but tabs, line breaks and runs of spaces are one space. A
     long value is cut, with its full length and never inside an address; a valid address, amount or digest always
-    fits. The agent's note is
-    cut without its length.
+    fits.
 - **Refused before asking** (in `ask` only): `second-address` (an ignored argument holds an address other than those
   the call acts on), `missing-chain`, `missing-mech`, and `refused-argument` (a script's call with an argument Connect refuses).
 - **Token names** (`token_names.py`) are looked up by address: Connect's `known_tokens` in `GET /wallet`, then
   CoinGecko's list for the chain, loaded when a prompt first needs it, waited for at most 5 seconds (a slower
   download goes on, and a later prompt uses it), kept in memory only. A name the token gives itself is never shown.
   Only Connect's table says that a token is a USD stablecoin, so only its tokens get a dollar value. A lookup that
-  fails leaves its line out or says so, and gives one warning on stderr, without the agent's text or an RPC's URL.
+  fails leaves its line out or says so, and warns on stderr, once per cause, without the agent's text or an RPC's URL.
 - **An answer belongs to its prompt and its turn** (in `ask` only). Each call carries the turn it arrived in, noted
   before it waits for anything. When a turn ends, however it does, its open prompt closes and its later calls that
   need asking are refused (`turn-ended`), an approved one not yet sent included; repeats don't need asking (see

@@ -527,6 +527,10 @@ def check_spend_unit(state: dict, unit: str | None) -> None:
         )
 
 
+def _mech_name(mech: str) -> str:
+    return mech if is_address(mech) else "a mech"  # any other text isn't repeated in a warning
+
+
 def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None, connect_chains: Iterable[str] = ()):
     """(chain, mech) -> its MechTerms from Connect's `mech_tools`, None when unreadable; only complete ones are kept."""
     cache: dict = {}
@@ -536,9 +540,8 @@ def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None,
         key = (chain, mech.lower())
         if key in cache:
             return cache[key]
-        # anything else is only the agent's text
-        of, where = mech if is_address(mech) else "a mech", chain if chain in known else "an unknown chain"
-        what = f"the terms of {of} on {where}, from Connect"
+        where = chain if chain in known else "an unknown chain"  # any other name is only the agent's text
+        what = f"the terms of {_mech_name(mech)} on {where}, from Connect"
         try:
             info = upstream.call_tool("mech_tools", {"chain": chain, "priority_mech": mech})
         except (ConnectError, *READ_ERRORS) as e:
@@ -574,7 +577,7 @@ def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict, warn:
             return None
         token = found.payment_token
         if token is None:
-            warn(f"what a mech on {chain} is paid in", "Connect names no valid token")
+            warn(f"what {_mech_name(mech)} on {chain} is paid in", "Connect names no valid token")
             return None
         price_of = f"the USD price of what a mech on {chain} is paid in"
         if token == NATIVE:
