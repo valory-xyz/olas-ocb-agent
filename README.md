@@ -124,10 +124,31 @@ ocb-agent --version
   `reasoning_effort` (e.g. `--model 'litellm:openai/<model>?reasoning_effort=high'`); which levels a model honours is
   up to its provider. Without the option, requests carry no reasoning setting and the provider's default applies.
   `connect:` models can't set it and refuse the option.
-- **Approval** defaults to `--approval ask`: every value call shows a one-line summary (amounts in the token's units
-  and USD, and the session's caps), plus the agent's one-line reason when it gives one (`pearl ... --reason`),
-  and waits for y/N. A call nobody could answer (no terminal, end of input,
-  the 10-minute timeout, Ctrl-C at the prompt) is refused as unanswered, not as declined.
+- **Approval** defaults to `--approval ask`: every value call is shown as Connect will read it, one fact per line, and
+  waits for y/N:
+
+  ```text
+  Send a token from the agent's Safe
+      chain      gnosis
+      token      USDC.e (Gnosis xDAI Bridged USDC)  0x2a22f9c3b484c3629090FeED35F17Ff8F88f76F0
+      recipient  0x1111111111111111111111111111111111111111
+      amount     25 USDC.e (about $25.00)
+      caps       no session caps
+      agent's note (unverified): "pay the invoice"
+  ```
+
+  - Token names come from Connect's own table, then from CoinGecko's public list for the chain, fetched when a prompt
+    first needs it (the request names the chain only). A token on neither is an `unlisted token`: its own name isn't
+    shown. A token has a dollar value only when Connect lists it as a USD stablecoin.
+  - Arguments Connect ignores are listed as such. A call that also names a second, different address in one of them
+    is refused without asking, and so are a mech request that names no chain or no mech, and a script's call with an
+    argument Connect refuses.
+  - An answer counts only for the prompt it was typed at, while the turn that made the call runs. A call from a turn
+    that is over is refused (`turn-ended`).
+  - A repeat of a call Connect was sent (same `request_id`, same arguments) isn't asked about again in the same
+    process. After `--resume` it is.
+  - A call nobody could answer (no terminal, end of input, the 10-minute timeout, Ctrl-C at the prompt) is refused as
+    unanswered, not as declined.
 - **Session caps are Connect's, and the approval mode decides whether they're on.**
   - `--approval ask` (the default, and how Pearl launches the agent): **caps are off**, since you approve each value
     call. Nothing is minted and the broker calls Connect with the workspace token, as in earlier releases (the
@@ -231,7 +252,7 @@ ocb-agent --version
    unreadable (all of `~/.operate` but the Connect workspace) and writes confined to the agent's own directory
    (`<workspace>/ocb-agent/`; the workspace brief and skills can't be rewritten), plus session approval in the
    broker and spend caps Connect enforces on a scoped session token, in front of Connect's guardrail. Session files
-   (history, the model's spend and the approvals `--resume` restores) live outside the workspace, in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/`
+   (history and the model's spend, which `--resume` restores, and each prompt you were shown) live outside the workspace, in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/`
    (by default under `~/.local/state`), where the sandboxed agent can neither read nor write them. The default
    `--sandbox auto` refuses to start where no sandbox is available (Linux without bubblewrap, native Windows) and
    says what to install. Only an explicit `--sandbox none` runs without one, and then nothing stops the agent's shell
@@ -247,7 +268,7 @@ Formal checking: a Quint model of the broker policy, spend across crashes and th
 
 Any EVM chain in principle, 9 EVM chains out of the box (Ethereum, Gnosis, Polygon, Arbitrum, Optimism,
 Base, Celo, Mode, Robinhood). The chain comes from Connect (`wallet_info`); `olas_ocb_agent/chains.py` holds only a
-rough USD price per chain, for the approval prompt's amounts and the default native cap (`--native-usd
+rough USD price per chain, for the approval prompt's native amounts and the default native cap (`--native-usd
 <chain>=<price>` for others). Mech payment assets are read from the mech itself.
 
 ## Headless runs (benchmarks)
@@ -257,8 +278,8 @@ ends only on a `DONE:` reply. With `--attended` a `-p` turn behaves like a REPL 
 `-p "<answer>" --attended --resume <session id>` continues the same session.
 
 Each `-p --resume` turn is a new process, as with other CLI harnesses. The history, the counts, the model's spend,
-the approvals and the shell's working directory carry over; the session caps start over on the turn's new token. Shell variables, functions and background jobs
-don't: each turn starts a new shell.
+and the shell's working directory carry over; the session caps start over on the turn's new token. Approvals, shell
+variables, functions and background jobs don't: each turn asks again and starts a new shell.
 
 ```bash
 ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provider>' --approval auto \
@@ -354,6 +375,9 @@ scripts/check.sh
 - **The gate:** `scripts/check.sh`, also run in CI (`.github/workflows/check.yml`).
 - Tests run against `tests/mock_connect/`, the agent's own Connect test double, kept in this repository: a local
   server with Connect's MCP tools, REST routes and chat completions endpoint on a fake chain (no network, no money).
+- `scripts/check_released_connect.sh` runs the approval prompt against the newest `olas-connect` on PyPI, in its own
+  environment: what the prompt says must be what Connect's signer gets. A value tool or an argument Connect adds fails
+  it until it has a case in `tests/connect_release/`.
 
 ## Contributing and security
 

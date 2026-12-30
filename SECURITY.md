@@ -41,8 +41,8 @@ Only the latest release is supported with security fixes.
   LP position) leaving the safe. They apply only with caps on.
 - **The session caps start over in each new process.** This is a documented limit. Connect counts spend per token,
   and a process mints its own tokens. So a session resumed with `--resume`, and each headless `-p` turn of a
-  multi-turn run, gets the full caps again; across N processes the total can reach N times the caps. Approvals and
-  the model budget do carry over. If you need a total across processes, set the caps per process with that in mind,
+  multi-turn run, gets the full caps again; across N processes the total can reach N times the caps. The
+  model budget does carry over; approvals don't, so a resumed session asks again. If you need a total across processes, set the caps per process with that in mind,
   or use `--approval ask`.
 - Runs with `--sandbox none`, where there is no sandbox (the default `--sandbox auto` refuses to start where none is
   available, e.g. native Windows or Linux without bubblewrap).
