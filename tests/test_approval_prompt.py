@@ -545,6 +545,28 @@ def test_a_call_that_never_left_is_marked(mock, monkeypatch):
         assert e.value.unsent
 
 
+@pytest.mark.parametrize("why", ["refused", "expired"])
+def test_a_call_that_never_left_an_open_session_is_asked_about_again(asked_ws, monkeypatch, why):
+    rt, asked = asked_ws
+    client = rt.broker.upstream
+    client.initialize()
+    if why == "expired":
+        client.expires_at = client.clock() - 1
+    else:
+        refused = urllib.error.URLError(ConnectionRefusedError())
+        real = connect_client.NO_REDIRECTS.open
+
+        def refuse(req, timeout):
+            if req.full_url == client.mcp_url:
+                raise refused
+            return real(req, timeout=timeout)
+
+        monkeypatch.setattr(connect_client.NO_REDIRECTS, "open", refuse)
+    for _ in range(2):
+        assert _broker_call(rt, TX)["isError"]
+    assert len(asked) == 2
+
+
 @pytest.mark.parametrize("error", [TimeoutError(), ConnectionResetError(), urllib.error.URLError(TimeoutError())])
 def test_a_call_that_may_have_left_is_not_asked_about_again(asked_ws, monkeypatch, error):
     rt, asked = asked_ws
