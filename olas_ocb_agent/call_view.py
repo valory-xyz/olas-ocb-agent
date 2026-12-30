@@ -97,7 +97,7 @@ def _visible(c: str) -> bool:
 
 
 def clean_reason(text) -> str:
-    """The agent's reason for a call, cleaned, cut when long."""
+    """The agent's reason for a call, or another's text, cleaned and cut when long."""
     return _cut(clean(text), len(str(text or "")))
 
 

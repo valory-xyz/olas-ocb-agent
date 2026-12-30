@@ -4,8 +4,8 @@
   ServiceManager upgrade of June 2026), plus Mode (still configured by Pearl and Connect) and Robinhood
   Chain (deployment approved in Q3 2026).
 - **Any other EVM chain** works once the user supplies its native token's USD price
-  (`--native-usd <chain>=<price>`); without one, amounts there have no USD figure and a
-  `connect:` model's payments no price.
+  (`--native-usd <chain>=<price>`); without one, native amounts there have no USD figure,
+  and a `connect:` model's payments in the native coin no price.
 - **Mech payment assets** come from the mech itself (Connect's `mech_tools` reports `payment_token`), so
   every mech request names its mech.
 - **Chat mechs** are the ones Pearl Connect ships, one per chain: `connect:chat` with no address uses the safe

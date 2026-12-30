@@ -126,6 +126,7 @@ def test_the_agents_reason_is_one_bounded_line_without_terminal_escapes():
     assert clean_reason("a\x1b]0;title\x07b \x9b31mc ‮evil") == "ab c evil"  # OSC, C1 CSI, bidi override
     assert clean_reason("x" * TEXT_MAX) == "x" * TEXT_MAX
     assert clean_reason("x" * 500) == "x" * TEXT_MAX + "... (500 characters)"
+    assert clean_reason("\x1b[31m" + "x" * 500).endswith("x... (505 characters)")  # the length as it was given
     address = "0x" + "a" * 40
     assert clean_reason("x" * 170 + f" to {address}") == "x" * 170 + " to ... (216 characters)"
     assert clean_reason("x" * 154 + f" to {address} now") == "x" * 154 + f" to {address}... (204 characters)"
