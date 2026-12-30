@@ -234,8 +234,8 @@ ocb-agent --version
   variables can't write its cache on macOS.
 - **REPL commands:** `/compact`, `/cost` (model spend, each limit and what's left, blocked calls) and
   `/exit`. Ctrl-C kills the running command and cancels an approval prompt. On native Windows, where stdin can't be
-  polled, a prompt closed by Ctrl-C or by the end of its turn leaves its reader waiting, which may take the next line,
-  and input typed before a prompt can answer it. `--resume` prints a recap.
+  polled, a prompt that closes unanswered (Ctrl-C, the timeout, the end of its turn) leaves its reader waiting, which
+  may take the next line, and input typed before a prompt can answer it. `--resume` prints a recap.
   Status lines (`[blocked]` calls, the recap) go to stderr. Output has colours only at a terminal.
 - **Errors** (a mistyped flag, a model provider that fails, a missing extra) print one `ocb-agent: error: ...` line
   and exit non-zero.

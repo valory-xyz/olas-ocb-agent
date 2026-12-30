@@ -1,6 +1,7 @@
 """The approval prompt at a real terminal (a pty): which keys answer it, and when it stops reading them."""
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -17,7 +19,7 @@ import pytest
 from mock_connect.server import LLM_MECH
 from policy_calls import decide
 
-from olas_ocb_agent import cli
+from olas_ocb_agent import cli, connect_client
 from olas_ocb_agent.call_view import TokenName
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError
 from olas_ocb_agent.policy import (
@@ -275,7 +277,9 @@ def test_an_approver_that_fails_leaves_no_prompt_open():
 
     p = Policy(approver=broken)
     d = decide(p, "safe_transaction", TX)
-    assert not d.allowed and d.by == "unreadable-call" and p.log[-1]["allowed"] is False
+    assert (
+        not d.allowed and d.by == "undecided-call" and "OSError in broken" in d.rule and p.log[-1]["allowed"] is False
+    )
     ending = threading.Thread(target=p.end_turn, daemon=True)
     ending.start()
     ending.join(5)
@@ -534,16 +538,31 @@ def test_a_call_that_never_left_is_marked(mock, monkeypatch):
         ConnectClient(url, "t").call_tool_raw("safe_transaction", TX)
     assert e.value.unsent
     client = ConnectClient(mock.url, mock.token)
-    for error in (ConnectError("HTTP 500: x"), ValueError("not JSON")):
+    for error in (ConnectError("HTTP 500: x"), ValueError("not JSON"), http.client.IncompleteRead(b""), KeyError("r")):
         monkeypatch.setattr(client, "_rpc", lambda *a, error=error, **k: (_ for _ in ()).throw(error))
         with pytest.raises(ConnectError) as e:
             client.call_tool_raw("safe_transaction", TX)
         assert e.value.unsent
-    client._initialized = True
-    monkeypatch.setattr(client, "_rpc", lambda *a, **k: (_ for _ in ()).throw(ConnectError("reset")))
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), ConnectionResetError(), urllib.error.URLError(TimeoutError())])
+def test_a_call_that_may_have_left_is_not_asked_about_again(asked_ws, monkeypatch, error):
+    rt, asked = asked_ws
+    rt.broker.upstream.initialize()
+    real, url = connect_client.NO_REDIRECTS.open, rt.broker.upstream.mcp_url
+
+    def lost(req, timeout):
+        if req.full_url == url:
+            raise error
+        return real(req, timeout=timeout)
+
+    monkeypatch.setattr(connect_client.NO_REDIRECTS, "open", lost)
     with pytest.raises(ConnectError) as e:
-        client.call_tool_raw("safe_transaction", TX)
+        rt.broker.upstream.call_tool_raw("safe_transaction", TX)
     assert not e.value.unsent
+    for _ in range(2):
+        assert _broker_call(rt, TX)["isError"]
+    assert len(asked) == 1
 
 
 @pytest.mark.parametrize("tool", ["safe_transaction", "wallet_info"])

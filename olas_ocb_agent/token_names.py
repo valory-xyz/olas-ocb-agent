@@ -15,7 +15,7 @@ import urllib.request
 from dataclasses import replace
 
 from . import __version__
-from .call_view import TokenName, clean, is_address
+from .call_view import TokenName, clean_reason, is_address
 from .chains import OLAS_EVM_CHAINS
 from .connect_client import NO_REDIRECTS
 
@@ -41,7 +41,7 @@ class Warnings:
 
     def __call__(self, what: str, why: Exception | str) -> None:
         text = why if isinstance(why, str) else f"{type(why).__name__}: {why}"
-        line = clean(f"ocb-agent: warning: couldn't read {what} ({text})")
+        line = f"ocb-agent: warning: couldn't read {what} ({clean_reason(text)})"
         if line not in self._said:
             self._said.add(line)
             print(line, file=sys.stderr)
@@ -71,17 +71,16 @@ def parse_list(raw: bytes) -> dict[str, TokenName]:
     return tokens
 
 
-def _entry(address, e, stable: bool = False) -> TokenName | None:
-    """A table's or a list's entry as a listed token, or None when it is malformed. stable: whether the source says
-    which tokens are dollar stablecoins (Connect's table, which must; CoinGecko's lists don't)."""
+def _entry(address, e, marks_stables: bool = False) -> TokenName | None:
+    """A table's or a list's entry as a listed token, or None when it is malformed."""
     if not (is_address(address) and isinstance(e, dict)):
         return None
     symbol, name, decimals = (e.get(k) for k in ("symbol", "name", "decimals"))
     if not all(isinstance(s, str) and s.strip() for s in (symbol, name)) or not _valid_decimals(decimals):
         return None
-    if stable and not isinstance(e.get("usd_stable"), bool):
+    if marks_stables and not isinstance(e.get("usd_stable"), bool):
         return None
-    return TokenName("listed", address, symbol, name, decimals, stable and e["usd_stable"])
+    return TokenName("listed", address, symbol, name, decimals, marks_stables and e["usd_stable"])
 
 
 def _valid_decimals(n) -> bool:
@@ -93,7 +92,7 @@ def known_table(entry) -> dict[str, TokenName]:
     table = entry.get("known_tokens") if isinstance(entry, dict) else None
     if not isinstance(table, dict):
         return {}
-    return {a.lower(): t for a, e in table.items() if (t := _entry(a, e, stable=True))}
+    return {a.lower(): t for a, e in table.items() if (t := _entry(a, e, marks_stables=True))}
 
 
 class TokenNames:
@@ -128,13 +127,17 @@ class TokenNames:
             thread = self._loading[slug] = threading.Thread(target=self._load, args=(slug,), daemon=True)
             thread.start()
         thread.join(self._wait)
+        what = f"CoinGecko's token list for {slug}"
         if e := self._failed.pop(slug, None):  # said here, before the prompt is up, not from the download's thread
-            self._warn(f"CoinGecko's token list for {slug}", e)
+            self._warn(what, e)
+        if thread.is_alive():
+            self._warn(what, f"not here after {self._wait:g} seconds; its download goes on")
         return self._lists.get(slug)
 
     def _load(self, slug: str) -> None:
         try:
             self._lists[slug] = parse_list(self._fetch(slug))
+            self._failed.pop(slug, None)  # an earlier download's
         except Exception as e:  # noqa: BLE001 - down, slow, too large or not a list: the prompt says it is unchecked
             self._failed[slug] = e
 
@@ -142,7 +145,9 @@ class TokenNames:
         """The token's own decimals(), read once; None when it can't be read (the next prompt tries again)."""
         key = (chain, address.lower())
         if key not in self._decimals:
-            entry = next((e for c, e in self._chains.items() if c.lower() == chain), {})
+            entry = next((e for c, e in self._chains.items() if c.lower() == chain), None)
+            if entry is None:  # not a chain of Connect's: no RPC to ask, and its name is only the agent's text
+                return None
             try:
                 n = read_decimals(entry["rpc"], address, RPC_TIMEOUT_S)
             except RPC_ERRORS as e:  # its text could name the RPC's URL, which may hold a key

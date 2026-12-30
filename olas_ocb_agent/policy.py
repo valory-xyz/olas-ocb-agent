@@ -15,6 +15,7 @@ import hashlib
 import json
 import threading
 import time
+import traceback
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 
@@ -44,7 +45,7 @@ APPROVAL_TIMEOUT = "approval-timeout"  # the prompt was up, and nobody answered 
 APPROVAL_CANCELLED = "approval-cancelled"  # the user stopped the command (Ctrl-C) while its prompt was up
 INPUT_CLOSED = "input-closed"  # at a terminal, the user ended input (Ctrl-D) instead of answering
 TURN_ENDED = "turn-ended"  # the turn the call was made in is over (or none was running)
-UNREADABLE = "unreadable-call"  # deciding on the call failed: refused
+UNDECIDED = "undecided-call"  # reading the call or asking about it failed: refused
 DECLINED = "broker: the user declined this call"
 UNANSWERED = {
     INPUT_CLOSED: (
@@ -194,8 +195,9 @@ class Policy:
             except Exception as e:
                 if not isinstance(args, dict):  # a malformed request, which the broker answers as one
                     raise
-                why = f"OCB couldn't read this call ({type(e).__name__})"
-                d = Decision(False, f"broker: rule '{UNREADABLE}': {why}; not sent", UNREADABLE)
+                at = traceback.extract_tb(e.__traceback__)[-1]  # not its text, which may quote anything
+                why = f"OCB couldn't decide on this call ({type(e).__name__} in {at.name}, line {at.lineno})"
+                d = Decision(False, f"broker: rule '{UNDECIDED}': {why}; not sent", UNDECIDED)
             self.log.append({"tool": tool, "args": args, "allowed": d.allowed, "rule": d.rule})
             if d.by != "read-only" and self.on_decision is not None:
                 with contextlib.suppress(Exception):  # logging must never change the decision

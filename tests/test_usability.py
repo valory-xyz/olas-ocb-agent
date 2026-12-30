@@ -2,6 +2,7 @@
 declined, resume recaps and session listings, one-line errors, the kept tail of a cut reply, the brief protected in
 plain folders, and ~/.operate and the user's caches closed as a whole."""
 
+import http.client
 import json
 import os
 import platform
@@ -1243,11 +1244,17 @@ def test_a_failed_token_lookup_is_tried_again(mock):
     assert look("gnosis", USDC) == (6, "USDC", 1.0)
 
 
-def test_a_null_rpc_result_is_an_unknown_token(monkeypatch):
-    """An RPC that answers {"result": null}: the token is unknown (None), not a TypeError up the pricer."""
-    from olas_ocb_agent import runtime
+@pytest.mark.parametrize("answer", [None, hex(78), http.client.BadStatusLine("x")])
+def test_a_null_rpc_result_is_an_unknown_token(monkeypatch, answer):
+    """An RPC that answers {"result": null}, say: the token is unknown (None), not an exception up the pricer."""
+    from olas_ocb_agent import token_names
 
-    monkeypatch.setattr(runtime, "eth_call", lambda *a: None)
+    def eth_call(*_):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(token_names, "eth_call", eth_call)
     assert token_lookup({"gnosis": {"rpc": "http://rpc"}})("gnosis", USDC) is None
 
 

@@ -73,12 +73,11 @@ def hash_in(text: str) -> str | None:
 
 
 def refused_by_connect(e: BaseException) -> bool:
-    """Whether a send that raised was refused (an HTTP 4xx, a JSON-RPC protocol error) or never left (no connection to
-    Connect, the token expired): nothing ran. Anything else (a timeout, a reset, a 5xx, a body that isn't JSON, any
-    other JSON-RPC error, an error saying the transaction may have been sent) may have run."""
+    """Whether a send that raised ran nothing for sure: it never left (`unsent`), or Connect refused it (an HTTP 4xx, a
+    JSON-RPC protocol error)."""
     if not isinstance(e, ConnectError) or send_unknown(str(e)):
         return False
-    return e.unsent or e.code in REFUSED_RPC_CODES or str(e).startswith(("HTTP 4", "rule 'token-expired'"))
+    return e.unsent or e.code in REFUSED_RPC_CODES or str(e).startswith("HTTP 4")
 
 
 def has_intent(args) -> bool:
@@ -313,8 +312,7 @@ class Broker:
     def _forward(
         self, ticket: Ticket, d: Decision, name: str, args: dict, surface: Surface, call
     ) -> tuple[str | None, object]:
-        """(None, Connect's answer), or (why the call wasn't sent, None): the kill, and the turn of a call the user
-        approved, are checked under the upstream lock, right before the send."""
+        """(None, Connect's answer), or (why the call wasn't sent, None), which is logged and reported."""
         rule, res = self._send_upstream(ticket, d, name, args, call)
         if rule is None:
             return None, res
@@ -325,7 +323,8 @@ class Broker:
         return why, None
 
     def _send_upstream(self, ticket: Ticket, d: Decision, name: str, args: dict, call) -> tuple[str | None, object]:
-        """(None, Connect's answer), or (the rule that kept the call from being sent, None)."""
+        """(None, Connect's answer), or (the rule that kept the call from being sent, None): the kill, and the turn of
+        a call the user approved, are checked under the upstream lock, right before the send."""
         epoch, command, turn = ticket
         rid = args.get("request_id") if isinstance(args, dict) else None
         with self._lock:

@@ -306,7 +306,7 @@ def test_make_model_errors_and_kinds(mock):
             make_model(spec, up)  # removed: one line that names its replacement
 
 
-def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
+def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch, capsys):
     from mock_connect.server import LLM_MECH
 
     rt = build(connect_ws, model=f"connect:chat@{LLM_MECH}", approval="auto", sandbox="none", model_budget=0.05)
@@ -341,6 +341,14 @@ def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
     assert rt.policy.default_chain is None
     # no chains known: the default native cap is $0.10 at the table's priciest native coin (ETH at $3000)
     assert rt.policy.caps.native_per_session == int(0.10 / 3000 * 10**18) and rt.policy.token_capped
+    rt.close()
+    assert "couldn't read Connect's GET /wallet" in capsys.readouterr().err
+    odd = lambda self, method, path, payload=None: (  # noqa: E731 - one expression
+        {"chains": ["gnosis"]} if path == "/wallet" else real(self, method, path, payload)
+    )
+    monkeypatch.setattr(ConnectClient, "rest", odd)  # chains that aren't an object
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    assert rt.policy.default_chain is None and "couldn't read Connect's GET /wallet" in capsys.readouterr().err
     rt.close()
 
 
@@ -651,7 +659,7 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
         assert _idle(b) and b.held() - held > 0.04
     finally:
         b.stop()
-    assert refused_by_connect(ConnectError("rule 'token-expired': the session token expired"))
+    assert refused_by_connect(ConnectError("rule 'token-expired': the session token expired", unsent=True))
     assert not refused_by_connect(ConnectError("HTTP 502: bad gateway")) and not refused_by_connect(OSError())
 
 

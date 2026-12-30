@@ -35,9 +35,7 @@ NEVER_SENT = (ConnectionRefusedError, socket.gaierror)
 
 
 def never_sent(e: BaseException | None) -> bool:
-    """Whether a failed attempt never reached Connect: a refused connection or an unresolved host name, before
-    anything was written. Anything else may have come after payment: a timeout, a reset, a connection dropped or an
-    answer cut short, an unreadable answer, and any HTTP error status (an answer of Connect's, read on its own)."""
+    """Whether a failed attempt never reached Connect (NEVER_SENT); after anything else, the call may have run."""
     if e is None or isinstance(e, urllib.error.HTTPError):
         return False
     reason = e.reason if isinstance(e, urllib.error.URLError) else e
@@ -226,8 +224,8 @@ class ConnectClient:
         except ConnectError as e:
             e.unsent = True
             raise
-        except ValueError as e:  # its answer isn't JSON
-            raise ConnectError(f"initialize: {e}", unsent=True) from e
+        except Exception as e:  # its answer was cut short, or isn't one
+            raise ConnectError(f"initialize: {type(e).__name__}: {e}", unsent=True) from e
         params = {"name": name, "arguments": arguments}
         if meta:
             params["_meta"] = meta

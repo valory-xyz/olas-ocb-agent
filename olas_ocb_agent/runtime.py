@@ -39,7 +39,7 @@ def state_dir() -> Path:
 
 
 STATE_DIR = state_dir()
-TERMS_TIMEOUT_S = 10.0  # per request of a mech's terms for a prompt (the first lookup makes three)
+TERMS_TIMEOUT_S = 10.0  # a mech's terms for a prompt: per request, and the first lookup also opens the MCP session
 PRICING_TIMEOUT_S = 20.0  # an RPC read that prices the model's spend
 
 
@@ -280,12 +280,12 @@ def build(
                 policy.default_chain = next((c for c, e in chains.items() if e.get("actionable")), None)
             except Exception as e:  # noqa: BLE001 - best effort; without a default chain, value calls need `chain`
                 chains, policy.default_chain = {}, None
-                warn("Connect's GET /wallet, so token names and decimals are missing this session", e)
+                warn("Connect's GET /wallet: its token table and unlisted tokens' decimals are missing this session", e)
                 why = f" (Connect's GET /wallet failed: {type(e).__name__}: {e})"  # for the errors that need it
             policy.caps = policy.caps.resolved(chains, policy.native_prices)
-            policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
+            policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices, warn)
             policy.token_name, policy.mech_terms = TokenNames(chains, warn=warn), mech_terms(asking, warn)
-            policy.lookup_failed = warn
+            policy.lookup_failed = lambda what, e: warn(what, type(e).__name__)  # its text could quote the call
             if model == "connect:chat":  # no address: the safe chain's chat mech
                 if policy.default_chain not in CHAT_MECHS:
                     raise ValueError(
@@ -525,8 +525,7 @@ def check_spend_unit(state: dict, unit: str | None) -> None:
 
 
 def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None):
-    """(chain, mech) -> its MechTerms, from Connect's `mech_tools`; None when they can't be read. Asked again next
-    time unless they were complete. warn: told why they weren't."""
+    """(chain, mech) -> its MechTerms from Connect's `mech_tools`, None when unreadable; only complete ones are kept."""
     cache: dict = {}
 
     def lookup(chain: str, mech: str) -> MechTerms | None:
@@ -535,7 +534,7 @@ def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None)
             try:
                 info = upstream.call_tool("mech_tools", {"chain": chain, "priority_mech": mech})
             except (ConnectError, ValueError) as e:  # a ValueError: the answer isn't JSON
-                warn("a mech's terms from Connect", e)
+                warn("a mech's terms from Connect", type(e).__name__)  # its text can repeat the call's arguments
                 return None
             if not isinstance(info, dict):
                 warn("a mech's terms from Connect", "its answer isn't an object")
@@ -551,7 +550,7 @@ def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None)
     return lookup
 
 
-def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict):
+def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict, warn: Callable = lambda what, why: None):
     """(chain, mech) -> (decimals, USD price) of the mech's payment asset, read through Connect and the chain: prices
     a connect: model's payments, never the approval prompt's amounts.
 
@@ -561,7 +560,7 @@ def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict):
     """
     cache: dict = {}
 
-    tokens, terms = token_lookup(chains), mech_terms(upstream)
+    tokens, terms = token_lookup(chains), mech_terms(upstream, warn)
 
     def resolve(chain, mech):
         token = str(found.payment_token or "") if (found := terms(chain, mech)) else ""

@@ -100,8 +100,7 @@ def clean_reason(text) -> str:
 
 
 def shown(value) -> str:
-    """An argument's value on one line: a long one is cut, never inside an address, with its full length. Only what
-    can't be printed is left out: Connect gets the rest of an escape sequence too."""
+    """An argument's value on one line, cut when long; an escape sequence's text stays, since Connect gets it too."""
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
     s = _printable(text)
     if len(s) <= TEXT_MAX:
@@ -471,8 +470,7 @@ def _token(token: TokenName) -> str:
 
 
 def _units(n: int, token: TokenName) -> str:
-    """An amount of a token: in its own units with its symbol when it is listed, else both figures (base units only
-    when its decimals aren't known)."""
+    """An amount of a token, as the prompt shows it."""
     if token.decimals is None:
         return f"{n} base units"
     if token.status == "listed":
