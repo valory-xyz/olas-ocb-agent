@@ -139,7 +139,7 @@ CASES = {
     },
     ("rest", "safe_transaction"): {
         **SEND,
-        "target": [A, "0x12"],
+        "target": [A, A[2:], "0X" + A[2:], "0x12"],
         "intent": INTENT,
         "payload_id": ["preflight", "unknown"],
         "gas": [90_000],
@@ -335,7 +335,8 @@ def check_signed(rig, view, answer):
         return
     call = signed_call(rig)
     assert said["gas"] in (None, call.pop("gas"))
-    sent = {"chain": CHAIN_ID, "to": said["address"].lower(), "value": said["value"], "data": said["data"]}
+    to = "0x" + said["address"].lower().removeprefix("0x")
+    sent = {"chain": CHAIN_ID, "to": to, "value": said["value"], "data": said["data"]}
     assert call == sent | {"operation": said["operation"] or 0, "via_safe": said["kind"] == "safe"}
 
 
@@ -416,6 +417,20 @@ def test_prompt_matches_connect(rig, surface, tool, name, value):
         assert (d.view.kind, d.view.recipient, d.view.amount, d.view.token.address) == ("transfer", B, 25, A)
     if name == "data" and value and value[-8:] == TRANSFER_FROM[-8:]:
         assert (d.view.kind, d.view.owner, d.view.recipient, d.view.amount) == ("transferFrom", C, B, 7)
+
+
+@pytest.mark.parametrize("surface", ["mcp", "rest"])
+@pytest.mark.parametrize("data", [TRANSFER, TRANSFER + "00", TRANSFER.replace("a9059cbb0", "a9059cbb1")])
+@pytest.mark.parametrize("target", [A, A[2:]])
+def test_an_odd_transfer_that_connect_signs_names_its_recipient(rig, surface, data, target):
+    args = BASE["safe_transaction"] | {"target": target, "data": "0x" + data}
+    d, record, answer = ask(rig, surface, "safe_transaction", args)
+    if target != A and surface == "mcp":
+        assert record is None and not rig.signed
+        return
+    check_signed(rig, d.view, answer)
+    assert (d.view.recipient, d.view.amount, d.view.token.address) == (B, 25, A)
+    assert ("warning" in d.prompt) == (data != TRANSFER)
 
 
 @pytest.mark.parametrize("tool", ["safe_transaction", "send_transaction", "mech_request"])
@@ -535,7 +550,7 @@ def test_every_argument_has_a_case(rig):
 
 @pytest.mark.parametrize("tool", sorted(REST_ARGUMENTS))
 def test_the_script_routes_take_what_ocb_says(rig, tool):
-    """Connect names what a route takes when it refuses an argument; OCB refuses the same ones before asking."""
+    """Connect names what a route takes when it refuses an argument; OCB says that it doesn't know the same ones."""
     args = BASE[tool]
     with pytest.raises(ConnectError) as refused:
         rig.upstream.rest("POST", route(tool), args | {"nope": 1})
@@ -543,7 +558,7 @@ def test_the_script_routes_take_what_ocb_says(rig, tool):
     assert takes, f"Connect's refusal no longer names the arguments: {refused.value}"
     assert set(takes[1].split(", ")) == REST_ARGUMENTS[tool]
     d, record, _ = ask(rig, "rest", tool, args | {"nope": 1})
-    assert d.by == "refused-argument" and record is None
+    assert d.by == "user" and "OCB doesn't know these" in d.prompt and record is None
 
 
 @pytest.mark.parametrize("tool", sorted(VALUE_TOOLS))

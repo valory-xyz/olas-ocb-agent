@@ -243,10 +243,7 @@ def test_calldata_without_prefix(prefix):
     "data",
     [
         transfer()[:-2],
-        transfer() + "00",
-        transfer().replace("a9059cbb0", "a9059cbb1"),
         transfer_from()[:-64],
-        "0x23b872dd" + word(C) + "1" + word(B)[1:] + word(5),
         "0x12345678" + "00" * 608,
     ],
 )
@@ -255,6 +252,33 @@ def test_malformed_token_call_is_unread(data):
     assert prompt.startswith("Call a contract from the agent's Safe\n") and f"contract   {A}\n" in prompt
     assert "\n    OCB can't read the details of this call\n    value      2 xDAI\n" in prompt and "$" not in prompt
     assert f"selector   {data[:10]}\n    size       {(len(data) - 2) // 2} bytes of calldata\n" in prompt
+
+
+DIRTY_PADDING = "warning    an address in the calldata has non-zero padding\n"
+
+
+@pytest.mark.parametrize(
+    ("data", "title", "lines"),
+    [
+        (transfer() + "00", "Send a token", ["warning    1 extra byte after the call's arguments\n"]),
+        (approve() + "ff" * 40, "Let another", ["warning    40 extra bytes after the call's arguments\n"]),
+        (transfer().replace("a9059cbb0", "a9059cbb1"), "Send a token", [DIRTY_PADDING]),
+        ("0x23b872dd" + "1" + word(C)[1:] + word(B) + word(5), "Move a token", [f"from       {C}\n", DIRTY_PADDING]),
+        ("0x23b872dd" + word(C) + "1" + word(B)[1:] + word(5) + "00", "Move a token", ["1 extra byte", DIRTY_PADDING]),
+    ],
+)
+def test_an_odd_token_call_still_says_who_gets_what(data, title, lines):
+    prompt, _ = ask("safe_transaction", safe(data=data), token_name=names({A: USDCE}))
+    assert prompt.startswith(title) and re.search(f"(recipient|spender)  +{B}\n", prompt) and "USDC.e" in prompt
+    assert all(line in prompt for line in lines)
+    assert "warning" not in ask("safe_transaction", safe(data=transfer()), token_name=names({A: USDCE}))[0]
+
+
+@pytest.mark.parametrize("target", [A[2:], "0X" + A[2:]])
+def test_a_script_may_leave_out_an_addresses_prefix(target):
+    prompt, _ = ask("safe_transaction", safe(target=target, data=transfer()), "rest", token_name=names({A: USDCE}))
+    assert f"token      USDC.e (Gnosis xDAI Bridged USDC)  {A}\n    recipient  {B}\n" in prompt
+    assert "OCB can't read" in ask("safe_transaction", safe(target=target, data=transfer()))[0]  # the tool refuses it
 
 
 def test_calldata_that_is_not_hex_and_delegatecalls_are_unread():
@@ -359,6 +383,7 @@ def test_amounts_are_read_as_connects_script_routes_read_them():
         ("send_transaction", {"chain": "gnosis", "to": A, "target": B, "request_id": B}, "target"),
         ("safe_transaction", safe(to=B, intent={"recipients": [B]}), "to"),
         ("send_transaction", {"chain": "gnosis", "to": A, "recipients": {B: 1}}, "recipients"),
+        ("send_transaction", {"chain": "gnosis", "to": A, "pay_to": B[2:]}, "pay_to"),
     ],
 )
 def test_second_address_is_refused(tool, args, name):
@@ -386,10 +411,12 @@ def test_a_mech_request_names_its_chain_and_mech(missing):
 
 
 def test_rest_unknown_argument():
-    prompt, d = ask("safe_transaction", safe(to=A, memo="x"), surface="rest")
-    assert prompt is None and d.by == "refused-argument" and "with: to, memo." in d.rule
+    """A newer Connect may take it: the user is asked, and told that OCB doesn't know it."""
+    unknown = "OCB doesn't know these, Connect may refuse or use them"
+    prompt, d = ask("safe_transaction", safe(to=B, memo="x"), surface="rest")
+    assert d.by == "user" and f"\n    {unknown}: memo x, to {B}\n" in prompt and "ignored" not in prompt
     prompt, d = ask("sign_message", {"digest": "0x11", "request_id": "r"}, surface="rest")
-    assert prompt is None and d.by == "refused-argument"
+    assert d.by == "user" and f"\n    {unknown}: request_id r\n" in prompt
 
 
 def test_auto_refuses_nothing_new():
@@ -400,15 +427,12 @@ def test_auto_refuses_nothing_new():
 
 
 def test_the_script_route_is_read_by_its_own_rules(connect_ws, mock):
-    """Through the broker: an argument the route doesn't take is refused before asking."""
+    """Through the broker."""
     asked = []
     rt = build(connect_ws, model=object(), approval="ask", approver=yes(asked), sandbox="none")
     try:
         client = ConnectClient(rt.broker.url, rt.broker.token)
         with rt.agent.turn():
-            with pytest.raises(ConnectError, match="rule 'refused-argument'"):
-                client.rest("POST", "/safe-transaction", {**safe(value=1), "memo": "x"})
-            assert not asked and not mock.s.ledger
             client.rest("POST", "/safe-transaction", safe(value=1e18, request_id="r"))
         assert "amount     1 xDAI" in asked[0]
     finally:
@@ -706,6 +730,12 @@ def test_a_slow_list_leaves_the_decimals(decimals):
     release.set()
 
 
+def test_connects_table_names_tokens_of_its_own_chain_only(decimals):
+    chains = {"gnosis": {"known_tokens": {A: USDCE}}, "base": {}}
+    lookup = TokenNames(chains, lambda slug: listing(), 1.0)
+    assert lookup("gnosis", A).status == "listed" and lookup("base", A).status == "unlisted"
+
+
 def test_connects_table_comes_before_a_loaded_list(decimals):
     other = {"symbol": "X", "name": "Token X", "decimals": 2}
     look = names({A.lower(): USDCE}, fetch=lambda slug: listing((A, other), (B.lower(), other)))
@@ -987,7 +1017,6 @@ def test_the_live_list_names_each_tools_arguments():
 def test_the_limits_of_what_is_read():
     prompt, _ = ask("mech_request", mech(max_payment=1e18), mech_terms=terms(default=100))
     assert "(not a valid amount)" in prompt and "deposit amount unknown" in prompt
-    assert ask("safe_transaction", safe(to=B), surface="rest")[1].by == "refused-argument"  # before second-address
     prompt, d = ask("send_transaction", {"chain": "gnosis", "target": A, "value": 1})  # no address it acts on
     assert d.allowed and f"ignored by Connect: target {A}" in prompt
     assert shown("x" * 200) == "x" * 200

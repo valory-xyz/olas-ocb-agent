@@ -24,6 +24,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -61,11 +62,48 @@ def palette(on: bool) -> tuple[str, str, str, str, str]:
     return (DIM, BOLD, YEL, RED, RST) if on else ("",) * 5
 
 
+def _columns() -> int | None:
+    """The width of the terminal that is stdout; None if it isn't one."""
+    try:
+        return os.get_terminal_size(sys.stdout.fileno()).columns or 80
+    except (OSError, ValueError):
+        return None
+
+
+def _wrapped(text: str, columns: int | None) -> str:
+    """Text with its long lines wrapped and indented, so that no value can start a line that looks like a fact."""
+    if columns is None:
+        return text
+    width = max(columns, 20) - 1
+    indent = min(17, width // 2)
+    out = []
+    for full in text.split("\n"):
+        line = full
+        while (fits := _fitting(line, width)) < len(line):
+            margin = len(line) - len(line.lstrip())
+            space = line.rfind(" ", margin, fits + 1)
+            cut = space if space > max(margin, fits // 2) else max(fits, margin + 1)
+            out.append(line[:cut])
+            line = " " * indent + line[cut:].lstrip()
+        out.append(line)
+    return "\n".join(out)
+
+
+def _fitting(line: str, width: int) -> int:
+    """How many of a line's characters fit in width cells."""
+    for i, c in enumerate(line):
+        width -= 2 if unicodedata.east_asian_width(c) in ("W", "F", "A") else 1
+        if width < 0:
+            return i
+    return len(line)
+
+
 @SCREEN.question()
 def approver(prompt: str, closed: Closed, timeout: float = APPROVAL_TIMEOUT_S) -> bool | str:
     """True (yes), False (no), or the policy's rule when nobody answered."""
     _, bold, yel, _, rst = palette(sys.stdout.isatty())
-    print(f"{rst}\n{yel}{bold}approve?{rst}{yel} {prompt}{rst}")  # rst first: whatever a command's output left on
+    text = _wrapped(f"approve? {prompt}", _columns()).removeprefix("approve?")
+    print(f"{rst}\n{yel}{bold}approve?{rst}{yel}{text}{rst}")  # rst first: whatever a command's output left on
     if not sys.stdin.isatty():
         print(f"{yel}[nobody can approve here (stdin is not a terminal): refused, not declined]{rst}")
         return NO_APPROVER

@@ -324,14 +324,15 @@ The policy sits in front of Connect's checks, never instead of them.
 - **One reader of a call** (`call_view.py`): the prompt, the log's summary and the test against the released Connect
   all use the same `CallView`, read by Connect's rules:
   - the arguments Connect acts on are those of its live tool list, plus the few it takes without listing them, and
-    for the script routes the ones the route takes. A tool call's other arguments are shown as ignored; a script's
-    call with one is refused before asking (below). If the list can't be read, or doesn't say what a tool takes, every
-    argument is shown, with a line saying so;
+    for the script routes the ones the route takes. A tool call's other arguments are shown as ignored, a script's
+    as ones OCB doesn't know: the routes publish no list, and a newer Connect may take more. If a tool's list can't be
+    read, or doesn't say what it takes, every argument is shown, with a line saying so;
   - amounts are read as Connect reads them on that surface; one it would refuse is shown as given, marked `not a valid
     amount`;
-  - calldata is a `transfer`, `approve` or `transferFrom` only at exactly that call's length and padding. Any other
-    call is shown as one OCB can't read, with its contract, value, selector and size. Calldata
-    that isn't plain hex is shown as given;
+  - calldata with the selector and at least the arguments of a `transfer`, `approve` or `transferFrom` is shown as that
+    call. Extra bytes and non-zero address padding get a warning line: many tokens ignore them and pay. Any other call
+    is shown as one OCB can't read, with its contract, value, selector and size. Calldata that isn't plain hex is
+    shown as given;
   - a mech request shows the most that can leave the safe: the price limit, and the larger of it and the mech's
     `default_max_payment` for a deposit;
   - the lines always come in the same order, however the agent wrote the call. An argument it left out has no line,
@@ -340,9 +341,9 @@ The policy sits in front of Connect's checks, never instead of them.
   - text from the agent, Connect, a list or a token is one line without control characters. In an argument, a
     character that can't be seen is spelled out (`\u200b`), but tabs, line breaks and runs of spaces are one space. A
     long value is cut, with its full length and never inside an address; a valid address, amount or digest always
-    fits.
+    fits. At a terminal, long lines are wrapped and indented, so a value can't imitate a line.
 - **Refused before asking** (in `ask` only): `second-address` (an ignored argument holds an address other than those
-  the call acts on), `missing-chain`, `missing-mech`, and `refused-argument` (a script's call with an argument Connect refuses).
+  the call acts on), `missing-chain` and `missing-mech`.
 - **Token names** (`token_names.py`) are looked up by address: Connect's `known_tokens` in `GET /wallet`, then
   CoinGecko's list for the chain, loaded when a prompt first needs it, kept in memory only. A token's own decimals
   are read beside it, and the prompt waits at most 5 seconds for both (a slower read goes on, and a later prompt uses

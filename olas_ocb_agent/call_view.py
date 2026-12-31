@@ -21,7 +21,7 @@ HIDDEN = {
     "safe_transaction": {*UNLISTED["safe_transaction"], "operation", "to"},
     "mech_request": {"session_id"},
 }
-# what the script routes take; Connect refuses a body with anything else
+# what the script routes take in the Connect releases OCB knows
 REST_ARGUMENTS = {
     "safe_transaction": {
         *("chain", "target", "value", "data", "intent", "request_id", "payload_id"),
@@ -60,7 +60,7 @@ class CallView:
     tool: str
     surface: Surface
     used: dict[str, object]  # the arguments Connect acts on, under Connect's names
-    ignored: dict[str, object]
+    ignored: dict[str, object]  # by Connect's tools; on a script route, the arguments OCB doesn't know
     args_checked: bool  # False: Connect's live list couldn't be read, or doesn't say what the tool takes
     # who is paid (not a token's contract); an approve's spender; an unread call's contract
     recipient: str | None = None
@@ -73,6 +73,7 @@ class CallView:
     owner: str | None = None  # transferFrom: whose tokens move
     calldata: str | None = ""  # a send's calldata as bare hex; None: not plain hex
     native_usd: float | None = None  # the chain's rough native price
+    warnings: tuple[str, ...] = ()  # what is odd about a token call's calldata
 
 
 # ---- text that is safe in the user's terminal --------------------------------------------------------------------
@@ -125,6 +126,7 @@ def _spelled(c: str) -> str:
 # ---- reading arguments as Connect does ---------------------------------------------------------------------------
 
 _ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}", re.ASCII)
+_BARE_ADDRESS = re.compile(r"(?:0[xX])?([0-9a-fA-F]{40})", re.ASCII)
 _HEX_DATA = re.compile(r"(?:0[xX])?((?:[0-9a-fA-F]{2})*)", re.ASCII)
 _DECIMAL = re.compile(r"[0-9]+", re.ASCII)
 _HEX_AMOUNT = re.compile(r"0x[0-9a-fA-F]+", re.ASCII)
@@ -151,6 +153,12 @@ def read_argument(tool: str, name: str, value):
 
 def is_address(value) -> bool:
     return isinstance(value, str) and _ADDRESS.fullmatch(value) is not None
+
+
+def _loose_address(value) -> str | None:
+    """An address as Connect's script routes read it: its 0x is optional."""
+    m = _BARE_ADDRESS.fullmatch(value) if isinstance(value, str) else None
+    return f"0x{m[1]}" if m else None
 
 
 def read_amount(value, surface: Surface = "mcp") -> int | None:
@@ -190,16 +198,17 @@ def _calldata(value) -> str | None:
     return m[1].lower() if m else None
 
 
-def _token_call(data: str) -> tuple[Kind, list[str], int] | None:
-    """An ERC-20 transfer, approve or transferFrom as (kind, its addresses, the amount); None unless the calldata has
-    exactly that call's length and padding."""
+def _token_call(data: str) -> tuple[Kind, list[str], int, tuple[str, ...]] | None:
+    """An ERC-20 transfer, approve or transferFrom as (kind, its addresses, the amount, warnings)."""
     kind, words = ERC20.get(data[:8], ("", 0))
-    if not words or len(data) != 8 + 64 * words:
+    extra = (len(data) - 8 - 64 * words) // 2
+    if not words or extra < 0:
         return None
     parts = [data[8 + 64 * i : 72 + 64 * i] for i in range(words)]
-    if any(p[:24] != "0" * 24 for p in parts[:-1]):
-        return None
-    return kind, ["0x" + p[24:] for p in parts[:-1]], int(parts[-1], 16)
+    warnings = [f"{extra} extra byte{'s' * (extra > 1)} after the call's arguments"] if extra else []
+    if any(p[:24] != "0" * 24 for p in parts[:-1]):  # many tokens ignore it and pay the address all the same
+        warnings.append("an address in the calldata has non-zero padding")
+    return kind, ["0x" + p[24:] for p in parts[:-1]], int(parts[-1], 16), tuple(warnings)
 
 
 def _split(tool: str, args: dict, surface: Surface, arguments: Mapping | None) -> tuple[dict, dict, bool]:
@@ -276,10 +285,12 @@ def _read_send(used: dict, address_key: str, surface: Surface, named: Callable[[
         return out
     if not data:
         return out | {"kind": "coin", "amount": coin}
-    if is_address(to) and (call := _token_call(data)):
-        kind, parties, amount = call
+    contract = _loose_address(to) if surface == "rest" or is_address(to) else None
+    if contract and (call := _token_call(data)):
+        kind, parties, amount, warnings = call
         owner = parties[0] if kind == "transferFrom" else None
-        return out | {"kind": kind, "recipient": parties[-1], "owner": owner, "token": named(to), "amount": amount}
+        out |= {"kind": kind, "recipient": parties[-1], "owner": owner, "token": named(contract), "amount": amount}
+        return out | {"warnings": warnings}
     return out
 
 
@@ -309,7 +320,6 @@ def may_deposit(used: dict) -> bool:
 # ---- refusals that need no question ------------------------------------------------------------------------------
 
 REFUSALS = {
-    "refused-argument": "Connect refuses a script's call with: {names}. Remove what it doesn't take",
     "second-address": "Connect would ignore {names}, which holds a second, different address. Remove it, so that the "
     "call names one address only",
     "missing-chain": "the mech request names no chain. Name it in `chain`",
@@ -319,8 +329,6 @@ REFUSALS = {
 
 def refusal(view: CallView) -> str | None:
     """The rule a call is refused by before anyone is asked, or None."""
-    if view.surface == "rest" and view.ignored:
-        return "refused-argument"
     if _second_addresses(view):
         return "second-address"
     if view.kind == "mech" and not view.used.get("chain"):
@@ -332,20 +340,22 @@ def refusal(view: CallView) -> str | None:
 
 def refusal_text(rule: str, view: CallView) -> str:
     """What the agent is told, naming the arguments to remove or add."""
-    names = _second_addresses(view) if rule == "second-address" else list(view.ignored)
+    names = _second_addresses(view)
     return f"broker: rule '{rule}': {REFUSALS[rule].format(names=shown(', '.join(map(str, names))))}; not sent"
 
 
 def _second_addresses(view: CallView) -> list[str]:
     """The ignored arguments that hold an address other than those the call acts on."""
+    if view.surface == "rest":
+        return []
     acts_on = [view.used.get(k) for k in (SENDS.get(view.tool), "priority_mech")]
     used = {a.lower() for a in _addresses([*acts_on, view.recipient, view.owner])}
     return [k for k, v in view.ignored.items() if used and any(a.lower() not in used for a in _addresses(v))]
 
 
 def _addresses(value) -> Iterator[str]:
-    if is_address(value):
-        yield value
+    if address := _loose_address(value):
+        yield address
     elif isinstance(value, list | dict):
         for v in [*value, *value.values()] if isinstance(value, dict) else value:
             yield from _addresses(v)
@@ -365,6 +375,7 @@ TITLES = {
 }
 UNREAD = "OCB can't read the details of this call"
 UNCHECKED_ARGS = "couldn't check which of these Connect uses"
+UNKNOWN_ARGS = "OCB doesn't know these, Connect may refuse or use them"
 UNLISTED_TOKEN = "unlisted token"
 UNCHECKED_NAME = "name couldn't be checked"
 INVALID = "not a valid amount"
@@ -399,7 +410,8 @@ def render(view: CallView, caps: str, note: str | None) -> str:
     if view.ignored:
         listed = [f"{shown(str(k))} {shown(v)}" for k, v in sorted(view.ignored.items())[:IGNORED_MAX]]
         more = len(view.ignored) - len(listed)
-        lines.append("ignored by Connect: " + ", ".join(listed) + (f", and {more} more" if more else ""))
+        what = "ignored by Connect" if view.surface == "mcp" else UNKNOWN_ARGS
+        lines.append(f"{what}: " + ", ".join(listed) + (f", and {more} more" if more else ""))
     lines.append(_field("caps", caps))
     if why := clean_cut(note):
         lines.append(f'agent\'s note (unverified): "{why}"')
@@ -424,7 +436,7 @@ def _transfer_lines(view: CallView) -> list[str]:
         lines.append(_field("amount", _units(view.amount, view.token)))
     if "value" in view.used:
         lines.append(_field("value", _coin(view)))
-    return lines
+    return lines + [_field("warning", w) for w in view.warnings]
 
 
 def _unread_lines(view: CallView) -> list[str]:

@@ -142,8 +142,8 @@ ocb-agent --version
     checked` if the chain has no list or it can't be read; its own name isn't shown. A token has a dollar value only
     when Connect lists it as a USD stablecoin.
   - Arguments Connect ignores are listed as such. A call that also names a second, different address in one of them
-    is refused without asking, and so are a mech request that names no chain or no mech, and a script's call with an
-    argument Connect refuses.
+    is refused without asking, and so is a mech request that names no chain or no mech. A script's argument that OCB
+    doesn't know is shown as such.
   - An answer counts only while the turn that made the call runs, and on macOS and Linux only for the prompt it was
     typed at. A call that needs asking, from a turn that is over, is refused (`turn-ended`).
   - A repeat of a call Connect was sent (same `request_id`, same arguments) isn't asked about again in the same

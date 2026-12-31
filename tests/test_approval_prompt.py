@@ -133,10 +133,11 @@ def test_type_ahead_is_dropped(terminal):
     assert asking.result().by == "declined"
 
 
-def test_other_text_asks_again(terminal, monkeypatch):
+@pytest.mark.parametrize("text", ["what is this?", "yikes, no"])
+def test_other_text_asks_again(terminal, monkeypatch, text):
     asking = Asking(Policy())
     terminal.wait_for("[y/N")
-    terminal.type("what is this?\n")
+    terminal.type(text + "\n")
     terminal.wait_for("[y/N", times=2)
     assert "[not an answer: type y or n]" in terminal.out()
     terminal.type("y\n")
@@ -926,6 +927,84 @@ def test_ctrl_c_in_a_timed_turn_closes_its_prompt():
     for worker in [t for t in threading.enumerate() if t.name == "ocb-agent-turn"]:
         worker.join(10)
     assert printed == []  # the abandoned turn says nothing more
+
+
+@pytest.mark.parametrize("filler", ["x" * 65, "x" * 40 + " " + "x" * 24, "\uff38" * 33])
+def test_a_long_value_cant_imitate_a_line(terminal, monkeypatch, filler):
+    """What would wrap to the start of a terminal's line is indented instead."""
+    monkeypatch.setattr(cli, "_columns", lambda: 80)
+    asking = Asking(Policy(), TX | {"request_id": f"{filler} recipient 0x{'44' * 20} " + "y " * 40})
+    terminal.wait_for("[y/N")
+    terminal.type("n\n")
+    asking.result()
+    lines = re.sub(r"\x1b\[\d+m", "", terminal.out()).split("\n")
+    lines = lines[lines.index(next(x for x in lines if x.startswith("approve?"))) : -1]
+    assert all(cli._fitting(x, 80) == len(x) for x in lines)
+    facts = [x for x in lines[1:] if not x.startswith(" " * 17)]
+    assert [x.split()[0] for x in facts if x.startswith("    ")][:4] == ["chain", "recipient", "amount", "request_id"]
+    assert any(x.startswith(" " * 17) and "0x" + "44" * 20 in x for x in lines)
+
+
+def test_wrapping_keeps_the_text_and_always_ends(monkeypatch):
+    text = "approve? a title\n    label      " + "word " * 30 + "\uff38" * 50
+    for columns in (1, 20, 41, 80):
+        assert "".join(cli._wrapped(text, columns).split()) == "".join(text.split())
+    assert cli._wrapped(text, None) == text
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(fileno=lambda: 1))
+    for size, columns in ((100, 100), (0, 80)):
+        monkeypatch.setattr(os, "get_terminal_size", lambda fd, size=size: os.terminal_size((size, 24)))
+        assert cli._columns() == columns
+    monkeypatch.setattr(os, "get_terminal_size", lambda fd: raise_(OSError()))
+    assert cli._columns() is None
+
+
+def test_one_question_at_a_time():
+    """Two calls at once: the second's question waits for the first's answer."""
+    opened, release = [], threading.Event()
+
+    def ask(prompt, closed):
+        opened.append(prompt)
+        return release.wait(10)
+
+    p = Policy(approver=ask)
+    turn = p.begin_turn()
+    calls = [
+        threading.Thread(
+            target=p.check, args=("safe_transaction", TX | {"request_id": r}), kwargs={"turn": turn, "surface": "mcp"}
+        )
+        for r in ("r1", "r2")
+    ]
+    calls[0].start()
+    wait_until(lambda: opened)
+    calls[1].start()
+    calls[1].join(0.3)
+    assert calls[1].is_alive() and len(opened) == 1
+    release.set()
+    for call in calls:
+        call.join(10)
+    assert len(opened) == 2
+
+
+def test_an_approval_is_for_its_own_tool():
+    asked = []
+    p = Policy(approver=yes(asked))
+    args = {"chain": "gnosis", "to": OTHER, "value": 1, "request_id": "r1"}
+    decide(p, "send_transaction", args, sent=True)
+    assert decide(p, "send_transaction", args).by == "approved-before"
+    assert decide(p, "safe_transaction", args).by == "user" and len(asked) == 2
+
+
+def test_a_session_knows_which_arguments_connect_ignores(asked_ws):
+    rt, asked = asked_ws
+    refusal = _broker_call(rt, TX | {"recipient": OTHER})["content"][0]["text"]
+    assert "rule 'second-address'" in refusal and not asked
+
+
+def test_a_read_is_not_a_value_call(asked_ws):
+    rt, _ = asked_ws
+    before = rt.broker.value_sends
+    assert not _broker_call(rt, {}, "wallet_info").get("isError")
+    assert rt.broker.value_sends == before and rt.broker.command_killed() == ""
 
 
 def test_ctrl_c_before_the_turns_own_handling_ends_it_too(connect_ws, mock, monkeypatch):
