@@ -139,13 +139,18 @@ class Broker:
             def do_GET(self):
                 if not self._authed():
                     return
-                path = urlsplit(self.path).path.rstrip("/")
+                if not self.path.startswith("/"):
+                    return self._send(400, {"detail": "broker: a read's target must start with /"})
+                target = urlsplit(self.path)
+                path = target.path.rstrip("/")
                 if path not in REST_READ_ROUTES:
                     return self._send(404, {"detail": f"broker: route {path} not exposed"})
+                if target.query:
+                    path += f"?{target.query}"
                 with broker.counting():  # a read waits on the upstream lock too: a hold like any other
                     try:
                         with broker._lock:
-                            self._send(200, broker.upstream.rest("GET", self.path))
+                            self._send(200, broker.upstream.rest("GET", path))
                     except ConnectError as e:
                         self._send(400, {"detail": explain(str(e))})
 

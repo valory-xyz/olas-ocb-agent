@@ -2,6 +2,8 @@
 
 import json
 import os
+import socket
+import socketserver
 import urllib.request
 from pathlib import Path
 
@@ -130,6 +132,56 @@ def _idle(b, within: float = 5.0) -> bool:
     while b.busy() and time.monotonic() < end:
         time.sleep(0.005)
     return not b.busy()
+
+
+def _get(broker, target: str, seen: list) -> tuple[int, bytes, list]:
+    """GET `target` as it is written, without a client that tidies it, and what the broker then sent to Connect."""
+    host, port = broker.server.server_address[:2]
+    seen.clear()
+    with socket.create_connection((host, port), timeout=10) as s:
+        s.sendall(f"GET {target} HTTP/1.0\r\nAuthorization: Bearer {broker.token}\r\n\r\n".encode())
+        answer = b"".join(iter(lambda: s.recv(65536), b""))
+    return int(answer.split()[1]), answer, list(seen)
+
+
+@pytest.fixture
+def reads(connect_ws, mock):
+    """A real broker and client, and the URL of every request the client makes."""
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    client, seen = rt.broker.upstream, []
+    http = client._http
+    client._http = lambda url, *a, **k: (seen.append(url), http(url, *a, **k))[1]
+    yield lambda target: _get(rt.broker, target, seen)
+    rt.close()
+
+
+def test_a_read_goes_to_connect_with_its_query(reads, mock):
+    code, body, seen = reads("/wallet?chain=gnosis")
+    assert code == 200 and b"chains" in body
+    assert seen == [f"{mock.url.removesuffix('/mcp/')}/wallet?chain=gnosis"]
+
+
+@pytest.mark.parametrize("form", ["http://{}/wallet", "x://{}/wallet", "@{}/wallet", ".{}/wallet", "wallet", "*"])
+def test_a_read_target_starts_with_a_slash(reads, form):
+    with socketserver.TCPServer(("127.0.0.1", 0), socketserver.BaseRequestHandler) as other:
+        other.socket.setblocking(False)
+        code, body, seen = reads(form.format(f"127.0.0.1:{other.server_address[1]}"))
+        assert code == 400 and b"must start with /" in body and seen == []
+        with pytest.raises(BlockingIOError):  # and nobody connected to the other server
+            other.socket.accept()
+
+
+@pytest.mark.parametrize("target", ["/wallet/", "//example.invalid/wallet", "/%77allet", "/wallet#x", "/wallet;x"])
+def test_a_read_is_refused_or_goes_to_connect(reads, mock, target):
+    code, _, seen = reads(target)
+    assert code in (200, 404) and set(seen) <= {f"{mock.url.removesuffix('/mcp/')}/wallet"}
+
+
+def test_the_client_takes_only_a_path(mock):
+    client = ConnectClient(mock.url, mock.token)
+    client._http = lambda *a, **k: pytest.fail("sent")
+    with pytest.raises(ConnectError, match="must start with /"):
+        client.rest("GET", "@example.invalid/wallet")
 
 
 def test_broker_routes(connect_ws, mock):

@@ -221,6 +221,8 @@ class ConnectClient:
 
     # ---- REST (signer_client.py routes) ----------------------------------
     def rest(self, method: str, path: str, payload: dict | None = None) -> dict:
+        if not path.startswith("/"):
+            raise ConnectError(f"not sent to Connect: the path {path!r} must start with /")
         _, _, body = self._http(self.base_url + path, payload, method=method)
         return json.loads(body) if body.strip() else {}
 
