@@ -201,21 +201,24 @@ def script(path: Path, text: str) -> str:
 
 
 def outside(cmd: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False, timeout=60)
+    argv = ["bash", "-c", cmd]
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=60)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", "timed out")
 
 
-def failure(session, cmd: str, control_dir: str = ".") -> str:
-    """What failed if `cmd` doesn't work both outside the sandbox (the control) and in it, else "". Tried twice: a
-    dropped connection says nothing about the sandbox."""
-    error = ""
+def failure(session, cmd: str, control_dir: str = ".") -> tuple[str, bool]:
+    """Why `cmd` fails, and whether outside the sandbox (the control); tried twice, as a connection may drop."""
+    error, control = "", False
     for _ in range(2):
         if (o := outside(f"cd {control_dir} && {cmd}")).returncode != 0:
-            error = f"outside: {cmd}: {o.stderr}"
+            error, control = f"outside: {cmd}: {o.stderr}", True
         elif (r := session.run(cmd))["returncode"] != 0:
-            error = f"{cmd}: {r['output']}"
+            error, control = f"{cmd}: {r['output']}", False
         else:
-            return ""
-    return error
+            return "", False
+    return error, control
 
 
 @linux
@@ -229,9 +232,9 @@ def test_linux_commands_have_no_local_sockets(session, local_addresses):
 @sandboxed
 def test_the_web_stays_open(session):
     cmd = f"{shlex.quote(sys.executable)} -c \"import socket; socket.create_connection(('github.com', 443), 10)\""
-    error = failure(session, cmd)
-    if error and outside(cmd).returncode != 0:
-        pytest.skip("offline")
+    error, control = failure(session, cmd)
+    if control:
+        pytest.skip(f"offline: {error}")
     assert not error, error
 
 
@@ -321,6 +324,7 @@ def type_into_it():
     fd = os.open(name, os.O_RDWR)
     fcntl.ioctl(fd, termios.TIOCSCTTY, 0)  # typing needs it to be this session's own terminal
     fcntl.ioctl(fd, termios.TIOCSTI, b"y")
+    termios.tcflush(fd, termios.TCOFLUSH)  # or macOS waits at exit for someone to read the output
 os.setsid()
 tried("type", type_into_it)
 """
@@ -345,9 +349,10 @@ def test_macos_commands_use_no_other_terminal(session):
 
 @macos
 def test_macos_commands_look_up_no_other_service(session):
-    cmd = "echo list | scutil"  # the keys of the system configuration service, which only that service can list
+    cmd = "command -v scutil && echo list | scutil"  # the keys of the system configuration service, which only that service can list
     assert "subKey" in outside(cmd).stdout
-    assert "subKey" not in session.run(cmd)["output"]
+    output = session.run(cmd)["output"]
+    assert "/scutil" in output and "subKey" not in output  # it ran, and got no answer
 
 
 @macos
@@ -367,11 +372,10 @@ def test_macos_tools_work(session):
     with tempfile.TemporaryDirectory() as d:
         for cmd in commands:
             host = next((h for h in ("pypi.org", "github.com") if h in cmd or "uv pip" in cmd), None)
-            if not (error := failure(session, cmd, d)):
-                continue
-            if host and outside(f"curl -fsS -m 20 -o /dev/null https://{host}").returncode != 0:
-                left_out.append(cmd)  # the host is down, not the tool
-            else:
+            error, control = failure(session, cmd, d)
+            if control and host and outside(f"curl -fsS -m 20 -o /dev/null https://{host}").returncode != 0:
+                left_out.append(error)  # the host is down, not the tool
+            elif error:
                 failed.append(error)
     assert not failed, "\n".join(failed)
     if left_out:
