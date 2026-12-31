@@ -653,20 +653,25 @@ def test_a_mech_request_that_may_have_been_paid_is_remembered(asked_ws, monkeypa
     assert rt.broker.command_killed() == ""
 
 
-@pytest.mark.parametrize("tool", ["safe_transaction", "send_transaction"])
+SEND_CALLS = [
+    ("safe_transaction", TX),
+    ("send_transaction", {"chain": "gnosis", "to": TX["target"], "value": 1, "request_id": "r1"}),
+]
+
+
+@pytest.mark.parametrize(("tool", "args"), SEND_CALLS)
 @pytest.mark.parametrize(
     ("said", "note"),
     [
-        (f"transaction {HASH} reverted: execution reverted", f"which answered them: {{}} (request_id a1, tx {HASH})"),
-        ("{} failed (the cause is in Connect's log)", "moved funds: {} (request_id a1)"),
+        (f"transaction {HASH} reverted: execution reverted", f"which answered them: {{}} (request_id r1, tx {HASH})"),
+        ("{} failed (the cause is in Connect's log)", "moved funds: {} (request_id r1)"),
     ],
 )
-def test_a_send_that_failed_after_it_went_out_is_remembered(asked_ws, monkeypatch, tool, said, note):
+def test_a_send_that_failed_after_it_went_out_is_remembered(asked_ws, monkeypatch, tool, args, said, note):
     rt, asked = asked_ws
     before = rt.broker.value_sends
     answer = {"isError": True, "content": [{"type": "text", "text": said.format(tool)}]}
-    args = {k: v for k, v in TX.items() if k != "target"} | {"to": TX["target"]} if tool == "send_transaction" else TX
-    _call_twice(asked_ws, monkeypatch, answer, tool, args | {"request_id": "a1"})
+    _call_twice(asked_ws, monkeypatch, answer, tool, args)
     assert len(asked) == 1 and rt.broker.value_sends == before + 2
     assert note.format(tool) in rt.broker.command_killed()
 
@@ -674,7 +679,7 @@ def test_a_send_that_failed_after_it_went_out_is_remembered(asked_ws, monkeypatc
 RPC_FAILED = "send failed: the RPC could not take the transaction (the cause is in Connect's log)"
 
 
-@pytest.mark.parametrize("tool", ["safe_transaction", "send_transaction"])
+@pytest.mark.parametrize(("tool", "args"), SEND_CALLS)
 @pytest.mark.parametrize(
     ("answer", "counted"),
     [
@@ -684,11 +689,10 @@ RPC_FAILED = "send failed: the RPC could not take the transaction (the cause is 
         (ConnectError("HTTP 400: send failed: execution reverted"), 0),
     ],
 )
-def test_a_send_the_rpc_failed_on_counts_but_is_asked_about_again(asked_ws, monkeypatch, tool, answer, counted):
-    """It may have been broadcast, but Connect frees its request_id: a repeat is a new send."""
+def test_only_a_send_the_rpc_failed_on_counts(asked_ws, monkeypatch, tool, args, answer, counted):
+    """It may have been broadcast. A repeat of any of these is asked about: Connect holds no request_id for them."""
     rt, asked = asked_ws
     before = rt.broker.value_sends
-    args = {k: v for k, v in TX.items() if k != "target"} | {"to": TX["target"]} if tool == "send_transaction" else TX
     _call_twice(asked_ws, monkeypatch, answer, tool, args)
     assert len(asked) == 2 and rt.broker.value_sends == before + counted
     assert ("outcome is unknown" in rt.broker.command_killed()) == bool(counted)

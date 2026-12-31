@@ -99,7 +99,7 @@ MECH_LATE_REFUSALS = (
     "s left; nothing was sent",
 )
 # and for a send its RPC failed on, before the broadcast or in it: this frees the request_id too
-SEND_FAILED_WORDS = "the RPC could not take the transaction"
+SEND_FAILED_WORDS = ("the RPC could not take the transaction",)
 MINED_REVERT = re.compile(r"transaction (0x[0-9a-fA-F]{64}) reverted: ")
 TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
@@ -116,7 +116,7 @@ def unworded(tool: str, text: str) -> bool:
 
 def send_failed(tool: str, text: str) -> bool:
     """Whether Connect's error answer says its RPC failed on a send, which doesn't say whether it was broadcast."""
-    return tool in SENDS and SEND_FAILED_WORDS in text
+    return tool in SENDS and any(w in text for w in SEND_FAILED_WORDS)
 
 
 def reverted_tx(tool: str, text: str) -> str | None:
