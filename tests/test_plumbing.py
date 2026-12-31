@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import socketserver
+import struct
 import threading
 import urllib.request
 from pathlib import Path
@@ -198,7 +199,7 @@ def test_a_read_answers_when_connects_answer_is_unusable(answer, why):
 
     class Unusable(socketserver.StreamRequestHandler):
         def handle(self):
-            while self.rfile.readline().strip():  # the request, to its end
+            while self.rfile.readline().strip():
                 pass
             self.wfile.write(answer)
 
@@ -210,7 +211,46 @@ def test_a_read_answers_when_connects_answer_is_unusable(answer, why):
             code, body, _ = _get(b, "/wallet", [])
         finally:
             b.stop()
-    assert code == 502 and b"broker: could not handle the request: " + why in body
+    assert code == 502 and b"could not read Connect's answer: " + why in body
+
+
+def test_a_failed_read_doesnt_quote_the_request():
+    from olas_ocb_agent.broker import Broker
+    from olas_ocb_agent.policy import Policy
+
+    b = Broker(ConnectClient("http://127.0.0.1:1/mcp/", "secret\n"), Policy(mode="auto")).start()
+    try:
+        code, body, _ = _get(b, "/wallet", [])
+    finally:
+        b.stop()
+    assert code == 502 and b"ValueError" in body and b"secret" not in body
+
+
+def test_a_read_whose_client_is_gone_ends_quietly():
+    from olas_ocb_agent.broker import Broker
+    from olas_ocb_agent.policy import Policy
+
+    asked, gone, done, errors = threading.Event(), threading.Event(), threading.Event(), []
+
+    class Slow(_Up):
+        def rest(self, method, path, body=None):
+            asked.set()
+            gone.wait(10)
+            return {}
+
+    b = Broker(Slow(), Policy(mode="auto")).start()
+    close = b.server.shutdown_request
+    b.server.handle_error = lambda *a: errors.append(a)
+    b.server.shutdown_request = lambda request: (close(request), done.set())
+    try:
+        with socket.create_connection(b.server.server_address[:2], timeout=10) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # reset at close
+            s.sendall(f"GET /wallet HTTP/1.0\r\nAuthorization: Bearer {b.token}\r\n\r\n".encode())
+            assert asked.wait(10)
+        gone.set()
+        assert done.wait(10) and errors == []
+    finally:
+        b.stop()
 
 
 def test_the_client_takes_only_a_path(mock):

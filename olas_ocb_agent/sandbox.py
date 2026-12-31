@@ -278,7 +278,7 @@ def local_socket_filter(machine: str) -> bytes:
         (ret, 0, 0, _ALLOW),
         (load, 0, 0, arg0),  # socket
         (equal, 5, 4, _AF_UNIX),
-        (load, 0, 0, arg1),  # socketpair: connected for good, unlike a datagram pair, which can be pointed elsewhere
+        (load, 0, 0, arg1),  # socketpair
         (mask, 0, 0, _SOCK_TYPE_MASK),
         (equal, 1, 0, _SOCK_STREAM),
         (equal, 0, 1, _SOCK_SEQPACKET),

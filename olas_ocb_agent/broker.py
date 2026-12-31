@@ -157,7 +157,8 @@ class Broker:
                         self._send(400, {"detail": explain(str(e))})
                     except Exception as e:  # noqa: BLE001 - an answer that is cut short or isn't JSON, or a crash
                         with contextlib.suppress(OSError):  # unless the client is gone
-                            self._send(502, {"detail": broker_error(e)})
+                            # the error's name only: its text may quote the request sent to Connect
+                            self._send(502, {"detail": f"broker: could not read Connect's answer: {type(e).__name__}"})
 
             def do_POST(self):
                 with broker.counting():

@@ -112,7 +112,6 @@ assert libc.prctl(38, 1, 0, 0, 0) == 0
 assert libc.prctl(22, 2, ctypes.byref(Prog(len(f) // 8, f)), 0, 0) == 0, ctypes.get_errno()
 """
 
-# Prints whether `f` worked, or the name of its error.
 TRIED = """
 def tried(what, f):
     try:
