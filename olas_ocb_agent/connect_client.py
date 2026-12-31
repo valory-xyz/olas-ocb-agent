@@ -151,6 +151,8 @@ class ConnectClient:
             raise ConnectError(f"HTTP {e.code}: {detail}") from None
         except OSError as e:  # refused, reset, timed out: the connect server isn't reachable
             raise ConnectError(f"connect server unreachable: {e}") from None
+        except ValueError as e:  # a header that can't be sent, or an answer that isn't UTF-8: the text may quote either
+            raise ConnectError(f"the request to Connect failed: {type(e).__name__}") from None
 
     @staticmethod
     def _parse_rpc_body(headers: dict, body: str) -> dict | None:

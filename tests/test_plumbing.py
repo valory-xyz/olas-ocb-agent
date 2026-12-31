@@ -214,16 +214,18 @@ def test_a_read_answers_when_connects_answer_is_unusable(answer, why):
     assert code == 502 and b"could not read Connect's answer: " + why in body
 
 
-def test_a_failed_read_doesnt_quote_the_request():
+def test_a_failed_request_isnt_quoted():
     from olas_ocb_agent.broker import Broker
     from olas_ocb_agent.policy import Policy
 
     b = Broker(ConnectClient("http://127.0.0.1:1/mcp/", "secret\n"), Policy(mode="auto")).start()
     try:
-        code, body, _ = _get(b, "/wallet", [])
+        read = _get(b, "/wallet", [])[1].decode()
+        listed = json.dumps(_req(b.url, b.token, "POST", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
     finally:
         b.stop()
-    assert code == 502 and b"ValueError" in body and b"secret" not in body
+    for answer in (read, listed):
+        assert "the request to Connect failed: ValueError" in answer and "secret" not in answer
 
 
 def test_a_read_whose_client_is_gone_ends_quietly():
