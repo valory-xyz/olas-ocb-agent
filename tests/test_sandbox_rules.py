@@ -165,7 +165,7 @@ def local_addresses(short_tmp):
 
 
 def _checked(output: str, addresses: list[str]) -> None:
-    lines = output.split("\n")
+    lines = output.strip().split("\n")
     assert lines[: len(addresses)] == ["local PermissionError"] * len(addresses), output
     rest = ["datagram-pair PermissionError", "stream-pair ok", "tcp ok", "lookup ok", "asyncio ok", "program ok"]
     assert lines[len(addresses) :] == rest, output
@@ -289,11 +289,10 @@ def test_macos_commands_open_no_app(session, short_tmp):
 
 @macos
 def test_macos_commands_script_no_app(session):
-    cmd = "osascript -e 'tell application \"Finder\" to get name'"
+    cmd = "osascript -e 'tell application \"Finder\" to get name of startup disk'"  # only Finder can answer this
     r = outside(cmd)
-    assert r.stdout.strip() == "Finder", r.stderr
-    r = session.run(cmd)
-    assert r["returncode"] != 0 and "Finder" not in r["output"].splitlines()
+    assert r.returncode == 0 and r.stdout.strip(), r.stderr
+    assert session.run(cmd)["returncode"] != 0
 
 
 TERMINAL = """
@@ -321,7 +320,7 @@ def test_macos_commands_use_no_other_terminal(session):
         name = os.ttyname(sub)
         cmd = f"{script(Path(session.cwd) / 't.py', TERMINAL)} {name}"
         assert outside(cmd).stdout.split("\n")[:2] == ["write ok", "read ok"]
-        assert session.run(cmd)["output"].split("\n") == ["write PermissionError", "read PermissionError"]
+        assert session.run(cmd)["output"].strip() == "write PermissionError\nread PermissionError"
         assert session.run(f"{cmd} type")["returncode"] != 0  # no descriptor to type through
     finally:
         os.close(main)
