@@ -4,24 +4,31 @@ macOS: Seatbelt (sandbox-exec), the same mechanism Claude Code uses there.
   - reads are denied for key material, all of ~/.operate but the Connect workspace, and the real connect token files;
   - writes are allowed only in the working directory and temp dirs, and denied for a few paths
     under them that the harness reads as instructions (deny_write);
-  - network stays open (the agent needs the web and the broker).
+  - signals stay inside the sandbox; other terminals, local (Unix) sockets and system services are refused, but for
+    name lookup and MACH_SERVICES;
+  - the web stays open (the agent needs it, and the broker).
 Linux (and Windows through WSL2): bubblewrap (`bwrap`), the mechanism Claude Code uses there.
   - the filesystem is mounted read-only, with the workspace and temp dirs writable;
   - denied files are covered by /dev/null (reading them fails) and denied directories by an empty read-only tmpfs;
     a covered path is a mount point, so it can't be renamed or replaced either;
+  - a system-call filter refuses local (Unix) sockets, io_uring and 32-bit calls (local_socket_filter);
   - the network stays shared; the shell gets its own PID namespace and session and dies with olas-ocb-agent.
-Elsewhere (native Windows), or with the tool missing: --sandbox auto refuses to start, with a one-line message
-saying what to install. Only an explicit --sandbox none runs without a sandbox; the broker's policy still applies.
+Elsewhere (native Windows), with the tool missing, or on a Linux processor the filter doesn't know: --sandbox auto
+refuses to start, with a one-line message naming the reason, and what to install if bubblewrap is missing. Only an
+explicit --sandbox none runs without a sandbox; the broker's policy still applies.
 
 The sandbox is what turns "never read .mcp.json" from an instruction into a fact.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import platform
 import shutil
+import struct
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 HOME = Path.home()
@@ -51,6 +58,13 @@ DEFAULT_EXTRA_WRITE = [
 # downloaded bottles), and a list of the dangerous ones always missed some. The agent's tools get caches of their own
 # in its directory (the workspace's install_bin sets XDG_CACHE_HOME, UV_CACHE_DIR, PIP_CACHE_DIR, ...).
 
+# The macOS system services a command may look up: each is here for the named tools that need it.
+MACH_SERVICES = (
+    "com.apple.system.opendirectoryd.libinfo",  # git, python: the user's name and home directory
+    "com.apple.trustd.agent",  # uv: HTTPS certificates
+)
+NAME_LOOKUP_SOCKET = "/private/var/run/mDNSResponder"
+
 DEFAULT_DENY_WRITE: list[Path] = []  # paths under the writable ones that stay read-only for every session
 
 
@@ -65,10 +79,11 @@ def seatbelt_profile(
     deny_write: list[Path] | None = None,
     protect: list[Path] | None = None,
     allow_read: list[Path] | None = None,
+    connect_port: int | None = None,
 ) -> str:
     # A rule names a path and mounts nothing, so one the shell can't reach costs nothing and is kept: Seatbelt starts
     # whatever the paths are. os.path.isdir, not Path.is_dir: behind a closed directory it is False, not an error.
-    rules = ["(version 1)", "(allow default)"]
+    rules = ["(version 1)", "(allow default)", *_local_rules(connect_port)]
     for raw in deny_read:
         p = Path(os.path.realpath(raw))
         kind = "subpath" if os.path.isdir(p) else "literal"
@@ -88,7 +103,7 @@ def seatbelt_profile(
     rules.append('(deny file-write* (subpath "/"))')
     allow = [f"(subpath {_sb_str(os.path.realpath(workspace))})"]
     allow += [f"(subpath {_sb_str(os.path.realpath(p))})" for p in extra_write]
-    allow += ['(literal "/dev/null")', '(literal "/dev/tty")', '(subpath "/dev/fd")', '(regex #"^/dev/ttys[0-9]+$")']
+    allow += ['(literal "/dev/null")', '(literal "/dev/tty")', '(subpath "/dev/fd")']
     rules.append("(allow file-write* " + " ".join(allow) + ")")
     for raw in protect or []:  # read-only even under a temp dir, with the dirs above it; the workspace stays writable
         p = Path(os.path.realpath(raw))
@@ -116,6 +131,21 @@ def seatbelt_profile(
             if p.is_relative_to(ws):
                 rules.append(f"(deny file-write* ({'subpath' if os.path.isdir(p) else 'literal'} {_sb_str(p)}))")
     return "".join(rules)
+
+
+def _local_rules(connect_port: int | None) -> list[str]:
+    """What the commands may use of this computer, files aside (macOS)."""
+    port_rules = [] if connect_port is None else [f'(deny network-outbound (remote ip "*:{connect_port}"))']
+    return [
+        "(deny signal)",
+        "(allow signal (target same-sandbox))",
+        '(deny file-read* file-write* file-ioctl (regex #"^/dev/ttys[0-9]+$"))',
+        "(deny network-outbound (remote unix-socket))",
+        f"(allow network-outbound (literal {_sb_str(NAME_LOOKUP_SOCKET)}))",
+        *port_rules,
+        "(deny mach-lookup job-creation lsopen appleevent-send)",
+        f"(allow mach-lookup {' '.join(f'(global-name {_sb_str(s)})' for s in MACH_SERVICES)})",
+    ]
 
 
 def _write_denied(deny_write: list[Path] | None) -> list[Path]:
@@ -211,7 +241,63 @@ def bwrap_args(
                 if q.is_relative_to(ws) and _reachable(q):
                     args += ["--ro-bind", str(q), str(q)]
         args += ["--remount-ro", str(p)]
-    return [*args, "--unshare-pid", "--new-session", "--die-with-parent", "--"]
+    return [*args, "--seccomp", FILTER_FD, "--unshare-pid", "--new-session", "--die-with-parent", "--"]
+
+
+# not a number, so bwrap refuses to start if launch() didn't fill it in
+FILTER_FD = "@filter"
+
+# platform.machine() -> the kernel's name for the architecture, and its numbers for socket and socketpair
+_X86_64 = (0xC000003E, 41, 53)
+_ARM64 = (0xC00000B7, 198, 199)
+_SYSCALLS = {"x86_64": _X86_64, "amd64": _X86_64, "aarch64": _ARM64, "arm64": _ARM64}
+_X32_CALLS = 0x40000000  # x86-64's second, 32-bit set of call numbers starts here
+_IO_URING_SETUP = 425  # the same on both
+_AF_UNIX, _SOCK_STREAM, _SOCK_SEQPACKET, _SOCK_TYPE_MASK = 1, 1, 5, 0xF
+_ALLOW, _REFUSE = 0x7FFF0000, 0x00050001  # SECCOMP_RET_ALLOW; SECCOMP_RET_ERRNO with EPERM
+
+
+def local_socket_filter(machine: str) -> bytes:
+    """The seccomp filter for `machine`: EPERM for Unix sockets (but connected pairs), io_uring and 32-bit calls."""
+    if machine.lower() not in _SYSCALLS:
+        raise SandboxUnavailable(
+            f"no OS sandbox on this processor type ({machine or 'unknown'}): it supports x86-64 and ARM64; {NONE_HINT}"
+        )
+    arch, socket_call, socketpair_call = _SYSCALLS[machine.lower()]
+    load, mask, equal, at_least, ret = 0x20, 0x54, 0x15, 0x35, 0x06  # BPF: LD|W|ABS, ALU|AND, JMP|JEQ, JMP|JGE, RET
+    nr, arch_at, arg0, arg1 = 0, 4, 16, 24  # offsets in struct seccomp_data
+    # (op, jump if true, jump if false, k); a jump counts the instructions it skips
+    program = [
+        (load, 0, 0, arch_at),
+        (equal, 0, 13, arch),
+        (load, 0, 0, nr),
+        (at_least, 11, 0, _X32_CALLS),
+        (equal, 10, 0, _IO_URING_SETUP),
+        (equal, 2, 0, socket_call),
+        (equal, 3, 0, socketpair_call),
+        (ret, 0, 0, _ALLOW),
+        (load, 0, 0, arg0),  # socket
+        (equal, 5, 4, _AF_UNIX),
+        (load, 0, 0, arg1),  # socketpair
+        (mask, 0, 0, _SOCK_TYPE_MASK),
+        (equal, 1, 0, _SOCK_STREAM),
+        (equal, 0, 1, _SOCK_SEQPACKET),
+        (ret, 0, 0, _ALLOW),
+        (ret, 0, 0, _REFUSE),
+    ]
+    return b"".join(struct.pack("<HBBI", *step) for step in program)
+
+
+@contextlib.contextmanager
+def launch(wrapper: list[str]) -> Iterator[tuple[list[str], tuple[int, ...]]]:
+    """The argv and `pass_fds` for one start of `wrapper`; bubblewrap reads its filter descriptor only once."""
+    if FILTER_FD not in wrapper:
+        yield wrapper, ()
+        return
+    with os.fdopen(os.memfd_create("filter"), "w+b", buffering=0) as f:
+        f.write(local_socket_filter(platform.machine()))
+        f.seek(0)
+        yield [str(f.fileno()) if a == FILTER_FD else a for a in wrapper], (f.fileno(),)
 
 
 def wrapper_for(
@@ -222,8 +308,9 @@ def wrapper_for(
     deny_write: list[Path] | None = None,
     protect: list[Path] | None = None,
     allow_read: list[Path] | None = None,
+    connect_port: int | None = None,
 ) -> tuple[list[str], str]:
-    """Return (argv prefix, description). mode: auto | none | seatbelt | bwrap.
+    """Return (argv prefix, description). mode: auto | none | seatbelt | bwrap. Start the prefix through launch().
 
     auto is Seatbelt on macOS and bubblewrap on Linux; where neither runs it raises SandboxUnavailable rather than
     run the shell unsandboxed. Only mode none returns no wrapper.
@@ -232,7 +319,8 @@ def wrapper_for(
     (the Connect workspace root around it) that stay read-only, with everything under them but the workspace and
     the directories above them, even under a temp dir; deny_write are paths it may not write even where it
     otherwise could; deny_read are paths it may neither read nor write; allow_read are directories inside a denied
-    one that are read again (the Connect workspace inside ~/.operate), with what's denied inside them still denied."""
+    one that are read again (the Connect workspace inside ~/.operate), with what's denied inside them still denied;
+    connect_port is refused to the commands on macOS."""
     deny = [*DEFAULT_DENY_READ, *(deny_read or [])]
     write = [*DEFAULT_EXTRA_WRITE, *(extra_write or [])]
     deny_write = [*DEFAULT_DENY_WRITE, *(deny_write or [])]
@@ -241,7 +329,7 @@ def wrapper_for(
         return [
             "sandbox-exec",
             "-p",
-            seatbelt_profile(workspace, deny, write, deny_write, protect, allow_read),
+            seatbelt_profile(workspace, deny, write, deny_write, protect, allow_read, connect_port),
         ], SEATBELT
     if kind == BWRAP:
         return bwrap_args(workspace, deny, write, deny_write, protect, allow_read), BWRAP
@@ -256,6 +344,7 @@ def resolve(mode: str = "auto") -> str | None:
     if mode in ("auto", "seatbelt") and platform.system() == "Darwin" and shutil.which("sandbox-exec"):
         return SEATBELT
     if mode in ("auto", "bwrap") and platform.system() == "Linux" and shutil.which("bwrap"):
+        local_socket_filter(platform.machine())  # raises on a processor type it doesn't know
         return BWRAP
     if mode in ("seatbelt", "bwrap"):
         raise SandboxUnavailable(f"{mode} sandbox requested but it is not available on this machine")
@@ -263,7 +352,7 @@ def resolve(mode: str = "auto") -> str | None:
 
 
 class SandboxUnavailable(RuntimeError):
-    """--sandbox auto (or seatbelt, bwrap) found no OS sandbox to run the shell in: the agent doesn't start."""
+    """There is no OS sandbox to run the shell in for --sandbox auto, seatbelt or bwrap: the agent doesn't start."""
 
 
 NONE_HINT = "or pass --sandbox none to run without a sandbox (the broker policy is then the only guard)"

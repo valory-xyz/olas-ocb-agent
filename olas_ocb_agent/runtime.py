@@ -21,7 +21,7 @@ from .agent import Agent, AgentConfig, Session, TimingLog, append_nofollow, coun
 from .broker import Broker
 from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
-from .connect_client import ConnectClient, ConnectError
+from .connect_client import ConnectClient, ConnectError, url_port
 from .model import ConnectModel, LitellmModel, ModelError, import_litellm, probe_connect
 from .pearl_cli import PAYLOADS_ENV
 from .policy import CALL_DEADLINE_S, Policy, read_only_from
@@ -324,6 +324,7 @@ def build(
             protect=[ws.root] if ws.connect else [],
             mode=sandbox,
             allow_read=[ws.root],
+            connect_port=url_port(url) if ws.connect else None,
         )
         shell = PersistentShell(str(ws.agent_dir), env=env, wrapper=wrapper, timeout=timeout)
         if broker is not None:

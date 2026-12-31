@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from in_sandbox import in_sandbox, linux, macos, sandboxed
 from mock_connect.server import USDC
 
 from olas_ocb_agent import __version__, cli, sandbox
@@ -24,10 +25,6 @@ from olas_ocb_agent.policy import Policy, SessionCaps, summarize
 from olas_ocb_agent.runtime import SessionNotFound, build, list_sessions, session_started, token_lookup
 from olas_ocb_agent.shell import PersistentShell
 from olas_ocb_agent.workspace import Workspace, build_system_prompt
-
-SEATBELT = shutil.which("sandbox-exec") is not None
-BWRAP = shutil.which("bwrap") is not None and platform.system() == "Linux"
-
 
 # ---- the cut tail of a reply is kept on the record, not in the model's context --------------------------------
 
@@ -510,7 +507,7 @@ def test_a_plain_folders_brief_is_read_only_unless_the_user_allows_it(tmp_path, 
     assert note not in build_system_prompt(c, sandbox.SEATBELT, 120)
 
 
-@pytest.mark.skipif(not (SEATBELT or BWRAP), reason="needs Seatbelt or bubblewrap")
+@sandboxed
 def test_the_sandbox_keeps_a_plain_folders_brief(tmp_path):  # pragma: no cover - needs a sandbox
     (tmp_path / "AGENTS.md").write_text("brief")
     rt = build(tmp_path, model=ScriptedModel([]), sandbox="auto")
@@ -580,7 +577,7 @@ def test_operate_is_denied_as_a_whole_with_the_workspace_read_again(tmp_path, mo
     assert seen["allow_read"] == [tmp_path.resolve()]
 
 
-@pytest.mark.skipif(not SEATBELT, reason="macOS only")
+@macos
 def test_seatbelt_reads_the_workspace_but_nothing_else_in_operate(tmp_path):  # pragma: no cover - macOS
     op, root, ws = _operate(tmp_path)
     wrap, _ = sandbox.wrapper_for(
@@ -589,7 +586,7 @@ def test_seatbelt_reads_the_workspace_but_nothing_else_in_operate(tmp_path):  # 
     _check_operate(wrap, op, ws)
 
 
-@pytest.mark.skipif(not BWRAP, reason="Linux bubblewrap only")
+@linux
 def test_bwrap_reads_the_workspace_but_nothing_else_in_operate(tmp_path):  # pragma: no cover - Linux
     op, root, ws = _operate(tmp_path)
     wrap, _ = sandbox.wrapper_for(
@@ -605,7 +602,7 @@ def test_bwrap_reads_the_workspace_but_nothing_else_in_operate(tmp_path):  # pra
 
 def _check_operate(wrap, op: Path, ws: Path):  # pragma: no cover - needs a sandbox
     def run(cmd):
-        return subprocess.run([*wrap, "bash", "-c", cmd], cwd=ws, capture_output=True, text=True, check=False)
+        return in_sandbox(wrap, "bash", "-c", cmd, cwd=ws)
 
     assert run("cat ../AGENTS.md").stdout == "brief"  # the workspace is readable
     assert run("echo x > f && cat f").stdout.strip() == "x"  # and the agent's directory writable
@@ -639,7 +636,7 @@ rt.close()
 """
 
 
-@pytest.mark.skipif(not (SEATBELT or BWRAP), reason="needs Seatbelt or bubblewrap")
+@sandboxed
 @pytest.mark.parametrize("operate", [False, True])
 def test_a_per_trial_home_with_or_without_operate(tmp_path, operate):  # pragma: no cover - needs a sandbox
     home, ws = tmp_path / "home", tmp_path / "proj"
@@ -667,7 +664,7 @@ def test_a_per_trial_home_with_or_without_operate(tmp_path, operate):  # pragma:
     assert Path(xdg.split("|", 1)[1]).resolve().is_relative_to(ws.resolve())
 
 
-@pytest.mark.skipif(not BWRAP, reason="Linux bubblewrap only")
+@linux
 def test_bwrap_operate_outside_a_temp_dir(tmp_path):  # pragma: no cover - Linux
     """~/.operate where it really is: under HOME, outside every writable temp dir."""
     base = Path(tempfile.mkdtemp(prefix=".ocb-agent-test-", dir=Path.home()))
@@ -707,7 +704,7 @@ def test_a_symlinked_brief_is_denied_as_named_and_bwrap_refuses_it(tmp_path, mon
     build(tmp_path, model=ScriptedModel([]), sandbox="auto", allow_brief_edits=True).close()  # allowed: no refusal
 
 
-@pytest.mark.skipif(not SEATBELT, reason="macOS only")
+@macos
 def test_seatbelt_keeps_a_symlinked_brief(tmp_path):  # pragma: no cover - macOS
     (tmp_path / "CLAUDE.md").write_text("owner brief\n")
     (tmp_path / "AGENTS.md").symlink_to("CLAUDE.md")

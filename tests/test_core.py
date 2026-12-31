@@ -1,11 +1,11 @@
 import json
 import os
-import platform
 import shutil
 import time
 from pathlib import Path
 
 import pytest
+from in_sandbox import sandboxed
 from mock_connect.server import LLM_MECH, PRED_MECH, SAFE
 
 from olas_ocb_agent.agent import Agent, AgentConfig, Session
@@ -216,13 +216,6 @@ def test_shell_timeout_restarts_in_same_cwd(tmp_path):
 
 
 # ---- broker + pearl CLI + sandbox -----------------------------------------
-sandboxed = pytest.mark.skipif(
-    not (
-        (platform.system() == "Darwin" and shutil.which("sandbox-exec"))
-        or (platform.system() == "Linux" and shutil.which("bwrap"))
-    ),
-    reason="needs Seatbelt (macOS) or bubblewrap (Linux)",
-)
 
 
 @sandboxed

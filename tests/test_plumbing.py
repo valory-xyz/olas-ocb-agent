@@ -2,6 +2,10 @@
 
 import json
 import os
+import socket
+import socketserver
+import struct
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -130,6 +134,140 @@ def _idle(b, within: float = 5.0) -> bool:
     while b.busy() and time.monotonic() < end:
         time.sleep(0.005)
     return not b.busy()
+
+
+def _get(broker, target: str) -> tuple[int, bytes]:
+    """GET `target` as it is written, without a client that tidies it: the status and the whole answer."""
+    host, port = broker.server.server_address[:2]
+    with socket.create_connection((host, port), timeout=10) as s:
+        s.sendall(f"GET {target} HTTP/1.0\r\nAuthorization: Bearer {broker.token}\r\n\r\n".encode())
+        answer = b"".join(iter(lambda: s.recv(65536), b""))
+    return int(answer.split()[1]), answer
+
+
+@pytest.fixture
+def reads(connect_ws, mock):
+    """GET a target from a real broker: the status, the answer, and the URL of every request its client then made."""
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    client, seen = rt.broker.upstream, []
+    http = client._http
+    client._http = lambda url, *a, **k: (seen.append(url), http(url, *a, **k))[1]
+
+    def read(target):
+        seen.clear()
+        return *_get(rt.broker, target), list(seen)
+
+    yield read
+    rt.close()
+
+
+def test_a_read_goes_to_connect_with_its_query(reads, mock):
+    code, body, seen = reads("/wallet?chain=gnosis")
+    assert code == 200 and b"chains" in body
+    assert seen == [f"{mock.url.removesuffix('/mcp/')}/wallet?chain=gnosis"]
+
+
+@pytest.mark.parametrize("form", ["http://{}/wallet", "x://{}/wallet", "@{}/wallet", ".{}/wallet", "wallet", "*"])
+def test_a_read_target_starts_with_a_slash(reads, form):
+    with socketserver.TCPServer(("127.0.0.1", 0), socketserver.BaseRequestHandler) as other:
+        other.socket.setblocking(False)
+        code, body, seen = reads(form.format(f"127.0.0.1:{other.server_address[1]}"))
+        assert code == 400 and b"must start with /" in body and seen == []
+        with pytest.raises(BlockingIOError):  # and nobody connected to the other server
+            other.socket.accept()
+
+
+@pytest.mark.parametrize("target", ["/wallet/", "//example.invalid/wallet", "/%77allet", "/wallet#x", "/wallet;x"])
+def test_a_read_is_refused_or_goes_to_connect(reads, mock, target):
+    code, _, seen = reads(target)
+    assert code in (200, 404) and set(seen) <= {f"{mock.url.removesuffix('/mcp/')}/wallet"}
+
+
+@pytest.mark.parametrize("target", ["/wallet?chain=gnosís", "/wallet?chain=\x01", "/wallet?chain=\x7f", "/wállet"])
+def test_a_read_target_is_percent_encoded(reads, target):
+    code, body, seen = reads(target)
+    assert code == 400 and b"must be percent-encoded" in body and seen == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        (b"HTTP/1.0 200 OK\r\nContent-Length: 99\r\n\r\n{}", b"IncompleteRead"),
+        (b"HTTP/1.0 200 OK\r\n\r\n<html>", b"JSONDecodeError"),
+        (b"HTTP/1.0 200 OK\r\n\r\n\xff\xfe", b"UnicodeDecodeError"),
+        (b"nonsense\r\n\r\n", b"BadStatusLine"),
+    ],
+)
+def test_a_read_answers_when_connects_answer_is_unusable(answer, why):
+    from olas_ocb_agent.broker import Broker
+    from olas_ocb_agent.policy import Policy
+
+    class Unusable(socketserver.StreamRequestHandler):
+        def handle(self):
+            while self.rfile.readline().strip():
+                pass
+            self.wfile.write(answer)
+
+    with socketserver.TCPServer(("127.0.0.1", 0), Unusable) as connect:
+        threading.Thread(target=connect.handle_request, daemon=True).start()
+        client = ConnectClient(f"http://127.0.0.1:{connect.server_address[1]}/mcp/", "t")
+        b = Broker(client, Policy(mode="auto")).start()
+        try:
+            code, body = _get(b, "/wallet")
+        finally:
+            b.stop()
+    assert code == 502 and body.endswith(b"could not read Connect's answer: " + why + b'"}')
+
+
+def test_a_failed_request_isnt_quoted():
+    from olas_ocb_agent.broker import Broker
+    from olas_ocb_agent.policy import Policy
+
+    b = Broker(ConnectClient("http://127.0.0.1:1/mcp/", "secret\n"), Policy(mode="auto")).start()
+    try:
+        read = _get(b, "/wallet")[1].decode()
+        listed = json.dumps(_req(b.url, b.token, "POST", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+    finally:
+        b.stop()
+    for answer in (read, listed):
+        assert "the request to Connect failed: ValueError" in answer and "secret" not in answer
+
+
+@pytest.mark.parametrize("refusal", [None, ConnectError("HTTP 403: no")])
+def test_a_read_whose_client_is_gone_ends_quietly(refusal):
+    from olas_ocb_agent.broker import Broker
+    from olas_ocb_agent.policy import Policy
+
+    asked, gone, done, errors = threading.Event(), threading.Event(), threading.Event(), []
+
+    class Slow(_Up):
+        def rest(self, method, path, body=None):
+            asked.set()
+            gone.wait(10)
+            if refusal:
+                raise refusal
+            return {}
+
+    b = Broker(Slow(), Policy(mode="auto")).start()
+    close = b.server.shutdown_request
+    b.server.handle_error = lambda *a: errors.append(a)
+    b.server.shutdown_request = lambda request: (close(request), done.set())
+    try:
+        with socket.create_connection(b.server.server_address[:2], timeout=10) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # reset at close
+            s.sendall(f"GET /wallet HTTP/1.0\r\nAuthorization: Bearer {b.token}\r\n\r\n".encode())
+            assert asked.wait(10)
+        gone.set()
+        assert done.wait(10) and errors == []
+    finally:
+        b.stop()
+
+
+def test_the_client_takes_only_a_path(mock):
+    client = ConnectClient(mock.url, mock.token)
+    client._http = lambda *a, **k: pytest.fail("sent")
+    with pytest.raises(ConnectError, match="must start with /"):
+        client.rest("GET", "@example.invalid/wallet")
 
 
 def test_broker_routes(connect_ws, mock):

@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import __version__
 
@@ -97,6 +98,12 @@ def expired(expires_at: float | None, now: float) -> str | None:
     return f"rule 'token-expired': the session token expired at {until} (not sent to Connect)"
 
 
+def url_port(url: str) -> int:
+    """The port of Connect's URL, or its scheme's own."""
+    parts = urlsplit(url)
+    return parts.port or (443 if parts.scheme == "https" else 80)
+
+
 class ConnectClient:
     clock = staticmethod(time.time)  # tests replace it
 
@@ -144,6 +151,10 @@ class ConnectClient:
             raise ConnectError(f"HTTP {e.code}: {detail}") from None
         except OSError as e:  # refused, reset, timed out: the connect server isn't reachable
             raise ConnectError(f"connect server unreachable: {e}") from None
+        except UnicodeDecodeError:  # Connect answered: not a failed request
+            raise
+        except ValueError as e:  # a header that can't be sent: the text may quote it
+            raise ConnectError(f"the request to Connect failed: {type(e).__name__}") from None
 
     @staticmethod
     def _parse_rpc_body(headers: dict, body: str) -> dict | None:
@@ -221,6 +232,8 @@ class ConnectClient:
 
     # ---- REST (signer_client.py routes) ----------------------------------
     def rest(self, method: str, path: str, payload: dict | None = None) -> dict:
+        if not path.startswith("/"):
+            raise ConnectError(f"not sent to Connect: the path {path!r} must start with /")
         _, _, body = self._http(self.base_url + path, payload, method=method)
         return json.loads(body) if body.strip() else {}
 

@@ -70,7 +70,7 @@ quint run quint/ocb_agent.qnt --main=save_after_command --invariant=inv1_caps --
 **Abstractions:** cents, caps scaled down (native 10, mech 40, 4 value calls, model budget 12) so random runs reach
 them; two mechs (one native, one stablecoin at 10 cents per base unit); integer ticks.
 
-**Not modelled:** the sandbox (tested in `tests/test_units.py`), ERC-20 amounts (not capped by the broker; an intent
+**Not modelled:** the sandbox (tested in `tests/`), ERC-20 amounts (not capped by the broker; an intent
 check in Connect would close that), Connect's `auto_deposit` top-ups (not counted by the broker; caps on scoped
 Connect tokens would), stablecoin symbol spoofing, other processes on the same safe.
 
