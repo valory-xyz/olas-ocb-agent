@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
+from in_sandbox import any_linux, linux, macos, sandboxed
 
 from olas_ocb_agent import sandbox
 from olas_ocb_agent.connect_client import url_port
@@ -25,13 +26,7 @@ from olas_ocb_agent.model import ScriptedModel
 from olas_ocb_agent.runtime import build
 from olas_ocb_agent.shell import PersistentShell
 
-SEATBELT = platform.system() == "Darwin" and shutil.which("sandbox-exec")
-BWRAP = platform.system() == "Linux" and shutil.which("bwrap")
-macos = pytest.mark.skipif(not SEATBELT, reason="macOS only")
-linux = pytest.mark.skipif(not BWRAP, reason="Linux bubblewrap only")
-sandboxed = pytest.mark.skipif(not (SEATBELT or BWRAP), reason="needs Seatbelt or bubblewrap")
-
-EPERM = 0x00050001
+REFUSE = 0x00050001
 ALLOW = 0x7FFF0000
 X86, ARM, I386, ARM32 = 0xC000003E, 0xC00000B7, 0x40000003, 0x40000028
 
@@ -72,15 +67,15 @@ def test_the_filter_for_each_processor_type(machine, arch, socket_call, pair_cal
     f = sandbox.local_socket_filter(machine)
     assert verdict(f, arch, socket_call, socket.AF_INET, 1) == ALLOW
     assert verdict(f, arch, socket_call, 10, 2) == ALLOW  # AF_INET6
-    assert verdict(f, arch, socket_call, 1, 1) == EPERM
-    assert verdict(f, arch, socket_call, 1 | 7 << 32, 1) == EPERM  # the kernel reads the low half
-    for kind, answer in ((1, ALLOW), (5, ALLOW), (2, EPERM), (3, EPERM)):  # stream, seqpacket; datagram, raw
+    assert verdict(f, arch, socket_call, 1, 1) == REFUSE
+    assert verdict(f, arch, socket_call, 1 | 7 << 32, 1) == REFUSE  # the kernel reads the low half
+    for kind, answer in ((1, ALLOW), (5, ALLOW), (2, REFUSE), (3, REFUSE)):  # stream, seqpacket; datagram, raw
         assert verdict(f, arch, pair_call, 1, kind) == answer
         assert verdict(f, arch, pair_call, 1, kind | 0o2004000) == answer  # with SOCK_CLOEXEC and SOCK_NONBLOCK
-    assert verdict(f, arch, 425, 8) == EPERM  # io_uring_setup
+    assert verdict(f, arch, 425, 8) == REFUSE  # io_uring_setup
     assert verdict(f, arch, 0) == verdict(f, arch, 59) == verdict(f, arch, 221) == ALLOW  # read; execve on each
-    assert verdict(f, other_arch, 0) == EPERM
-    assert verdict(f, X86, 0x40000000 | 41, 2, 1) == EPERM  # x32
+    assert verdict(f, other_arch, 0) == REFUSE
+    assert verdict(f, X86, 0x40000000 | 41, 2, 1) == REFUSE  # x32
 
 
 def test_an_unknown_processor_type_stops_the_start(tmp_path, monkeypatch):
@@ -93,7 +88,7 @@ def test_an_unknown_processor_type_stops_the_start(tmp_path, monkeypatch):
         assert "\n" not in str(e.value) and "--sandbox none" in str(e.value)
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux only")
+@any_linux
 def test_every_start_gets_a_filter_of_its_own():
     wrapper = sandbox.bwrap_args(Path("/x"), [], [])
     want = sandbox.local_socket_filter(platform.machine())
@@ -173,7 +168,7 @@ def _checked(output: str, addresses: list[str]) -> None:
     assert lines[len(addresses) :] == rest, output
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux only")
+@any_linux
 def test_the_kernel_applies_the_filter(local_addresses):
     f = sandbox.local_socket_filter(platform.machine()).hex()
 
@@ -205,6 +200,24 @@ def script(path: Path, text: str) -> str:
     return f"{shlex.quote(sys.executable)} {shlex.quote(str(path))}"
 
 
+def outside(cmd: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False, timeout=60)
+
+
+def failure(session, cmd: str, control_dir: str = ".") -> str:
+    """What failed if `cmd` doesn't work both outside the sandbox (the control) and in it, else "". Tried twice: a
+    dropped connection says nothing about the sandbox."""
+    error = ""
+    for _ in range(2):
+        if (o := outside(f"cd {control_dir} && {cmd}")).returncode != 0:
+            error = f"outside: {cmd}: {o.stderr}"
+        elif (r := session.run(cmd))["returncode"] != 0:
+            error = f"{cmd}: {r['output']}"
+        else:
+            return ""
+    return error
+
+
 @linux
 def test_linux_commands_have_no_local_sockets(session, local_addresses):
     cmd = f"{script(Path(session.cwd) / 'sockets.py', SOCKETS)} - {shlex.join(local_addresses)}"
@@ -216,10 +229,10 @@ def test_linux_commands_have_no_local_sockets(session, local_addresses):
 @sandboxed
 def test_the_web_stays_open(session):
     cmd = f"{shlex.quote(sys.executable)} -c \"import socket; socket.create_connection(('github.com', 443), 10)\""
-    if subprocess.run(["bash", "-c", cmd], capture_output=True, check=False).returncode != 0:
+    error = failure(session, cmd)
+    if error and outside(cmd).returncode != 0:
         pytest.skip("offline")
-    r = session.run(cmd)
-    assert r["returncode"] == 0, r["output"]
+    assert not error, error
 
 
 @sandboxed
@@ -230,10 +243,6 @@ def test_signals_stay_in_the_sandbox(session):
 
 
 # ---- macOS -------------------------------------------------------------------------------------------------------
-
-
-def outside(cmd: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False, timeout=60)
 
 
 def appears(path: Path, within: float) -> bool:
@@ -308,25 +317,37 @@ def tried(what, f):
 name = sys.argv[1]
 tried("write", lambda: os.write(os.open(name, os.O_WRONLY | os.O_NOCTTY), b"x"))
 tried("read", lambda: os.open(name, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK))
-if len(sys.argv) > 2:
-    os.setsid()
+def type_into_it():
     fd = os.open(name, os.O_RDWR)
-    tried("type", lambda: fcntl.ioctl(fd, termios.TIOCSTI, b"y"))
+    fcntl.ioctl(fd, termios.TIOCSCTTY, 0)  # typing needs it to be this session's own terminal
+    fcntl.ioctl(fd, termios.TIOCSTI, b"y")
+os.setsid()
+tried("type", type_into_it)
 """
 
 
 @macos
 def test_macos_commands_use_no_other_terminal(session):
-    main, sub = os.openpty()
-    try:
-        name = os.ttyname(sub)
-        cmd = f"{script(Path(session.cwd) / 't.py', TERMINAL)} {name}"
-        assert outside(cmd).stdout.split("\n")[:2] == ["write ok", "read ok"]
-        assert session.run(cmd)["output"].strip() == "write PermissionError\nread PermissionError"
-        assert "PermissionError" in session.run(f"{cmd} type")["output"]  # no descriptor to type through
-    finally:
-        os.close(main)
-        os.close(sub)
+    cmd = script(Path(session.cwd) / "t.py", TERMINAL)
+
+    def on_a_terminal(run) -> str:  # one each: the control's is closed to others once its session ends
+        main, sub = os.openpty()
+        try:
+            return run(f"{cmd} {os.ttyname(sub)}").strip()
+        finally:
+            os.close(main)
+            os.close(sub)
+
+    assert on_a_terminal(lambda c: outside(c).stdout) == "write ok\nread ok\ntype ok"
+    refused = "write PermissionError\nread PermissionError\ntype PermissionError"
+    assert on_a_terminal(lambda c: session.run(c)["output"]) == refused
+
+
+@macos
+def test_macos_commands_look_up_no_other_service(session):
+    cmd = "echo list | scutil"  # the keys of the system configuration service, which only that service can list
+    assert "subKey" in outside(cmd).stdout
+    assert "subKey" not in session.run(cmd)["output"]
 
 
 @macos
@@ -339,20 +360,22 @@ def test_macos_tools_work(session):
         "git init -q r && git -C r -c user.name=a -c user.email=a@b.c commit -q --allow-empty -m x && whoami",
         f"{shlex.quote(sys.executable)} -c \"import urllib.request as u; u.urlopen('{url}', timeout=20).read()\"",
         f"node -e \"fetch('{url}').then(r => process.exit(r.ok ? 0 : 1))\"",
-        f"uv venv -q -p {shlex.quote(sys.executable)} v && VIRTUAL_ENV=v uv pip install -q iniconfig",
+        f"rm -rf v && uv venv -q -p {shlex.quote(sys.executable)} v && VIRTUAL_ENV=v uv pip install -q iniconfig",
         f"UV_SYSTEM_CERTS=1 uv pip install -q --target t iniconfig -p {shlex.quote(sys.executable)}",
     ]
-    failed = []
+    failed, left_out = [], []
     with tempfile.TemporaryDirectory() as d:
         for cmd in commands:
             host = next((h for h in ("pypi.org", "github.com") if h in cmd or "uv pip" in cmd), None)
-            if (o := outside(f"cd {d} && {cmd}")).returncode != 0:
-                if host and outside(f"curl -fsS -m 20 -o /dev/null https://{host}").returncode != 0:
-                    continue  # the host is down, not the tool
-                failed.append(f"outside: {cmd}: {o.stderr}")
-            elif (r := session.run(cmd))["returncode"] != 0:
-                failed.append(f"{cmd}: {r['output']}")
+            if not (error := failure(session, cmd, d)):
+                continue
+            if host and outside(f"curl -fsS -m 20 -o /dev/null https://{host}").returncode != 0:
+                left_out.append(cmd)  # the host is down, not the tool
+            else:
+                failed.append(error)
     assert not failed, "\n".join(failed)
+    if left_out:
+        pytest.skip("host down, not checked: " + "; ".join(left_out))
 
 
 class _Answers(BaseHTTPRequestHandler):
@@ -413,7 +436,15 @@ def test_the_profile_takes_the_port_of_the_workspace(connect_ws, mock, tmp_path,
     assert 'file-ioctl (regex #"^/dev/ttys[0-9]+$")' in sandbox.seatbelt_profile(tmp_path, [], [])
 
 
-@pytest.mark.skipif(platform.system() != "Linux", reason="Linux only")
+def test_the_profile_refuses_system_services_but_two(tmp_path):
+    profile = sandbox.seatbelt_profile(tmp_path, [], [])
+    names = ("com.apple.system.opendirectoryd.libinfo", "com.apple.trustd.agent")
+    allowed = " ".join(f'(global-name "{n}")' for n in names)
+    assert f"(deny mach-lookup job-creation lsopen appleevent-send)(allow mach-lookup {allowed})" in profile
+    assert profile.count("mach-lookup") == 2  # and no later rule changes it
+
+
+@any_linux
 def test_no_command_runs_when_the_filter_cant_be_set_up(tmp_path, monkeypatch):
     def refuse(name):
         raise OSError("no descriptor left")

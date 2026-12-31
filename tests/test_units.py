@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
-from in_sandbox import in_sandbox
+from in_sandbox import in_sandbox, linux, macos
 
 from olas_ocb_agent.agent import (
     LAST_STEP,
@@ -306,7 +306,7 @@ def test_bwrap_args_on_linux(tmp_path, monkeypatch):
     assert desc == "Linux bubblewrap" and wrap[0] == "bwrap"
 
 
-@pytest.mark.skipif(__import__("shutil").which("bwrap") is None, reason="Linux bubblewrap only")
+@linux
 def test_bwrap_denied_file_cant_be_read_renamed_or_written(tmp_path):  # pragma: no cover - runs on Linux
 
     secret = tmp_path / ".mcp.json"
@@ -389,7 +389,7 @@ def test_a_deny_path_behind_a_closed_directory_doesnt_break_either_sandbox(tmp_p
         closed.chmod(0o700)
 
 
-@pytest.mark.skipif(__import__("shutil").which("bwrap") is None, reason="Linux bubblewrap only")
+@linux
 def test_bwrap_starts_with_a_deny_path_behind_a_closed_directory(tmp_path):  # pragma: no cover - runs on Linux
 
     closed = tmp_path / "closed"
@@ -400,8 +400,7 @@ def test_bwrap_starts_with_a_deny_path_behind_a_closed_directory(tmp_path):  # p
     closed.chmod(0)
     try:
         wrap, _ = wrapper_for(tmp_path / "agent", deny_read=[closed / "sessions", secret], mode="bwrap")
-        cmd = ["bash", "-c", f"echo alive; cat {secret}"]
-        r = in_sandbox(wrap, *cmd)
+        r = in_sandbox(wrap, "bash", "-c", f"echo alive; cat {secret}")
         assert r.stdout.strip() == "alive", r.stderr  # started, and the reachable secret is still covered
     finally:
         closed.chmod(0o700)
@@ -508,9 +507,7 @@ def test_read_only_tools_come_from_connect():
     assert Policy().read_only == set()  # nothing passes unasked until Connect's flags are read
 
 
-@pytest.mark.skipif(
-    not wrapper_for.__module__ or __import__("shutil").which("sandbox-exec") is None, reason="macOS only"
-)
+@macos
 def test_seatbelt_denied_file_cant_be_renamed_and_read(tmp_path):
 
     secret = tmp_path / ".mcp.json"
@@ -651,7 +648,7 @@ def test_the_users_caches_are_read_only_as_a_whole_and_tools_get_their_own(tmp_p
         assert Path(env[k]).parent == tmp_path / ".ocb-agent" / "cache", k
 
 
-@pytest.mark.skipif(__import__("shutil").which("sandbox-exec") is None, reason="macOS only")
+@macos
 def test_seatbelt_denies_by_name_and_through_links(tmp_path, monkeypatch):
     """deny_write alone (no protected root): a cache or brief can't be written, by its name or through a link."""
 

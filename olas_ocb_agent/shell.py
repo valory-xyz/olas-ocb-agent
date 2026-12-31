@@ -117,7 +117,7 @@ class PersistentShell:
                     start_new_session=True,
                     pass_fds=fds,
                 )
-        except OSError as e:  # no bash, or no directory to start in: run says so, and tries again next command
+        except OSError as e:  # couldn't start: run says so, and tries again next command
             self.proc, self.start_error = None, f"{type(e).__name__}: {e}"
             return
         self._q = queue.Queue()

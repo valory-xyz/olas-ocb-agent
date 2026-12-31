@@ -177,6 +177,12 @@ def test_a_read_is_refused_or_goes_to_connect(reads, mock, target):
     assert code in (200, 404) and set(seen) <= {f"{mock.url.removesuffix('/mcp/')}/wallet"}
 
 
+@pytest.mark.parametrize("target", ["/wallet?chain=gnosís", "/wallet?chain=\x01", "/wallet?chain=\x7f", "/wállet"])
+def test_a_read_target_is_percent_encoded(reads, target):
+    code, body, seen = reads(target)
+    assert code == 400 and b"must be percent-encoded" in body and seen == []
+
+
 def test_the_client_takes_only_a_path(mock):
     client = ConnectClient(mock.url, mock.token)
     client._http = lambda *a, **k: pytest.fail("sent")

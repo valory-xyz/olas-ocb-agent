@@ -141,6 +141,8 @@ class Broker:
                     return
                 if not self.path.startswith("/"):
                     return self._send(400, {"detail": "broker: a read's target must start with /"})
+                if not (self.path.isascii() and self.path.isprintable()):
+                    return self._send(400, {"detail": "broker: a read's target must be percent-encoded"})
                 target = urlsplit(self.path)
                 path = target.path.rstrip("/")
                 if path not in REST_READ_ROUTES:

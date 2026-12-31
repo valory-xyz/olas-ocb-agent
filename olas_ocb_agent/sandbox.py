@@ -13,8 +13,9 @@ Linux (and Windows through WSL2): bubblewrap (`bwrap`), the mechanism Claude Cod
     a covered path is a mount point, so it can't be renamed or replaced either;
   - a system-call filter refuses local (Unix) sockets, io_uring and 32-bit calls (local_socket_filter);
   - the network stays shared; the shell gets its own PID namespace and session and dies with olas-ocb-agent.
-Elsewhere (native Windows), or with the tool missing: --sandbox auto refuses to start, with a one-line message
-saying what to install. Only an explicit --sandbox none runs without a sandbox; the broker's policy still applies.
+Elsewhere (native Windows), with the tool missing, or on a Linux processor the filter doesn't know: --sandbox auto
+refuses to start, with a one-line message naming the reason, and what to install if bubblewrap is missing. Only an
+explicit --sandbox none runs without a sandbox; the broker's policy still applies.
 
 The sandbox is what turns "never read .mcp.json" from an instruction into a fact.
 """

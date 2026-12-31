@@ -324,9 +324,9 @@ and the observation says so.
   - This covers local sockets, not every way to reach a service: one set up to listen on a network port is part of the
     open network.
 - **Fails closed:** with `--sandbox auto` (the default) and no sandbox available (Linux without bubblewrap or on
-  another processor type, native Windows), the agent refuses to start, with one line naming what's missing, how to install it, and that
-  `--sandbox none` runs without a sandbox. Only that explicit `--sandbox none` runs the shell unsandboxed, and then
-  the broker's policy is the only guard.
+  another processor type, native Windows), the agent refuses to start, with one line naming the reason, what to install
+  if bubblewrap is missing, and that `--sandbox none` runs without a sandbox. Only that explicit `--sandbox none` runs
+  the shell unsandboxed, and then the broker's policy is the only guard.
 
 ## The session policy (`policy.py`)
 
