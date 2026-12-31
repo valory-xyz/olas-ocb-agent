@@ -8,6 +8,8 @@ cd "$(dirname "$0")/.."
 if [ -z "$1" ]; then
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
+  trap 'exit 130' INT  # a signal alone doesn't run the EXIT trap in every sh
+  trap 'exit 143' TERM
 fi
 venv=${1:-$tmp/venv}
 uv venv --allow-existing "$venv" -p 3.12

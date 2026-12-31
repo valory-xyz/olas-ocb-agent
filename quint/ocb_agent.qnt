@@ -41,6 +41,7 @@
 //                     counted, lowering the counters
 //   SENT_ONLY         true = an approval is remembered once Connect sent the call;  false = as soon as it is given
 //   TURN_CHECK        true = a call is sent only in the turn it arrived in, while that turn runs;  false = any time
+//   NOTE_OWN          true = the kill note names the killed command's calls only;  false = an earlier command's too
 //   FORGET_ON_RESUME  true = a resumed session has no approvals;  false = they are kept
 module ocb_agent {
   const REQUIRE_PRIORITY: bool
@@ -62,6 +63,7 @@ module ocb_agent {
   const SENT_ONLY: bool
   const TURN_CHECK: bool
   const FORGET_ON_RESUME: bool
+  const NOTE_OWN: bool
 
   // ---------------------------------------------------------------- constants
   pure val MAXN = 10            // native cap, cents
@@ -130,6 +132,7 @@ module ocb_agent {
     heldTicks: int,                // ticks of the running command during which the broker held one of its calls
     killedEarly: bool,             // a command was killed below the hard cap before T_SHELL ticks of its own work
     unnoted: bool,                 // a killed command had sent a call its kill note didn't name
+    misnoted: bool,                // a kill note named a call of another command
     paidBack: bool,                // a held command went on working past T_SHELL ticks of age (witness)
     steps: int, nudges: int, turnOver: bool,
     turnNo: int,
@@ -150,7 +153,7 @@ module ocb_agent {
     m' = { nonce: 0, facNext: 0, facRows: Set(), conn: Set(), paused: false, floor: -1, failures: 0, alloc: 0,
            givenUp: Set() },
     t' = { now: 0, cmdStart: -1, cmd: 0, cmdKilled: false, epoch: 0, calls: [], lateSend: false, maxCmdAge: 0,
-           heldTicks: 0, killedEarly: false, unnoted: false, paidBack: false,
+           heldTicks: 0, killedEarly: false, unnoted: false, misnoted: false, paidBack: false,
            steps: 0, nudges: 0, turnOver: false, turnNo: 0, foreignSend: false },
   }
 
@@ -438,15 +441,18 @@ module ocb_agent {
   }
 
   // the kill note names the calls the killed command already sent (NOTE_SENT), so none of them is a bare timeout to the
-  // agent; an earlier command's calls are left out
+  // agent
   action shellDeadline = all {
     deadlineDue(t),
     all {
       val work = t.now - t.cmdStart - t.heldTicks         // the command's own ticks, holds aside
-      val sentAny = t.calls.select(c => c.state == "sent" and c.cmd == t.cmd).length() > 0
+      val sent = t.calls.select(c => c.state == "sent")
+      val noted = if (NOTE_SENT) sent.select(c => not(NOTE_OWN) or c.cmd == t.cmd) else []
+      val own = sent.select(c => c.cmd == t.cmd)
       t' = killCommand(t)
             .with("killedEarly", t.killedEarly or (t.now < hardCap(t) and work < T_SHELL))
-            .with("unnoted", t.unnoted or (sentAny and not(NOTE_SENT))),
+            .with("unnoted", t.unnoted or noted.select(c => c.cmd == t.cmd).length() < own.length())
+            .with("misnoted", t.misnoted or noted.select(c => c.cmd != t.cmd).length() > 0),
     },
     keepP, keepM,
   }
@@ -475,7 +481,7 @@ module ocb_agent {
   }
 
   action nextTurn = all {
-    t.turnOver, t.turnNo < MAX_TURNS,
+    t.turnOver, t.turnNo + 1 < MAX_TURNS,
     t' = t.with("turnOver", false).with("turnNo", t.turnNo + 1).with("steps", 0).with("nudges", 0),
     keepP, keepM,
   }
@@ -515,6 +521,8 @@ module ocb_agent {
   // the agent never sees a timeout for a call that is then sent: no call is sent after its command was reported timed
   // out, and every call the command sent before the kill is named in the kill note
   val inv6_noTimeoutThenSent = not(t.lateSend) and not(t.unnoted)
+  // and only those: an earlier command's call isn't the killed one's
+  val inv6_noteOwnCalls = not(t.misnoted)
   // a hold never shortens the command's own budget: below the hard cap, a kill comes only after T_SHELL ticks of
   // the command's own work
   val inv6_fullBudget = not(t.killedEarly)
@@ -526,7 +534,7 @@ module ocb_agent {
   val allInvariants = and {
     inv1_caps, inv2_retry, inv2_sentOnly, inv2_notResumed, inv3_model, inv4_noCollision, inv6_turn, inv6_noLateSend,
     inv6_ownTurn, inv6_cmdBounded,
-    inv6_hardCap, inv6_noTimeoutThenSent, inv6_fullBudget, inv8_flows,
+    inv6_hardCap, inv6_noTimeoutThenSent, inv6_noteOwnCalls, inv6_fullBudget, inv8_flows,
   }
 
   // ================================================================ witnesses (expected to be violated: reachable)
@@ -540,7 +548,8 @@ module ocb_agent {
   val wNeverStepLimit = not(t.turnOver and t.steps >= STEP_LIMIT)
   val wNeverSentInALaterTurn = t.calls.select(c => c.state == "sent" and c.turn > 0).length() == 0
   val wNeverPaidBack = not(t.paidBack)          // a held command works on past T_SHELL ticks of age (PAUSE)
-  val wNeverKillAfterSend = not(t.cmdKilled and t.calls.select(c => c.state == "sent" and c.epoch < t.epoch).length() > 0)
+  val wNeverKillAfterSend = not(t.cmdKilled and t.calls.select(c =>
+    c.state == "sent" and c.epoch < t.epoch and c.cmd == t.cmd).length() > 0)
 }
 
 // ==================================================================== instances
@@ -550,7 +559,8 @@ module main {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 
 // The target design, one payer: every request through Connect's allocator, no facilitator, no gate. No pause
@@ -560,7 +570,8 @@ module one_payer {
                PAID_COUNTED = true, GATE = false, ONE_PAYER = true, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = false, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 
 // ---- regressions and assumptions: each flips one switch of `main` and must violate the named invariant
@@ -571,7 +582,8 @@ module save_after_command {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // formal checking F2: a killed command's waiting calls stay and can be sent late (the earlier code) (inv6_noLateSend)
 module kill_keeps_calls {
@@ -579,7 +591,8 @@ module kill_keeps_calls {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = false,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = false, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F4: a call queued behind a slow send passed the kill check before the kill, and is sent after it
 // (inv6_noLateSend)
@@ -588,7 +601,8 @@ module kill_misses_queued {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = false, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F5: the gate's pending floor in memory only; after a crash the facilitator signs the slot Connect's pending
 // request holds (inv4_noCollision)
@@ -597,7 +611,8 @@ module floor_lost_on_crash {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = false,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // A1 (assumption): a Connect request may settle after the gate gave up on it: the facilitator pauses (inv4)
 module late_settle_after_drop {
@@ -605,7 +620,8 @@ module late_settle_after_drop {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = false, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // no gate: the facilitator and Connect sign the same nonce, and the facilitator pauses, as seen in live use (inv4)
 module no_gate {
@@ -613,7 +629,8 @@ module no_gate {
                PAID_COUNTED = true, GATE = false, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F6: the default-asset fallback under-counts a stablecoin mech (inv1)
 module default_asset {
@@ -621,7 +638,8 @@ module default_asset {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // residual assumption: Connect falls back from the named mech to one paid in another asset (inv1)
 module connect_fallback {
@@ -629,7 +647,8 @@ module connect_fallback {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // the value guard off: a value tool Connect mislabels read-only is trusted and pays uncounted (inv1)
 module no_value_guard {
@@ -637,7 +656,8 @@ module no_value_guard {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F7: a paid model call whose follow-up fails isn't counted (inv3)
 module paid_uncounted {
@@ -645,7 +665,8 @@ module paid_uncounted {
                PAID_COUNTED = false, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F8: no hold, the shell times out under a pending approval (inv6_noLateSend)
 module no_hold {
@@ -653,7 +674,8 @@ module no_hold {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = false, HOLD_CAP = true, KILL_CANCELS = false,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = false, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F9: an uncapped hold lets broker calls keep a command alive (inv6_cmdBounded)
 module hold_uncapped {
@@ -661,7 +683,8 @@ module hold_uncapped {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = false, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F10: the hold only waits, and the deadline fires as soon as the hold ends: a long approval eats the
 // command's own budget (inv6_fullBudget)
@@ -670,7 +693,8 @@ module hold_no_payback {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = false, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F11: the kill note names only a call being sent at the kill, not those the command already sent: the agent
 // sees a bare timeout for a call that went out (inv6_noTimeoutThenSent)
@@ -679,7 +703,8 @@ module note_misses_sent {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = false,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F3: a negative value or max_payment counted lowers the counters and lifts the caps (inv1)
 module negative_counted {
@@ -687,7 +712,8 @@ module negative_counted {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = false, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // an approval remembered as soon as it is given, whether or not Connect sent the call (inv2_sentOnly)
 module remember_unsent {
@@ -695,7 +721,8 @@ module remember_unsent {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = false, TURN_CHECK = true, FORGET_ON_RESUME = true).*
+               SENT_ONLY = false, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // no turn check: a call of a background command is sent in another turn, or in none (inv6_ownTurn)
 module no_turn_check {
@@ -703,7 +730,8 @@ module no_turn_check {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = false, FORGET_ON_RESUME = true).*
+               SENT_ONLY = true, TURN_CHECK = false, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // approvals kept across a crash and `--resume` (inv2_notResumed)
 module resume_keeps_approvals {
@@ -711,5 +739,15 @@ module resume_keeps_approvals {
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
                REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
-               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = false).*
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = false,
+               NOTE_OWN = true).*
+}
+// the kill note names an earlier command's calls too (inv6_noteOwnCalls)
+module note_names_others {
+  import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
+               PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
+               EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = false).*
 }

@@ -23,7 +23,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from . import __version__
-from .call_view import Surface, read_argument
+from .call_view import Surface, may_deposit, read_argument
 from .caps import cap_rule, explain
 from .connect_client import ConnectClient, ConnectError, decode_tool_result, result_text
 from .policy import (
@@ -75,8 +75,15 @@ MECH_PAID_WORDS = (
     "cannot tell whether it was paid for",
     "mech request failed: ",  # a failure after the request started, whose spend Connect doesn't know
 )
-# a deposit for the mech went out, but no request did: Connect frees the request_id, so a repeat can pay
-MECH_PREPAID_WORDS = "stays in the mech balance"
+# and for one it refused although a deposit for the mech went out: it frees the request_id, so a repeat can pay
+MECH_DEPOSIT_WORDS = ("stays in the mech balance", "Auto-deposit did not clear the 402")
+# its refusals once it may have deposited, which don't say whether it did
+MECH_LATE_REFUSALS = (
+    "rule 'mech-",
+    "mech request not sent: ",
+    "could not read the marketplace nonce: ",
+    "the mech asked for a top-up (HTTP 402), which failed: ",
+)
 TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
 
@@ -88,6 +95,13 @@ def send_unknown(text) -> bool:
 def mech_paid(tool: str, text: str) -> bool:
     """Whether Connect's error answer to a mech request says it was paid for, or may have been."""
     return tool == "mech_request" and any(w in text for w in MECH_PAID_WORDS)
+
+
+def mech_deposited(tool: str, args: dict, text: str) -> bool:
+    """Whether Connect refused a mech request after a deposit for the mech went out, or may have."""
+    if tool != "mech_request":
+        return False
+    return any(w in text for w in MECH_DEPOSIT_WORDS + (MECH_LATE_REFUSALS if may_deposit(args) else ()))
 
 
 def hash_in(text: str) -> str | None:
@@ -106,8 +120,7 @@ def ran_nothing(e: BaseException) -> bool:
 
 
 def has_intent(args) -> bool:
-    """Whether a call carries an intent, as Connect reads it: a JSON string is decoded first (one that isn't JSON
-    stays the string, which Connect then refuses as a bad intent), and only None (or no `intent`) is no intent."""
+    """Whether a call carries an intent, as Connect reads it: only None (or no `intent`) is none."""
     return isinstance(args, dict) and read_argument("safe_transaction", "intent", args.get("intent")) is not None
 
 
@@ -129,9 +142,9 @@ class Broker:
         self._lock = threading.Lock()  # one upstream MCP session; serialize calls on it
         self.epoch = 0  # bumped when the shell kills a command: its calls not yet sent are refused
         self._sending = None  # (tool, request_id, command) of the call being sent upstream, if any
-        self.value_sends = 0  # value calls sent (answered, or outcome unknown) since the start: a turn's are new ones
-        # the value calls sent upstream for the running command (tool, request_id, tx hash): named if it is killed,
-        # and whether Connect answered (False: the send raised, its outcome is unknown)
+        self.value_sends = 0  # value calls that sent or paid something, or may have, since the start
+        # the running command's (tool, request_id, tx hash, whether Connect answered without an error): named if it is
+        # killed
         self._sent: list[tuple[str, object, object, bool]] = []
         self._command = 0  # bumped when the shell starts a command: a call is listed only under the one it came in
         self.in_flight = 0  # requests being handled (approvals, upstream calls, reads); see busy()
@@ -357,7 +370,7 @@ class Broker:
                     self._sending = (name, rid, command)
             if killed:
                 return COMMAND_KILLED, None
-            res, ok, lost, prepaid, tx = None, False, False, False, None
+            res, ok, lost, deposited, tx = None, False, False, False, None
             try:
                 res = call()
                 failed = isinstance(res, dict) and res.get("isError")
@@ -366,10 +379,10 @@ class Broker:
                     tx = tx_hash_of(res)
                 elif failed and name in VALUE_TOOLS:  # Connect's own answer may say that it was sent, or paid
                     text = result_text(res)
-                    if send_unknown(text):
-                        lost, tx = True, hash_in(text)
-                    lost = lost or mech_paid(name, text)
-                    prepaid = name == "mech_request" and MECH_PREPAID_WORDS in text
+                    unknown = send_unknown(text)
+                    tx = hash_in(text) if unknown else None
+                    lost = unknown or mech_paid(name, text)
+                    deposited = mech_deposited(name, args, text)
             except BaseException as e:
                 lost = name in VALUE_TOOLS and not ran_nothing(e)  # it may have run: its outcome is unknown
                 tx = hash_in(str(e)) if lost else None
@@ -380,9 +393,9 @@ class Broker:
                 self._after_send()  # a test's hook: between the answer and the bookkeeping below
                 with self._count_lock:  # one step: the call is never in neither place for a kill to miss
                     self._sending = None
-                    # sent (answered, or its outcome unknown): named in the kill note, even if the kill came while it
-                    # was sent; only in its own command's list, not in one started since it arrived
-                    went_out = ok or lost or prepaid
+                    # named in the kill note, even if the kill came while it was sent; only in its own command's list,
+                    # not in one started since it arrived
+                    went_out = ok or lost or deposited
                     self.value_sends += went_out
                     if went_out and self._command == command:
                         self._sent.append((name, rid, tx, ok))
@@ -423,8 +436,9 @@ class Broker:
         if lost := [c for c in sent if not c[3]]:
             notes.append(
                 "broker: the killed command sent these calls to Connect, but their outcome is unknown (no answer, an "
-                "internal or server error, or Connect said that the transaction or the mech's payment went out, or may "
-                f"have), so they may have run: {listed(lost)}. Check their outcomes before doing any of them again"
+                "internal or server error, or Connect said that the transaction, or a payment or deposit for the mech, "
+                f"went out or may have), so they may have moved funds: {listed(lost)}. Check their outcomes before "
+                "doing any of them again"
             )
         if sending is not None:
             name, rid, _ = sending

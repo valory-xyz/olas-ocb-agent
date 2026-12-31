@@ -24,5 +24,5 @@ for pair in save_after_command:inv1_caps kill_keeps_calls:inv6_noLateSend kill_m
             no_gate:inv4_noCollision default_asset:inv1_caps connect_fallback:inv1_caps no_value_guard:inv1_caps \
             paid_uncounted:inv3_model no_hold:inv6_noLateSend hold_uncapped:inv6_cmdBounded \
             hold_no_payback:inv6_fullBudget note_misses_sent:inv6_noTimeoutThenSent \
-            negative_counted:inv1_caps remember_unsent:inv2_sentOnly resume_keeps_approvals:inv2_notResumed no_turn_check:inv6_ownTurn; do expect "${pair%%:*}" "${pair##*:}" violation; done
+            negative_counted:inv1_caps remember_unsent:inv2_sentOnly resume_keeps_approvals:inv2_notResumed note_names_others:inv6_noteOwnCalls no_turn_check:inv6_ownTurn; do expect "${pair%%:*}" "${pair##*:}" violation; done
 exit $fail

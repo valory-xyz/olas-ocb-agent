@@ -73,8 +73,8 @@ UNANSWERED = {
 }
 
 UNDECIDED = "undecided-call"  # the policy's own rule: reading the call or asking about it failed
-BY_USER = "user"  # `Decision.by` for the user's yes
-BY_READ_ONLY = "read-only"  # and for a tool that only reads
+BY_USER = "user"  # `Decision.by`, as is the next
+BY_READ_ONLY = "read-only"
 
 Closed = Callable[[], "str | None"]  # None while the question may stay open, else the refusal's rule
 Approver = Callable[[str, Closed], "bool | str"]
@@ -217,7 +217,9 @@ class Policy:
             rid = args.get("request_id") if isinstance(args, dict) else None
             call = f"{clean_cut(tool)} (request_id {clean_cut(rid) or 'none'})"
             outcome = "allowed" if d.allowed else "refused"
-            SCREEN.warn(f"the session log is missing that {call} was {outcome} ({type(e).__name__})")
+            why = type(e).__name__  # and the system's words, but not the path; any other text may quote the call
+            why += f": {e.strerror}" if isinstance(e, OSError) and e.strerror else ""
+            SCREEN.warn(f"the session log is missing that {call} was {outcome} ({why})")
 
     def event(self, tool: str, args: dict, surface: Surface, d: Decision, wait_s: float) -> dict:
         """The session log's record of a decision: the tool, its request_id, a one-line summary in base units, the

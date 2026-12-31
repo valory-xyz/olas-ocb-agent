@@ -1018,5 +1018,11 @@ def test_an_rpcs_refusal_is_told_from_a_missing_answer(monkeypatch, capsys):
     err = said({"error": {"code": -32005, "message": "slow down, http://rpc/key"}})
     assert "(RpcError -32005)" in err and "slow down" not in err and "rpc/key" not in err
     assert "(RpcError)" in said({"error": {"code": "http://rpc/key"}})
+    monkeypatch.setattr(
+        token_names.urllib.request,
+        "urlopen",
+        lambda req, timeout: _Response(b'{"result": "0x6", "error": null}'),
+    )
+    assert names(rpc="http://rpc", wait=10)("gnosis", A).decimals == 6 and "RpcError" not in capsys.readouterr().err
     err = said(urllib.error.HTTPError("http://rpc/key", 429, "slow down", {}, None))
     assert "(HTTPError 429)" in err and "slow down" not in err and "rpc/key" not in err

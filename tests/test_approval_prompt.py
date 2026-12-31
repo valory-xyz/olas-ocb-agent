@@ -33,6 +33,7 @@ from olas_ocb_agent.policy import (
     Policy,
 )
 from olas_ocb_agent.runtime import TERMS_TIMEOUT_S, build
+from olas_ocb_agent.screen import Screen
 from olas_ocb_agent.token_names import Warnings
 
 TX = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "request_id": "r1"}
@@ -626,6 +627,8 @@ MECH = {"chain": "gnosis", "priority_mech": LLM_MECH, "tool": "t", "prompt": "p"
         ("request 'm1' failed (reset), so this server cannot tell whether it was paid for.", True, True),
         ("mech request failed: an error Connect doesn't repeat", True, True),
         ("only 3.0s left; nothing was sent; its prepaid 5 stays in the mech balance", False, True),
+        ("rule 'mech-request-rejected': Auto-deposit did not clear the 402: deposited to 0x1", False, True),
+        ("rule 'mech-request-rejected': the mech refused it", False, True),
         ("mech request 'm1' is already in flight; retry shortly", False, False),
     ],
 )
@@ -640,6 +643,13 @@ def test_a_mech_request_that_may_have_been_paid_is_remembered(asked_ws, monkeypa
     assert ("mech_request (request_id m1)" in note and "outcome is unknown" in note) if counted else note == ""
     _call_twice(asked_ws, monkeypatch, answer, "safe_transaction", TX)  # these words are a mech request's only
     assert rt.broker.command_killed() == ""
+
+
+def test_a_refusal_without_a_deposit_moved_nothing(asked_ws, monkeypatch):
+    answer = {"isError": True, "content": [{"type": "text", "text": "rule 'mech-request-rejected': no"}]}
+    before = asked_ws[0].broker.value_sends
+    _call_twice(asked_ws, monkeypatch, answer, "mech_request", MECH | {"auto_deposit": False})
+    assert asked_ws[0].broker.value_sends == before
 
 
 def _call_twice(asked_ws, monkeypatch, answer, tool, args):
@@ -746,14 +756,23 @@ def test_an_unsent_script_call_is_logged_as_it_was_asked_about(asked_ws):
 
 def test_a_decision_missing_from_the_session_log_is_said(monkeypatch, capsys):
     def full(event):
-        raise OSError("no space left on device: /home/someone")
+        raise OSError(28, "No space left on device", "/home/someone")
 
     p = Policy(approver=yes([]), on_decision=full)
     assert decide(p, "safe_transaction", TX).allowed
     p.unsent("safe_transaction", TX, "mcp", "why", TURN_ENDED)
     allowed, refused = capsys.readouterr().err.splitlines()
-    assert "the session log is missing that safe_transaction (request_id r1) was allowed (OSError)" in allowed
-    assert "the session log is missing that safe_transaction (request_id r1) was refused (OSError)" in refused
+    assert (
+        "the session log is missing that safe_transaction (request_id r1) was allowed (OSError: No space left on device)"
+        in allowed
+    )
+    assert (
+        "the session log is missing that safe_transaction (request_id r1) was refused (OSError: No space left on device)"
+        in refused
+    )
+    odd = Policy(mode="deny", on_decision=lambda event: raise_(ValueError("quotes the call")))
+    decide(odd, "safe_transaction", TX)
+    assert capsys.readouterr().err.endswith("was refused (ValueError)\n")
     decide(Policy(mode="deny", on_decision=full), "x\n\x1b[2Jy", [1])  # not an object
     assert "is missing that x [2Jy (request_id none) was refused" in capsys.readouterr().err
     for error in (OSError("full too"), ValueError("I/O operation on closed file")):
@@ -871,3 +890,17 @@ def test_the_blocked_note_is_one_clean_line(asked_ws, capsys):
     capsys.readouterr()
     rt.broker.refused("x\n[ok]\x1b[2J", {}, "a\nrule")
     assert capsys.readouterr().err.count("\n") == 1
+    rt.policy.log.append({"allowed": False, "rule": "unknown tool 'x\n[ok]\x1b[2J'"})
+    last = cli.cost_report(rt).splitlines()[-1]
+    assert last == "blocked calls: 1 (last: unknown tool 'x [ok] [2J')"
+
+
+def test_what_is_printed_shows_at_once():
+    """Also what waited for a question: a reply is streamed, not shown line by line."""
+    done, screen = [], Screen()
+    stream = SimpleNamespace(write=done.append, flush=lambda: done.append("flush"))
+    screen.write("a", stream)
+    with screen.question():
+        screen.write("b", stream)
+        assert done == ["a", "flush"]
+    assert done == ["a", "flush", "b", "flush"]

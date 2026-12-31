@@ -401,6 +401,16 @@ def test_windows_reads_with_a_thread(monkeypatch):
     assert cli._read_line("> ", 1, lambda: None) == "y\n"
 
 
+def test_the_starts_errors_are_printed_clean(tmp_path, monkeypatch, capsys):
+    def fails(*a, **k):
+        raise ValueError("a file\x1b[2J can't be read")
+
+    monkeypatch.setattr(cli, "build", fails)
+    args = ["--dir", str(tmp_path), "-p", "hi", "--output"]
+    assert cli.main([*args, "text"]) == 2 and "a file [2J can't be read" in capsys.readouterr().err
+    assert cli.main([*args, "json"]) == 1 and "a file [2J can't be read" in capsys.readouterr().err
+
+
 def test_an_unexpected_error_in_the_repl_is_one_line(tmp_path, monkeypatch, capsys):
     """The REPL reports it and goes on; a text-mode -p turn raises as in 0.3.10, and --output json reports it."""
 

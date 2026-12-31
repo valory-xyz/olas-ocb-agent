@@ -247,7 +247,7 @@ def cost_report(rt) -> str:
     if rt.broker is not None:
         lines.append(caps_line(rt))
     blocked = [e for e in p.log if not e["allowed"]] + (rt.broker.connect_refusals if rt.broker else [])
-    lines.append(f"blocked calls: {len(blocked)}" + (f" (last: {blocked[-1]['rule']})" if blocked else ""))
+    lines.append(f"blocked calls: {len(blocked)}" + (f" (last: {clean(blocked[-1]['rule'])})" if blocked else ""))
     return "\n".join(lines)
 
 
@@ -558,8 +558,8 @@ def turn_report(
     """What --output json prints after a -p turn. Counts, tokens and cost are session totals (restored across
     --resume); `steps` is this turn's model calls. error: None, 'model' (a model budget or cap), 'provider',
     'harness', 'timeout' (--turn-seconds) or 'terminated' (SIGTERM). may_have_paid: the turn may have paid or moved
-    funds beyond its answered model calls: it sent a value call (answered, or its outcome unknown), or its failed
-    model call may have been paid (false: neither)."""
+    funds beyond its answered model calls: a value call sent or paid something, or may have, or its failed model
+    call may have been paid (false: neither)."""
     moved = rt.broker is not None and rt.broker.value_sends > rec.value_sends
     a = rt.agent
     last = a.messages[-1] if a.messages else {}
@@ -955,10 +955,10 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
             if not isinstance(e, (ValueError, RuntimeError, OSError)):
                 raise
             # a mistyped model, price, session or sandbox: one line, not a traceback
-            print(f"ocb-agent: error: {e}", file=sys.stderr)
+            print(f"ocb-agent: error: {printable(str(e))}", file=sys.stderr)
             return 2, None
         detail = error_detail(e)
-        print(f"[error] {detail}", file=sys.stderr)
+        print(f"[error] {printable(detail)}", file=sys.stderr)
         return 1, {"reply": f"[error] {detail}", "session_id": a.resume, "done": False, "error": "harness"} | {
             "error_detail": detail,
             "may_have_paid": False,  # the session never started: nothing was sent

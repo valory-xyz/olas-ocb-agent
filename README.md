@@ -301,8 +301,8 @@ ocb-agent --dir <workspace> --model 'litellm:openrouter/<model>?provider=<provid
     a bad `--resume`),
     `"timeout"` (`--turn-seconds`) or `"terminated"` (SIGTERM). Any error exits non-zero.
     `may_have_paid` (on every report) is true when this turn may have paid or moved funds, beyond its answered
-    model calls: it sent a value call (answered, or its outcome unknown), or its failed model call may
-    have been paid, which the model counted at its price or as unknown (a `litellm:` stream that broke after its
+    model calls: a value call sent or paid something, or may have (a mech request refused after a possible deposit
+    included), or its failed model call may have been paid, which the model counted at its price or as unknown (a `litellm:` stream that broke after its
     first chunk counts as unknown; so does a timeout or SIGTERM, which may leave a call in flight). It is false
     when neither happened. A wrapper may retry a `"provider"` error only when `may_have_paid` is false.
   - session totals, restored across `--resume`: `model_calls`, `prompt_tokens`, `completion_tokens`, `cached_tokens`

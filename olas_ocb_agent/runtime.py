@@ -18,7 +18,7 @@ from pathlib import Path, PurePath
 from . import __version__
 from .agent import Agent, AgentConfig, Session, TimingLog, append_nofollow, count_turns
 from .broker import Broker
-from .call_view import MechTerms, is_address
+from .call_view import MechTerms, clean_cut, is_address
 from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, NATIVE, OLAS_EVM_CHAINS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
@@ -27,6 +27,7 @@ from .pearl_cli import PAYLOADS_ENV
 from .policy import CALL_DEADLINE_S, Policy, arguments_from, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
+from .screen import SCREEN
 from .shell import PersistentShell
 from .token_names import READ_ERRORS, SYMBOL, TokenNames, Warnings, eth_call, read_decimals
 from .workspace import Workspace, build_system_prompt
@@ -409,7 +410,7 @@ def timing_log(log_dir: Path | None, session_id: str | None) -> TimingLog | None
         path.parent.mkdir(parents=True, exist_ok=True)
         append_nofollow(path, "")  # an ocb.log that is a symlink, or not a regular file with one link, is refused
     except OSError as e:
-        print(f"ocb-agent: warning: no timing log: {path} can't be written ({e})", file=sys.stderr)
+        SCREEN.warn(f"no timing log: {path} can't be written ({e})")
         return None
     return TimingLog(path, session_id)
 
@@ -504,10 +505,9 @@ def tool_list(setup: ConnectClient, sleep=time.sleep) -> tuple[set, dict[str, fr
             return read_only_from(tools), arguments_from(tools)
         except Exception as e:  # noqa: BLE001 - any failure: fail closed, and say so
             if attempt:
-                print(
-                    f"ocb-agent: warning: Connect's tool list failed ({type(e).__name__}: {e}), so no tool counts as "
-                    "read-only this session: reads need approval too (refused under --approval auto or deny)",
-                    file=sys.stderr,
+                SCREEN.warn(
+                    f"Connect's tool list failed ({type(e).__name__}: {clean_cut(e)}), so no tool counts as read-only "
+                    "this session: reads need approval too (refused under --approval auto or deny)"
                 )
             else:
                 sleep(1.0)

@@ -5,6 +5,8 @@ Connect signs with a key it makes for the test. A stand-in for the chain takes w
 Run by scripts/check_released_connect.sh, not with the normal suite.
 """
 
+import functools
+import inspect
 import json
 import re
 import socket
@@ -23,16 +25,17 @@ from connect.mech_budget import DEFAULT_MAX_PAYMENT
 from connect.mech_types import (
     MechDeliveryFailed,
     MechDepositUnknown,
-    MechError,
     MechNoTimeLeft,
-    MechRequestInFlight,
     PricedMech,
     answer_lost,
+    not_bought,
     nothing_to_replay,
+    refusal,
     spend_uncertain,
     time_left,
 )
 from connect.signer import Signer, SignerError
+from connect.signer_errors import SendUnknown
 from connect.simulate import NATIVE_LOG_ADDRESS
 from connect.simulate import TRANSFER as TRANSFER_EVENT
 from eth_abi import decode
@@ -40,9 +43,13 @@ from eth_account import Account
 from eth_account.typed_transactions import TypedTransaction
 from eth_keys import keys
 from hexbytes import HexBytes
-from policy_calls import transfer, transfer_from, word, yes
+from mech_client.infrastructure.config.payment_config import PaymentType
+from mech_client.nonces import RULE_REQUEST_REJECTED, NonceRefused
+from mech_client.services import marketplace_service
+from mech_client.services.marketplace_service import MarketplaceService
+from policy_calls import transfer, transfer_from, wait_until, word, yes
 
-from olas_ocb_agent.broker import MECH_PREPAID_WORDS, Broker, mech_paid, send_unknown
+from olas_ocb_agent.broker import MECH_DEPOSIT_WORDS, Broker, mech_deposited, mech_paid, send_unknown
 from olas_ocb_agent.call_view import HIDDEN, REST_ARGUMENTS, MechTerms, TokenName, view_call
 from olas_ocb_agent.caps import SessionCaps
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError
@@ -194,6 +201,7 @@ def rig():
         return record
 
     patch = pytest.MonkeyPatch()
+    mech_request = MechService.request
     for owner, name, kind in [
         (Signer, "send", "eoa"),
         (Signer, "send_via_safe", "safe"),
@@ -212,10 +220,7 @@ def rig():
     server = uvicorn.Server(uvicorn.Config(app.server, log_level="error"))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 30
-    while not server.started:
-        assert thread.is_alive() and time.monotonic() < deadline, "Connect's server didn't start"
-        time.sleep(0.02)
+    wait_until(lambda: server.started, "Connect's server didn't start", seconds=30)
     upstream = ConnectClient(f"http://127.0.0.1:{listener.getsockname()[1]}/mcp/", app.token)
     tools = upstream.list_tools()
     policy = Policy(
@@ -235,6 +240,7 @@ def rig():
         upstream=upstream,
         policy=policy,
         broker=broker,
+        mech_request=mech_request,
         client=ConnectClient(broker.url, broker.token),
         signer=app.signer.address,
         recorded=recorded,
@@ -372,7 +378,7 @@ def test_prompt_matches_connect(rig, surface, tool, name, value):
         args |= {"value": 7, "data": "0xabcd", name: checked["payload_id"]}
     d, record, answer = ask(rig, surface, tool, args)
     assert d.by == "user" and d.view.args_checked and not d.view.ignored
-    refused = any(value is v or (value == v and type(value) is type(v)) for v in REFUSED.get((surface, name), []))
+    refused = value in REFUSED.get((surface, name), [])
     assert (record is None) == refused, answer
     if record is None:
         assert not rig.signed and RECORDED not in answer
@@ -419,25 +425,53 @@ def test_a_repeat_goes_unasked_only_with_an_id_connect_reads(rig, tool, request_
 
 def test_a_mech_request_that_was_or_may_have_been_paid_is_recognised():
     """By the words of Connect's own errors; one that says nothing was paid isn't."""
-    failing = MagicMock()
-    failing._send.side_effect = RuntimeError("boom")
-    failing._reads.dropping.return_value.__exit__.return_value = False
-    with pytest.raises(MechError) as unknown:
-        MechService._dispatch(failing, MagicMock(), "p", timeout=1, request_id="r1", min_wait=0)
     paid = [
         MechDeliveryFailed({"request_ids": ["1"], "failed_runs": {"1": {"error": "x"}}}, "gnosis", A),
         answer_lost(RuntimeError("reset"), "1", "a request", ""),
         spend_uncertain("r1", {"error": "reset"}),
-        unknown.value,
     ]
-    assert [mech_paid("mech_request", str(e)) for e in paid] == [True] * 4
-    assert send_unknown(str(MechDepositUnknown(DIGEST)))
+    assert [mech_paid("mech_request", str(e)) for e in paid] == [True] * 3
+    assert all(send_unknown(str(e)) for e in (MechDepositUnknown(DIGEST), *(SendUnknown(DIGEST, h) for h in (0, 1))))
+    nothing = str(nothing_to_replay("r1"))
+    assert not (
+        mech_paid("mech_request", nothing) or send_unknown(nothing) or mech_deposited("mech_request", {}, nothing)
+    )
+
+
+def test_a_mech_request_refused_after_a_deposit_is_recognised():
+    """Where Connect's words don't say whether it deposited, unless the call lets it deposit nothing."""
+    # mech-client raises this one deep in its HTTP exchange with the mech: only its words are checked
+    assert MECH_DEPOSIT_WORDS[1] in inspect.getsource(marketplace_service)
     late = MagicMock(prefunded=SimpleNamespace(amount=5))
     with pytest.raises(MechNoTimeLeft) as prepaid:
         time_left(time.monotonic(), 1, MagicMock(), late)
-    assert MECH_PREPAID_WORDS in str(prepaid.value) and not mech_paid("mech_request", str(prepaid.value))
-    unpaid = [MechRequestInFlight("mech request 'r1' is already in flight; retry shortly"), nothing_to_replay("r1")]
-    assert not any(mech_paid("mech_request", str(e)) or send_unknown(str(e)) for e in unpaid)
+    assert mech_deposited("mech_request", {"auto_deposit": False}, str(prepaid.value))
+    rejected = refusal(NonceRefused(RULE_REQUEST_REJECTED, "no"), "")
+    failed = [not_bought(RuntimeError("x"), "a request", posted=posted, note="") for posted in (False, True)]
+    for text in map(str, (prepaid.value, rejected, *failed)):
+        assert mech_deposited("mech_request", {}, text) and not mech_paid("mech_request", text)
+    assert not any(mech_deposited("mech_request", {"auto_deposit": False}, str(e)) for e in (rejected, *failed))
+
+
+def test_a_mech_request_that_fails_on_its_way_is_told_by_connects_words(rig, monkeypatch):
+    """Through Connect's own request, with mech-client failing under it: before the send, then in it."""
+
+    async def broken(self, *args, **kwargs):
+        raise RuntimeError("boom")
+
+    def said() -> str:
+        return rig.client.call_tool_raw("mech_request", BASE["mech_request"])["content"][0]["text"]
+
+    on_chain = functools.partialmethod(rig.mech_request, legacy_on_chain=True)  # needs no mech to answer
+    monkeypatch.setattr(MechService, "request", on_chain)
+    info = marketplace_service.MechInfo(A, 1, PaymentType.NATIVE, 1)
+    monkeypatch.setattr(MarketplaceService, "mech_info", lambda self, mech: info)
+    monkeypatch.setattr(MarketplaceService, "send_request", broken)
+    assert mech_deposited("mech_request", {}, text := said()) and "marketplace nonce" in text
+    contract = MagicMock()
+    contract.functions.mapNonces.return_value.call.return_value = 0
+    monkeypatch.setattr(MarketplaceService, "marketplace_contract", lambda self: contract)
+    assert mech_paid("mech_request", said())
 
 
 def test_a_failed_delivery_is_remembered_and_counted(rig, monkeypatch):
