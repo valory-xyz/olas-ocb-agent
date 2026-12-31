@@ -70,9 +70,10 @@ exist, the stopgap goes:
 and applies a guardrail to the transactions it sends: delegatecall and self-calls are never allowed. From Connect
 vTBD, for the agent's own Safe, that also holds when they are wrapped in a Multicall3 batch or pre-approved with
 `approveHash`: Connect refuses any transaction of that Safe inside such a batch, and any `approveHash` on it. On top
-come operator rules (`unrestricted` or a per-chain whitelist), integrity-checked so a hand-edit resets them to the
-defaults (`unrestricted`). The delegatecall and self-call rules don't cover raw signatures (`sign_message`). Connect
-refuses those under the whitelist and to a value-capped token. OCB refuses them unless it is started with
+come operator rules (`unrestricted`, or a per-chain whitelist that can no longer be turned on and that only installs
+which already had it keep), integrity-checked so a hand-edit resets them to the defaults (`unrestricted`). The
+delegatecall and self-call rules don't cover raw signatures (`sign_message`). Connect refuses those to a value-capped
+token, and in the installs that still have the whitelist. OCB refuses them unless it is started with
 `--allow-sign-message`. Connect exposes MCP tools (`wallet_info`, `safe_transaction`, `send_transaction`,
 `preflight_transaction`, `transaction_status`, `sign_message`, `mech_tools`, `mech_request`, `mech_result`) and REST
 routes for scripts (`signer_client.py`), and it already writes the workspace files harnesses read (`AGENTS.md`,
