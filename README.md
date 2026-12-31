@@ -235,7 +235,11 @@ ocb-agent --version
    (by default under `~/.local/state`), where the sandboxed agent can neither read nor write them. The default
    `--sandbox auto` refuses to start where no sandbox is available (Linux without bubblewrap, native Windows) and
    says what to install. Only an explicit `--sandbox none` runs without one, and then nothing stops the agent's shell
-   from editing them.
+   from editing them. The web stays open to the agent's commands. They can't use local (Unix) sockets, so `docker`,
+   `tmux`, or `psql` with its default settings, fail with the system's own error; on Linux `io_uring` and 32-bit
+   programs are blocked too, and on macOS other terminals, `launchd` jobs, opening apps, AppleScript and every system
+   service that common tools don't need. Signals reach only the sandbox's own processes. None of this can be turned
+   back on for a single service.
 4. **On OnchainBench** the agent is a CLI arm like every other harness (`olas-ocb-agent:M`, `olas-ocb-agent-mech:M`):
    the bench runs `ocb-agent -p --output json` in its own process (see [Headless runs](#headless-runs-benchmarks)).
    The agent doesn't depend on the bench.

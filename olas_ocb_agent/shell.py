@@ -30,6 +30,8 @@ import time
 import uuid
 from pathlib import Path
 
+from .sandbox import launch
+
 WINDOWS = os.name == "nt"
 START_TIMEOUT_S = 30.0  # how long a new shell may take to answer through its sandbox before commands go to it anyway
 
@@ -100,19 +102,21 @@ class PersistentShell:
         if not os.path.isdir(self.cwd):  # removed since bash reported it: restart where the shell began
             self.cwd = self.home
         try:
-            self.proc = subprocess.Popen(
-                [*self.wrapper, _bash(), "--noprofile", "--norc"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                cwd=self.cwd,
-                env=self.env,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                start_new_session=True,
-            )
+            with launch(self.wrapper) as (wrapper, fds):
+                self.proc = subprocess.Popen(
+                    [*wrapper, _bash(), "--noprofile", "--norc"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    cwd=self.cwd,
+                    env=self.env,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    start_new_session=True,
+                    pass_fds=fds,
+                )
         except OSError as e:  # no bash, or no directory to start in: run says so, and tries again next command
             self.proc, self.start_error = None, f"{type(e).__name__}: {e}"
             return

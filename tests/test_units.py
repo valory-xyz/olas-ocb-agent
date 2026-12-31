@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
+from in_sandbox import in_sandbox
 
 from olas_ocb_agent.agent import (
     LAST_STEP,
@@ -307,30 +308,21 @@ def test_bwrap_args_on_linux(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(__import__("shutil").which("bwrap") is None, reason="Linux bubblewrap only")
 def test_bwrap_denied_file_cant_be_read_renamed_or_written(tmp_path):  # pragma: no cover - runs on Linux
-    import subprocess
 
     secret = tmp_path / ".mcp.json"
     secret.write_text("SECRET")
     (tmp_path / "agent").mkdir()
     wrap, _ = wrapper_for(tmp_path, deny_read=[secret], mode="bwrap")
-    alive = subprocess.run([*wrap, "echo", "alive"], capture_output=True, text=True, check=False)
+    alive = in_sandbox(wrap, "echo", "alive")
     assert alive.stdout.strip() == "alive", alive.stderr  # the sandbox starts: the checks below aren't vacuous
     for cmd in (
         "cat ../.mcp.json",
         "mv ../.mcp.json ../x; cat ../x",
         f"mv {tmp_path} {tmp_path}-m; cat {tmp_path}-m/.mcp.json",
     ):
-        r = subprocess.run(
-            [*wrap, "bash", "-c", cmd], cwd=tmp_path / "agent", capture_output=True, text=True, check=False
-        )
+        r = in_sandbox(wrap, "bash", "-c", cmd, cwd=tmp_path / "agent")
         assert "SECRET" not in r.stdout, cmd
-    r = subprocess.run(
-        [*wrap, "bash", "-c", "echo ok > note && cat note; touch /usr/x"],
-        cwd=tmp_path / "agent",
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    r = in_sandbox(wrap, "bash", "-c", "echo ok > note && cat note; touch /usr/x", cwd=tmp_path / "agent")
     assert r.stdout.strip() == "ok" and not __import__("os").path.exists("/usr/x")  # workspace writable, / not
 
 
@@ -399,7 +391,6 @@ def test_a_deny_path_behind_a_closed_directory_doesnt_break_either_sandbox(tmp_p
 
 @pytest.mark.skipif(__import__("shutil").which("bwrap") is None, reason="Linux bubblewrap only")
 def test_bwrap_starts_with_a_deny_path_behind_a_closed_directory(tmp_path):  # pragma: no cover - runs on Linux
-    import subprocess
 
     closed = tmp_path / "closed"
     (closed / "sessions").mkdir(parents=True)
@@ -409,8 +400,8 @@ def test_bwrap_starts_with_a_deny_path_behind_a_closed_directory(tmp_path):  # p
     closed.chmod(0)
     try:
         wrap, _ = wrapper_for(tmp_path / "agent", deny_read=[closed / "sessions", secret], mode="bwrap")
-        cmd = [*wrap, "bash", "-c", f"echo alive; cat {secret}"]
-        r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        cmd = ["bash", "-c", f"echo alive; cat {secret}"]
+        r = in_sandbox(wrap, *cmd)
         assert r.stdout.strip() == "alive", r.stderr  # started, and the reachable secret is still covered
     finally:
         closed.chmod(0o700)
@@ -521,7 +512,6 @@ def test_read_only_tools_come_from_connect():
     not wrapper_for.__module__ or __import__("shutil").which("sandbox-exec") is None, reason="macOS only"
 )
 def test_seatbelt_denied_file_cant_be_renamed_and_read(tmp_path):
-    import subprocess
 
     secret = tmp_path / ".mcp.json"
     secret.write_text("SECRET")
@@ -532,18 +522,10 @@ def test_seatbelt_denied_file_cant_be_renamed_and_read(tmp_path):
         "mv ../.mcp.json ../x; cat ../x",
         f"mv {tmp_path} {tmp_path}-moved; cat {tmp_path}-moved/.mcp.json",
     ):
-        r = subprocess.run(
-            [*wrap, "bash", "-c", cmd], cwd=tmp_path / "agent", capture_output=True, text=True, check=False
-        )
+        r = in_sandbox(wrap, "bash", "-c", cmd, cwd=tmp_path / "agent")
         assert "SECRET" not in r.stdout, cmd
     assert secret.read_text() == "SECRET"  # still in place
-    r = subprocess.run(
-        [*wrap, "bash", "-c", "echo ok > note && cat note"],
-        cwd=tmp_path / "agent",
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    r = in_sandbox(wrap, "bash", "-c", "echo ok > note && cat note", cwd=tmp_path / "agent")
     assert r.stdout.strip() == "ok"  # normal writes in the workspace still work
 
 
@@ -672,7 +654,6 @@ def test_the_users_caches_are_read_only_as_a_whole_and_tools_get_their_own(tmp_p
 @pytest.mark.skipif(__import__("shutil").which("sandbox-exec") is None, reason="macOS only")
 def test_seatbelt_denies_by_name_and_through_links(tmp_path, monkeypatch):
     """deny_write alone (no protected root): a cache or brief can't be written, by its name or through a link."""
-    import subprocess
 
     from olas_ocb_agent import sandbox
 
@@ -683,12 +664,10 @@ def test_seatbelt_denies_by_name_and_through_links(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox, "DEFAULT_DENY_WRITE", [cache])
     wrap, _ = wrapper_for(ws, extra_write=[tmp_path], deny_write=[brief])
     for cmd in ("echo x > ../cache/uv/pkg.py", "ln -s ../AGENTS.md link && echo x >> link", "echo x > ../AGENTS.md"):
-        r = subprocess.run([*wrap, "bash", "-c", cmd], cwd=ws, capture_output=True, text=True, check=False)
+        r = in_sandbox(wrap, "bash", "-c", cmd, cwd=ws)
         assert r.returncode != 0, cmd
     assert brief.read_text() == "brief" and list(cache.iterdir()) == []
-    r = subprocess.run(
-        [*wrap, "bash", "-c", "echo ok > ../other && cat ../other"], cwd=ws, capture_output=True, text=True, check=False
-    )
+    r = in_sandbox(wrap, "bash", "-c", "echo ok > ../other && cat ../other", cwd=ws)
     assert r.stdout.strip() == "ok"  # the rest of the writable dir still is
 
 

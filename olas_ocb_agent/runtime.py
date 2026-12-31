@@ -15,6 +15,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
+from urllib.parse import urlsplit
 
 from . import __version__
 from .agent import Agent, AgentConfig, Session, TimingLog, append_nofollow, count_turns
@@ -324,6 +325,7 @@ def build(
             protect=[ws.root] if ws.connect else [],
             mode=sandbox,
             allow_read=[ws.root],
+            connect_port=urlsplit(url).port if ws.connect else None,
         )
         shell = PersistentShell(str(ws.agent_dir), env=env, wrapper=wrapper, timeout=timeout)
         if broker is not None:

@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from in_sandbox import in_sandbox
 from mock_connect.server import USDC
 
 from olas_ocb_agent import __version__, cli, sandbox
@@ -605,7 +606,7 @@ def test_bwrap_reads_the_workspace_but_nothing_else_in_operate(tmp_path):  # pra
 
 def _check_operate(wrap, op: Path, ws: Path):  # pragma: no cover - needs a sandbox
     def run(cmd):
-        return subprocess.run([*wrap, "bash", "-c", cmd], cwd=ws, capture_output=True, text=True, check=False)
+        return in_sandbox(wrap, "bash", "-c", cmd, cwd=ws)
 
     assert run("cat ../AGENTS.md").stdout == "brief"  # the workspace is readable
     assert run("echo x > f && cat f").stdout.strip() == "x"  # and the agent's directory writable

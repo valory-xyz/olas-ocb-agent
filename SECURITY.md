@@ -19,7 +19,9 @@ Only the latest release is supported with security fixes.
 
 - **The sandbox** (`olas_ocb_agent/sandbox.py`: Seatbelt on macOS, bubblewrap on Linux): the agent's shell reading
   what it's denied (keys, the real Connect token, session files, other services under `~/.operate`) or writing
-  outside its own directory, including the workspace brief and skills.
+  outside its own directory, including the workspace brief and skills; or using what it's refused: local (Unix)
+  sockets, signals to processes outside the sandbox, other terminals, and on macOS `launchd` jobs, opening apps and
+  AppleScript.
 - **The broker and its policy** (`broker.py`, `policy.py`): a call that moves funds or signs without the approval
   the session's `--approval` mode requires; a call that reaches Connect with the workspace token instead of the
   session's scoped token while caps are on, a session that starts with caps on and no scoped token, or caps off in
