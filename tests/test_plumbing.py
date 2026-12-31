@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import socketserver
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -181,6 +182,35 @@ def test_a_read_is_refused_or_goes_to_connect(reads, mock, target):
 def test_a_read_target_is_percent_encoded(reads, target):
     code, body, seen = reads(target)
     assert code == 400 and b"must be percent-encoded" in body and seen == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        (b"HTTP/1.0 200 OK\r\nContent-Length: 99\r\n\r\n{}", b"IncompleteRead"),
+        (b"HTTP/1.0 200 OK\r\n\r\n<html>", b"JSONDecodeError"),
+        (b"nonsense\r\n\r\n", b"BadStatusLine"),
+    ],
+)
+def test_a_read_answers_when_connects_answer_is_unusable(answer, why):
+    from olas_ocb_agent.broker import Broker
+    from olas_ocb_agent.policy import Policy
+
+    class Unusable(socketserver.StreamRequestHandler):
+        def handle(self):
+            while self.rfile.readline().strip():  # the request, to its end
+                pass
+            self.wfile.write(answer)
+
+    with socketserver.TCPServer(("127.0.0.1", 0), Unusable) as connect:
+        threading.Thread(target=connect.handle_request, daemon=True).start()
+        client = ConnectClient(f"http://127.0.0.1:{connect.server_address[1]}/mcp/", "t")
+        b = Broker(client, Policy(mode="auto")).start()
+        try:
+            code, body, _ = _get(b, "/wallet", [])
+        finally:
+            b.stop()
+    assert code == 502 and b"broker: could not handle the request: " + why in body
 
 
 def test_the_client_takes_only_a_path(mock):

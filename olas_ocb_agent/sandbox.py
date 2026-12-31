@@ -135,14 +135,14 @@ def seatbelt_profile(
 
 def _local_rules(connect_port: int | None) -> list[str]:
     """What the commands may use of this computer, files aside (macOS)."""
-    port = [] if connect_port is None else [f'(deny network-outbound (remote ip "*:{connect_port}"))']
+    port_rules = [] if connect_port is None else [f'(deny network-outbound (remote ip "*:{connect_port}"))']
     return [
         "(deny signal)",
         "(allow signal (target same-sandbox))",
         '(deny file-read* file-write* file-ioctl (regex #"^/dev/ttys[0-9]+$"))',
         "(deny network-outbound (remote unix-socket))",
         f"(allow network-outbound (literal {_sb_str(NAME_LOOKUP_SOCKET)}))",
-        *port,
+        *port_rules,
         "(deny mach-lookup job-creation lsopen appleevent-send)",
         f"(allow mach-lookup {' '.join(f'(global-name {_sb_str(s)})' for s in MACH_SERVICES)})",
     ]

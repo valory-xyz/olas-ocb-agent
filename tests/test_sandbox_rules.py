@@ -73,7 +73,8 @@ def test_the_filter_for_each_processor_type(machine, arch, socket_call, pair_cal
         assert verdict(f, arch, pair_call, 1, kind) == answer
         assert verdict(f, arch, pair_call, 1, kind | 0o2004000) == answer  # with SOCK_CLOEXEC and SOCK_NONBLOCK
     assert verdict(f, arch, 425, 8) == REFUSE  # io_uring_setup
-    assert verdict(f, arch, 0) == verdict(f, arch, 59) == verdict(f, arch, 221) == ALLOW  # read; execve on each
+    for other in (0, 59, 221):  # execve is 59 on x86-64, 221 on ARM64
+        assert verdict(f, arch, other) == ALLOW
     assert verdict(f, other_arch, 0) == REFUSE
     assert verdict(f, X86, 0x40000000 | 41, 2, 1) == REFUSE  # x32
 
@@ -111,14 +112,18 @@ assert libc.prctl(38, 1, 0, 0, 0) == 0
 assert libc.prctl(22, 2, ctypes.byref(Prog(len(f) // 8, f)), 0, 0) == 0, ctypes.get_errno()
 """
 
-SOCKETS = """
-import asyncio, socket, subprocess, sys
+# Prints whether `f` worked, or the name of its error.
+TRIED = """
 def tried(what, f):
     try:
         f()
         print(what, "ok")
     except OSError as e:
         print(what, type(e).__name__)
+"""
+
+SOCKETS = """
+import asyncio, socket, subprocess, sys
 def to(address, kind=socket.SOCK_STREAM):
     with socket.socket(socket.AF_UNIX, kind) as s:
         s.connect(address)
@@ -178,8 +183,8 @@ def test_the_kernel_applies_the_filter(local_addresses):
         assert r.returncode == 0, r.stderr
         return r.stdout.strip()
 
-    assert "Error" not in run(SOCKETS)  # the control
-    _checked(run(UNDER_FILTER + SOCKETS), local_addresses)
+    assert "Error" not in run(TRIED + SOCKETS)  # the control
+    _checked(run(UNDER_FILTER + TRIED + SOCKETS), local_addresses)
 
 
 # ---- the shell, in the sandbox of this system ----------------------------------------------------------------------
@@ -224,7 +229,7 @@ def failure(session, cmd: str, control_dir: str = ".") -> tuple[str, bool]:
 
 @linux
 def test_linux_commands_have_no_local_sockets(session, local_addresses):
-    cmd = f"{script(Path(session.cwd) / 'sockets.py', SOCKETS)} - {shlex.join(local_addresses)}"
+    cmd = f"{script(Path(session.cwd) / 'sockets.py', TRIED + SOCKETS)} - {shlex.join(local_addresses)}"
     _checked(session.run(cmd)["output"], local_addresses)
     assert session.run("sleep 30", timeout=1)["timed_out"]  # killed, and a new shell started
     _checked(session.run(cmd)["output"], local_addresses)
@@ -264,9 +269,9 @@ def test_macos_commands_have_no_local_sockets(session, short_tmp):
     with local_server(f"{short_tmp}/s"):
         cmd = f"{probe} {short_tmp}/s"
         assert outside(cmd).returncode == 0
-        assert session.run(cmd)["returncode"] != 0
+        assert "PermissionError" in session.run(cmd)["output"]
         assert session.run("sleep 30", timeout=1)["timed_out"]  # killed, and a new shell started
-        assert session.run(cmd)["returncode"] != 0
+        assert "PermissionError" in session.run(cmd)["output"]
 
 
 @macos
@@ -312,12 +317,6 @@ def test_macos_commands_script_no_app(session):
 
 TERMINAL = """
 import fcntl, os, sys, termios
-def tried(what, f):
-    try:
-        f()
-        print(what, "ok")
-    except OSError as e:
-        print(what, type(e).__name__)
 name = sys.argv[1]
 tried("write", lambda: os.write(os.open(name, os.O_WRONLY | os.O_NOCTTY), b"x"))
 tried("read", lambda: os.open(name, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK))
@@ -333,7 +332,7 @@ tried("type", type_into_it)
 
 @macos
 def test_macos_commands_use_no_other_terminal(session):
-    cmd = script(Path(session.cwd) / "t.py", TERMINAL)
+    cmd = script(Path(session.cwd) / "t.py", TRIED + TERMINAL)
 
     def on_a_terminal(run) -> str:  # one each: the control's is closed to others once its session ends
         main, sub = os.openpty()
@@ -359,7 +358,6 @@ def test_macos_commands_look_up_no_other_service(session):
 
 @macos
 def test_macos_tools_work(session):
-    """git, curl, python, node and uv, over HTTPS."""
     url = "https://pypi.org/simple/iniconfig/"
     commands = [
         f"curl -fsS -o /dev/null {url}",

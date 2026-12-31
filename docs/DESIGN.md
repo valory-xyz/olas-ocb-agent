@@ -310,11 +310,11 @@ and the observation says so.
   writable on top: stacked mounts cover files that don't exist yet and block the rename. The shell gets its own PID
   namespace and dies with the agent.
 - **The web stays open,** because the agent needs it, and the broker.
-- **Local services are blocked** by kind, not by name, since a list of them would always miss some. A blocked command
+- **Local sockets and system services are blocked** by kind, not by name, since a list of them would always miss some. A blocked command
   gets the system's own error, and nothing turns a single service back on.
   - **Linux:** bubblewrap gets a system-call filter (`local_socket_filter`) that refuses local (Unix) sockets,
     `io_uring` and 32-bit calls. A connected socket pair inside a program still works (`asyncio` needs one); a datagram
-    pair is refused. The filter knows x86-64 and ARM64; on another processor type the agent refuses to start. bubblewrap
+    pair is refused, because it can be pointed at another socket. The filter knows x86-64 and ARM64; on another processor type the agent refuses to start. bubblewrap
     reads the filter from a descriptor, once, so each start of the shell gets a new one (`launch`), and without it
     bubblewrap doesn't start. The shell has its own PID namespace, `/dev` and session, so no process or terminal
     outside is in reach.
@@ -412,7 +412,7 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 | A lost response, then a double spend | Connect's idempotency via `request_id` | the same, and the broker recognises the retry |
 | Runaway spend on model calls | n/a (subscription) | the model budget; the mech refuses above what remains |
 | The agent writes outside the workspace | allowed, subject to the harness's permission prompts | blocked by the sandbox |
-| The agent uses a local service, another terminal or a signal to a process outside | allowed, subject to the harness's permission prompts | blocked by the sandbox |
+| The agent uses a local (Unix) socket, another terminal or a signal to a process outside | allowed, subject to the harness's permission prompts | blocked by the sandbox |
 | The agent rewrites the workspace brief or skills for the next session | allowed | blocked by the sandbox (writes go to `<workspace>/ocb-agent/` only) |
 | The agent edits its session file to reset the model budget or plant a user approval for `--resume` | n/a | the session directory is outside the workspace and unreadable and unwritable in the sandbox |
 
