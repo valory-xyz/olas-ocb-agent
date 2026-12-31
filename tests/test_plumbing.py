@@ -5,13 +5,15 @@ import json
 import os
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from policy_calls import decide
 
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError, decode_tool_result, find_mcp_config
 from olas_ocb_agent.model import ScriptedModel
-from olas_ocb_agent.runtime import build, make_model
+from olas_ocb_agent.runtime import build, make_model, timing_log, tool_list
+from olas_ocb_agent.screen import SCREEN
 from olas_ocb_agent.workspace import discover_connect_workspace
 
 # ---- connect_client --------------------------------------------------------------
@@ -1012,3 +1014,16 @@ def test_broker_reports_tool_listings(connect_ws, mock):
         assert _req(rt.broker.url, rt.broker.token, "POST", body)[1]["result"]["tools"]
     finally:
         rt.close()
+
+
+def test_the_starts_warnings_wait_for_an_open_question(tmp_path, capsys):
+    def down():
+        raise ConnectError("down")
+
+    (tmp_path / "file").write_text("")
+    with SCREEN.question():
+        tool_list(SimpleNamespace(list_tools=down), sleep=lambda s: None)
+        assert timing_log(tmp_path / "file" / "logs", "s") is None
+        assert capsys.readouterr().err == ""
+    err = capsys.readouterr().err
+    assert "Connect's tool list failed" in err and "no timing log" in err

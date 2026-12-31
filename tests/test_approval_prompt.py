@@ -672,6 +672,9 @@ def test_a_refusal_without_a_deposit_moved_nothing(asked_ws, monkeypatch):
     before = asked_ws[0].broker.value_sends
     _call_twice(asked_ws, monkeypatch, answer, "mech_request", MECH | {"auto_deposit": False})
     assert asked_ws[0].broker.value_sends == before
+    answer["content"][0]["text"] = "rule 'mech-request-rejected': Auto-deposit did not clear the 402: deposited to 0x1"
+    _call_twice(asked_ws, monkeypatch, answer, "mech_request", MECH | {"auto_deposit": False})
+    assert asked_ws[0].broker.value_sends == before + 2  # Connect says that it did deposit
 
 
 def _call_twice(asked_ws, monkeypatch, answer, tool, args):
