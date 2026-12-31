@@ -70,11 +70,11 @@ exist, the stopgap goes:
 and applies a guardrail to the transactions it sends: delegatecall and self-calls are never allowed. From Connect
 vTBD, for the agent's own Safe, that also holds when they are wrapped in a Multicall3 batch or pre-approved with
 `approveHash`: Connect refuses any transaction of that Safe inside such a batch, and any `approveHash` on it. On top
-come operator rules (`unrestricted`, or a per-chain whitelist that can no longer be turned on and that only installs
-which already had it keep), integrity-checked so a hand-edit resets them to the defaults (`unrestricted`). The
-delegatecall and self-call rules don't cover raw signatures (`sign_message`). Connect refuses those to a value-capped
-token, and in the installs that still have the whitelist. OCB refuses them unless it is started with
-`--allow-sign-message`. Connect exposes MCP tools (`wallet_info`, `safe_transaction`, `send_transaction`,
+come operator rules (`unrestricted`, or a per-chain whitelist that can't be turned on since Connect v0.1.28 and that
+only installs which already had it keep), integrity-checked so a hand-edit resets them to the defaults
+(`unrestricted`). The delegatecall and self-call rules don't cover raw signatures (`sign_message`). Connect refuses
+those to a value-capped token, and in the installs that still have the whitelist. OCB refuses them unless it is
+started with `--allow-sign-message`. Connect exposes MCP tools (`wallet_info`, `safe_transaction`, `send_transaction`,
 `preflight_transaction`, `transaction_status`, `sign_message`, `mech_tools`, `mech_request`, `mech_result`) and REST
 routes for scripts (`signer_client.py`), and it already writes the workspace files harnesses read (`AGENTS.md`,
 `CLAUDE.md`, skills, `.mcp.json`). The agent consumes those same files, so Connect needs nothing agent-specific.
@@ -392,7 +392,7 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 | Under value caps no NFT position may leave the safe (Connect's `intent.Capped`), so staking moves and LP transfers need caps off | the approval mode (`ask`, caps off by default, asks for each such call) | a per-position cap in Connect |
 | Connect can't revoke a token and keeps at most 64 live per parent | short expiries (a `-p` turn: its deadline plus 10 minutes); a short-lived first pair | a revoke in Connect |
 | The model's own mech calls carry no Connect mech cap (Connect draws `max_payment`, not the charge) | the model budget, enforced by the harness; a token without `tx` | a Connect cap drawn at the charge |
-| The guardrail ships as `unrestricted` | the broker's policy | the whitelist default, measured in OnchainBench |
+| The guardrail ships as `unrestricted` | the broker's policy | a whitelist default, measured in OnchainBench; it first needs a Connect where the whitelist can be turned on again |
 
 ## Threat model
 
