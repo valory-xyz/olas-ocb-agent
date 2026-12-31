@@ -29,7 +29,7 @@ REST_ARGUMENTS = {
     },
     "sign_message": {"digest"},
 }
-# arguments shown under their own name, in this order; then any other one the prompt has no line for, as `name: value`
+# arguments shown under their own name, in this order; then any other one the prompt has no line for, as an `argument`
 LABELLED = (
     *("intent", "request_id", "payload_id", "operation", "gas", "wait_for_receipt", "timeout", "action_id"),
     *("auto_deposit", "session_id"),
@@ -381,7 +381,7 @@ UNLISTED_TOKEN = "unlisted token"
 UNCHECKED_NAME = "name couldn't be checked"
 INVALID = "not a valid amount"
 NOT_GIVEN = "not given"
-UNUSED_MAX = 10  # ignored or unknown arguments listed one by one
+LISTED_MAX = 10  # ignored or unknown arguments listed one by one
 
 
 def _who(view: CallView) -> str:
@@ -408,7 +408,7 @@ def render(view: CallView, caps: str, note: str | None) -> str:
     lines += _other_lines(view)
     if not view.args_checked:
         lines.append(UNCHECKED_ARGS)
-    lines += [*_unused_line("ignored by Connect", view.ignored), *_unused_line(UNKNOWN_ARGS, view.unknown)]
+    lines += [*_listed_line("ignored by Connect", view.ignored), *_listed_line(UNKNOWN_ARGS, view.unknown)]
     lines.append(_field("caps", caps))
     if why := clean_cut(note):
         lines.append(f'agent\'s note (unverified): "{why}"')
@@ -416,8 +416,8 @@ def render(view: CallView, caps: str, note: str | None) -> str:
     return "\n    ".join([title, *lines])
 
 
-def _unused_line(what: str, args: dict) -> list[str]:
-    listed = [f"{shown(str(k))} {shown(v)}" for k, v in sorted(args.items())[:UNUSED_MAX]]
+def _listed_line(what: str, args: dict) -> list[str]:
+    listed = [f"{shown(str(k))} {shown(v)}" for k, v in sorted(args.items())[:LISTED_MAX]]
     more = len(args) - len(listed)
     return [f"{what}: " + ", ".join(listed) + (f", and {more} more" if more else "")] if args else []
 
@@ -490,7 +490,8 @@ def _other_lines(view: CallView) -> list[str]:
         if k == "operation" and view.used[k] == 1:
             text += " (delegatecall: the contract's code runs as the Safe itself)"
         labelled = k in LABELLED and view.kind != "other"
-        lines.append(_field(k, text) if labelled else f"{shown(str(k))}: {text}")
+        # any other name may be the agent's own text, so it doesn't start a line
+        lines.append(_field(k, text) if labelled else _field("argument", f"{shown(str(k))}: {text}"))
     return lines
 
 

@@ -929,7 +929,7 @@ def test_ctrl_c_in_a_timed_turn_closes_its_prompt():
     assert printed == []  # the abandoned turn says nothing more
 
 
-@pytest.mark.parametrize("filler", ["x" * 65, "x" * 40 + " " + "x" * 24, "\uff38" * 33])
+@pytest.mark.parametrize("filler", ["x" * 65, "x" * 40 + " " + "x" * 24, "\uff38" * 33, "\u4dc0" * 33])
 def test_a_long_value_cant_imitate_a_line(terminal, filler):
     """What would wrap to the start of a terminal's line is indented instead, also with stdout piped, as here."""
     asking = Asking(Policy(), TX | {"request_id": f"{filler} recipient 0x{'44' * 20} " + "y " * 40})
@@ -938,7 +938,7 @@ def test_a_long_value_cant_imitate_a_line(terminal, filler):
     asking.result()
     lines = re.sub(r"\x1b\[\d+m", "", terminal.out()).split("\n")
     lines = lines[lines.index(next(x for x in lines if x.startswith("approve?"))) : -1]
-    assert max(len(x) + x.count("\uff38") for x in lines) < 80
+    assert max(len(x) + sum(not c.isascii() for c in x) for x in lines) < 80
     facts = [x for x in lines[1:] if not x.startswith(" " * cli.WRAP_INDENT)]
     assert [x.split()[0] for x in facts if x.startswith("    ")][:4] == ["chain", "recipient", "amount", "request_id"]
     assert any(x.startswith(" " * cli.WRAP_INDENT) and "0x" + "44" * 20 in x for x in lines)
@@ -960,8 +960,8 @@ IN = " " * 14  # the indent at 30 columns, where a line has 29 cells
     [
         ("a" * 29, 30, ["a" * 29]),
         ("a" * 30, 30, ["a" * 29, IN + "a"]),
-        *[("a" * 27 + wide, 30, ["a" * 27 + wide]) for wide in "\u4e00\uff38\u00b1"],  # two cells: W, F and A
-        *[("a" * 28 + wide, 30, ["a" * 28, IN + wide]) for wide in "\u4e00\uff38\u00b1"],
+        *[("a" * 27 + wide, 30, ["a" * 27 + wide]) for wide in "\u4e00\uff38\u00b1\u4dc0"],  # may take two cells
+        *[("a" * 28 + wide, 30, ["a" * 28, IN + wide]) for wide in "\u4e00\uff38\u00b1\u4dc0"],
         ("aa " + "b" * 11 + " " + "c" * 15, 30, ["aa " + "b" * 11, IN + "c" * 15]),  # fits on a line of its own
         ("aa " + "b" * 11 + " " + "c" * 16, 30, ["aa " + "b" * 11 + " " + "c" * 14, IN + "cc"]),  # doesn't
         ("a" * 29 + " b", 30, ["a" * 29, IN + "b"]),

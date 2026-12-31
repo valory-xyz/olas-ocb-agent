@@ -24,7 +24,6 @@ import signal
 import sys
 import threading
 import time
-import unicodedata
 import urllib.error
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -55,9 +54,9 @@ CLOSED = object()  # _read_line's answer when the question was closed
 APPROVAL_TIMEOUT_S = CALL_DEADLINE_S  # an unanswered approval is refused after 10 minutes
 # --model's default, which Pearl's install (no model extra) must be able to start
 DEFAULT_MODEL = "connect:chat"
-WRAP_INDENT = 17  # must stay deeper than the column where the prompt's values start (call_view.py's render, _field)
-MIN_COLUMNS = 20  # a narrower terminal is wrapped as if this wide
-DEFAULT_COLUMNS = 80  # for a terminal that doesn't say
+WRAP_INDENT = 17  # must stay deeper than the column where the prompt's values start
+MIN_COLUMNS = 20
+DEFAULT_COLUMNS = 80
 
 
 def palette(on: bool) -> tuple[str, str, str, str, str]:
@@ -66,8 +65,7 @@ def palette(on: bool) -> tuple[str, str, str, str, str]:
 
 
 def _columns() -> int | None:
-    """The width of the terminal the prompt is read at: stdout's, or stdin's if stdout is piped (`| tee log`). None if
-    neither is a terminal."""
+    """The width of the user's terminal, also when stdout is piped (`| tee log`); None without one."""
     for stream in (sys.stdout, sys.stdin):
         with contextlib.suppress(OSError, ValueError):
             if columns := os.get_terminal_size(stream.fileno()).columns:
@@ -76,8 +74,7 @@ def _columns() -> int | None:
 
 
 def _wrapped(text: str, columns: int | None) -> str:
-    """Text with its long lines wrapped and indented, so that no value can start a line that looks like a fact. A word
-    is cut only if it doesn't fit on a line of its own."""
+    """Text with its long lines wrapped and indented, so that no value can start a line that looks like a fact."""
     if columns is None:
         return text
     width = max(columns, MIN_COLUMNS) - 1
@@ -99,9 +96,9 @@ def _wrapped(text: str, columns: int | None) -> str:
 
 
 def _fitting(line: str, width: int) -> int:
-    """How many of a line's characters fit in width cells."""
+    """How many of a line's characters surely fit in width cells."""
     for i, c in enumerate(line):
-        width -= 2 if unicodedata.east_asian_width(c) in ("W", "F", "A") else 1
+        width -= 1 if c.isascii() else 2  # which ones are wide depends on the terminal's Unicode version
         if width < 0:
             return i
     return len(line)

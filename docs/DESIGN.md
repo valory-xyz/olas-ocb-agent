@@ -341,7 +341,8 @@ The policy sits in front of Connect's checks, never instead of them.
   - text from the agent, Connect, a list or a token is one line without control characters. In an argument, a
     character that can't be seen is spelled out (`\u200b`), but tabs, line breaks and runs of spaces are one space. A
     long value is cut, with its full length and never inside an address; a valid address, amount or digest always
-    fits. At a terminal, long lines are wrapped and indented, so a value can't imitate a line.
+    fits. At a terminal, long lines are wrapped and indented, and an argument without a label of its own is shown
+    behind the word `argument`, so neither a value nor an argument's name can imitate a line.
 - **Refused before asking** (in `ask` only): `second-address` (an ignored argument holds an address other than those
   the call acts on), `missing-chain` and `missing-mech`.
 - **Token names** (`token_names.py`) are looked up by address: Connect's `known_tokens` in `GET /wallet`, then

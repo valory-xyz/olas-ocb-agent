@@ -146,7 +146,7 @@ def test_every_argument_given_is_shown():
         assert f"\n    {line}\n" in prompt
     live = {**LIVE, "safe_transaction": LIVE["safe_transaction"] | {"brand_new"}}
     prompt, _ = ask("safe_transaction", safe(brand_new=5), arguments=live)
-    assert "\n    brand_new: 5\n" in prompt and "ignored" not in prompt
+    assert "\n    argument   brand_new: 5\n" in prompt and "ignored" not in prompt
     rest = safe(gas=5, wait_for_receipt=True, timeout=3, action_id="a1")
     prompt, _ = ask("safe_transaction", rest, surface="rest")
     for line in ("gas        5", "wait_for_receipt true", "timeout    3", "action_id  a1"):
@@ -155,7 +155,7 @@ def test_every_argument_given_is_shown():
 
 def test_other_tools_and_digests():
     prompt, _ = ask("new_tool", {"amount": 3})
-    assert prompt.startswith("Call the tool new_tool\n    amount: 3\n")
+    assert prompt.startswith("Call the tool new_tool\n    argument   amount: 3\n")
     digest = "0x" + "11" * 32
     prompt, _ = ask("sign_message", {"digest": digest})
     assert prompt.startswith(f"Sign a raw digest with the agent's key\n    digest     {digest}\n")
@@ -206,7 +206,7 @@ def test_the_lines_come_in_the_same_order_however_the_call_is_written():
     args = safe(request_id="r", intent="i", zeta=1, alpha=2, value=3, nope=4, also=5)
     prompt, _ = ask("safe_transaction", args, arguments=live)
     assert ask("safe_transaction", dict(reversed(args.items())), arguments=live)[0] == prompt
-    rest = [line.split()[0] for line in prompt.split("\n")[1:]]
+    rest = [line.removeprefix("    argument   ").split()[0] for line in prompt.split("\n")[1:]]
     assert rest == ["chain", "recipient", "amount", "intent", "request_id", "alpha:", "zeta:", "ignored", "caps"]
     assert "ignored by Connect: also 5, nope 4\n" in prompt
 
@@ -441,9 +441,11 @@ def test_the_script_route_is_read_by_its_own_rules(connect_ws, mock):
 
 def test_args_unchecked():
     prompt, d = ask("send_transaction", {"chain": "gnosis", "to": A, "target": B, "value": 1}, arguments=None)
-    assert d.allowed and f"recipient  {A}\n" in prompt and f"\n    target: {B}\n" in prompt
+    assert d.allowed and f"recipient  {A}\n" in prompt and f"\n    argument   target: {B}\n" in prompt
     assert "\n    couldn't check which of these Connect uses\n" in prompt and "ignored" not in prompt
     assert ask("safe_transaction", safe(to=B), arguments=None)[1].by == "second-address"  # this one OCB knows
+    prompt, _ = ask("safe_transaction", safe(**{f"recipient  {B}": 1}), arguments=None)  # a name can't pass for a line
+    assert [x for x in prompt.split("\n") if x.startswith("    recipient")] == [f"    recipient  {A}"]
 
 
 # ---- mech requests ----------------------------------------------------------------------------------------------
