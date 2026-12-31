@@ -201,24 +201,25 @@ def script(path: Path, text: str) -> str:
 
 
 def outside(cmd: str) -> subprocess.CompletedProcess:
-    argv = ["bash", "-c", cmd]
-    try:
-        return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=60)
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(argv, 124, "", "timed out")
+    return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False, timeout=60)
 
 
 def failure(session, cmd: str, control_dir: str = ".") -> tuple[str, bool]:
-    """Why `cmd` fails, and whether outside the sandbox (the control); tried twice, as a connection may drop."""
-    error, control = "", False
+    """Why `cmd` fails, and whether the last try failed outside the sandbox (the control); tried twice, as a connection may drop."""
+    errors, control_failed = [], False
     for _ in range(2):
-        if (o := outside(f"cd {control_dir} && {cmd}")).returncode != 0:
-            error, control = f"outside: {cmd}: {o.stderr}", True
+        try:
+            o = outside(f"cd {control_dir} && {cmd}")
+            control_failed, why = o.returncode != 0, o.stderr
+        except subprocess.TimeoutExpired as e:
+            control_failed, why = True, str(e)
+        if control_failed:
+            errors.append(f"outside: {cmd}: {why}")
         elif (r := session.run(cmd))["returncode"] != 0:
-            error, control = f"{cmd}: {r['output']}", False
+            errors.append(f"{cmd}: {r['output']}")
         else:
             return "", False
-    return error, control
+    return "\n".join(errors), control_failed
 
 
 @linux
@@ -232,8 +233,8 @@ def test_linux_commands_have_no_local_sockets(session, local_addresses):
 @sandboxed
 def test_the_web_stays_open(session):
     cmd = f"{shlex.quote(sys.executable)} -c \"import socket; socket.create_connection(('github.com', 443), 10)\""
-    error, control = failure(session, cmd)
-    if control:
+    error, control_failed = failure(session, cmd)
+    if control_failed:
         pytest.skip(f"offline: {error}")
     assert not error, error
 
@@ -351,8 +352,9 @@ def test_macos_commands_use_no_other_terminal(session):
 def test_macos_commands_look_up_no_other_service(session):
     cmd = "command -v scutil && echo list | scutil"  # the keys of the system configuration service, which only that service can list
     assert "subKey" in outside(cmd).stdout
-    output = session.run(cmd)["output"]
-    assert "/scutil" in output and "subKey" not in output  # it ran, and got no answer
+    r = session.run(cmd)
+    assert "/scutil" in r["output"] and 0 <= r["returncode"] < 126, r  # it is there, and it started
+    assert "subKey" not in r["output"]
 
 
 @macos
@@ -372,8 +374,8 @@ def test_macos_tools_work(session):
     with tempfile.TemporaryDirectory() as d:
         for cmd in commands:
             host = next((h for h in ("pypi.org", "github.com") if h in cmd or "uv pip" in cmd), None)
-            error, control = failure(session, cmd, d)
-            if control and host and outside(f"curl -fsS -m 20 -o /dev/null https://{host}").returncode != 0:
+            error, control_failed = failure(session, cmd, d)
+            if control_failed and host and outside(f"curl -fsS -m 20 -o /dev/null https://{host}").returncode != 0:
                 left_out.append(error)  # the host is down, not the tool
             elif error:
                 failed.append(error)
