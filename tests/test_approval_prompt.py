@@ -689,7 +689,9 @@ RPC_FAILED = "send failed: the RPC could not take the transaction (the cause is 
         (ConnectError("HTTP 400: send failed: execution reverted"), 0),
     ],
 )
-def test_only_a_send_the_rpc_failed_on_counts(asked_ws, monkeypatch, tool, args, answer, counted):
+def test_a_send_the_rpc_failed_on_counts_but_not_an_unsent_or_refused_one(
+    asked_ws, monkeypatch, tool, args, answer, counted
+):
     """It may have been broadcast. A repeat of any of these is asked about: Connect holds no request_id for them."""
     rt, asked = asked_ws
     before = rt.broker.value_sends
