@@ -84,8 +84,7 @@ MECH_PAID_WORDS = (
     "cannot tell whether it was paid for",
     "mech request failed: ",  # a failure after the request started, whose spend Connect doesn't know
 )
-# and for one it refused although a deposit for the mech, or the token approval for one, went out: it frees the
-# request_id, so a repeat can pay
+# and for one refused after a deposit or its token approval went out: the request_id is freed, so a repeat can pay
 MECH_DEPOSIT_WORDS = (
     "stays in the mech balance",
     "Auto-deposit did not clear the 402",
@@ -99,6 +98,8 @@ MECH_LATE_REFUSALS = (
     "the mech asked for a top-up (HTTP 402), which failed: ",
     "s left; nothing was sent",
 )
+# and for a send its RPC failed on, before the broadcast or in it: this frees the request_id too
+SEND_FAILED_WORDS = "the RPC could not take the transaction"
 MINED_REVERT = re.compile(r"transaction (0x[0-9a-fA-F]{64}) reverted: ")
 TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
@@ -111,6 +112,11 @@ def send_unknown(text) -> bool:
 def unworded(tool: str, text: str) -> bool:
     """Whether Connect's error answer is its fixed one, which doesn't say whether anything was sent or paid."""
     return f"{tool} failed (the cause is in Connect's log)" in text
+
+
+def send_failed(tool: str, text: str) -> bool:
+    """Whether Connect's error answer says its RPC failed on a send, which doesn't say whether it was broadcast."""
+    return tool in SENDS and SEND_FAILED_WORDS in text
 
 
 def reverted_tx(tool: str, text: str) -> str | None:
@@ -395,7 +401,7 @@ class Broker:
                     self._sending = (name, rid, command)
             if killed:
                 return COMMAND_KILLED, None
-            res, settled, lost, deposited, tx = None, False, False, False, None
+            res, settled, lost, freed, tx = None, False, False, False, None
             try:
                 res = call()
                 failed = isinstance(res, dict) and res.get("isError")
@@ -407,10 +413,11 @@ class Broker:
                     settled = reverted is not None
                     tx = hash_in(text) if unknown else reverted
                     lost = not settled and (unknown or unworded(name, text) or mech_paid(name, text))
-                    deposited = mech_deposited(name, args, text)
+                    freed = mech_deposited(name, args, text) or send_failed(name, text)  # a repeat is a new send
             except BaseException as e:
                 lost = name in VALUE_TOOLS and not ran_nothing(e)  # it may have run: its outcome is unknown
                 tx = hash_in(str(e)) if lost else None
+                freed = isinstance(e, ConnectError) and not e.unsent and send_failed(name, str(e))
                 raise
             finally:
                 if settled or lost:
@@ -418,7 +425,7 @@ class Broker:
                 self._after_send()  # a test's hook: between the answer and the bookkeeping below
                 with self._count_lock:  # one step: the call is never in neither place for a kill to miss
                     self._sending = None
-                    went_out = settled or lost or deposited  # recorded even if the kill came during the send
+                    went_out = settled or lost or freed  # recorded even if the kill came during the send
                     self.value_sends += went_out
                     if went_out and self._command == command:
                         self._sent.append(Sent(name, rid, tx, settled))
@@ -459,7 +466,7 @@ class Broker:
         if lost := [c for c in sent if not c.settled]:
             notes.append(
                 "broker: the killed command sent these calls to Connect, but their outcome is unknown (no answer, an "
-                "internal or server error, or Connect said that the transaction, or a payment, deposit or token "
+                "internal, server or RPC error, or Connect said that the transaction, or a payment, deposit or token "
                 f"approval for the mech, went out or may have), so they may have moved funds: {listed(lost)}. Check "
                 "their outcomes before doing any of them again"
             )

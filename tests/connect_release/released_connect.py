@@ -35,7 +35,7 @@ from connect.mech_types import (
     time_left,
 )
 from connect.signer import Signer, SignerError
-from connect.signer_errors import SendUnknown
+from connect.signer_errors import SendUnknown, send_failure
 from connect.simulate import NATIVE_LOG_ADDRESS
 from connect.simulate import TRANSFER as TRANSFER_EVENT
 from connect.texts import MINED_REVERT, tool_failed
@@ -56,6 +56,7 @@ from olas_ocb_agent.broker import (
     mech_deposited,
     mech_paid,
     reverted_tx,
+    send_failed,
     send_unknown,
     unworded,
 )
@@ -449,15 +450,15 @@ def test_a_mech_request_that_was_or_may_have_been_paid_is_recognised():
 
 @pytest.mark.parametrize("tool", sorted(VALUE_TOOLS))
 def test_an_error_after_a_send_is_recognised(tool):
-    """Connect's fixed answer to a failure it has no words for, and its answer to a mined revert."""
+    """Connect's fixed answer to a failure it has no words for, and its answers to a mined revert and an RPC's failure."""
     assert unworded(tool, tool_failed(tool))
     sends = tool in ("safe_transaction", "send_transaction")
+    assert send_failed(tool, send_failure(ValueError("not JSON"), knows_hash=lambda: False)) == sends
     assert reverted_tx(tool, MINED_REVERT(DIGEST, "no")) == (DIGEST if sends else None)
 
 
 def test_a_mech_request_refused_after_a_deposit_is_recognised():
-    """Always where Connect's words name a deposit or its token approval; where they leave it open, unless the call
-    lets it deposit nothing."""
+    """With `auto_deposit` false, only where Connect's words name a deposit or its token approval."""
     # these two are raised deep in the exchange with the mech, and in the deposit: only their words are checked
     assert MECH_DEPOSIT_WORDS[1] in inspect.getsource(marketplace_service)
     assert MECH_DEPOSIT_WORDS[2] in inspect.getsource(mech_allowances)

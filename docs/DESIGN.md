@@ -395,7 +395,8 @@ The policy sits in front of Connect's checks, never instead of them.
   nothing, with the exceptions below) and the one being sent at the kill.
   These answers of Connect's are an HTTP 400 or an `isError` result, yet the call is listed: a transaction that was
   mined and reverted (as sent, with its hash); one that "may have been sent", or a mech deposit that "may have landed"
-  (as unknown, with its hash); a failure Connect has no words for; a mech request that was paid for, or may have been;
+  (as unknown, with its hash); a send Connect's RPC "could not take", which may have failed before the broadcast or in
+  it; a failure Connect has no words for; a mech request that was paid for, or may have been;
   and one refused after a deposit for the mech, or the token approval for one, went out, or may have. With
   `auto_deposit` false, that last one is listed only when the answer names a deposit or an approval.
   A call is listed only under the command it arrived under, not one started since (a backgrounded `pearl`).
@@ -414,7 +415,8 @@ The policy sits in front of Connect's checks, never instead of them.
 - **Retries** of a call Connect was sent, or may have been, with the same `request_id` and identical arguments pass
   without a new prompt or spend, matching Connect's idempotency; the same id with different arguments is a new call.
   An approval of a call that wasn't sent (no connection to Connect included), or that Connect refused, is forgotten: also
-  of a mech request that only left a deposit with the mech, which a repeat can pay again.
+  of a mech request that only left a deposit with the mech, or the token approval for one, and of a send Connect's RPC
+  "could not take", because a repeat of these can send or pay again.
   The remembered approvals are kept in memory only, so `--resume` asks again.
 - **Refusals name their rule,** and the prompt tells the agent not to work around one (for example by switching
   from the Safe to the EOA).

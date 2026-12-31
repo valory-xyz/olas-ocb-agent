@@ -1028,4 +1028,4 @@ def test_the_starts_warnings_wait_for_an_open_question(tmp_path, capsys):
         assert capsys.readouterr().err == ""
     err = capsys.readouterr().err
     assert "Connect's tool list failed" in err and "no timing log" in err
-    assert "down" * TEXT_MAX not in err and f"({4 * TEXT_MAX} characters)" in err  # a long error is cut
+    assert "down" * TEXT_MAX not in err and f"({4 * TEXT_MAX} characters)" in err

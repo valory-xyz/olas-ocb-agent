@@ -671,11 +671,35 @@ def test_a_send_that_failed_after_it_went_out_is_remembered(asked_ws, monkeypatc
     assert note.format(tool) in rt.broker.command_killed()
 
 
+RPC_FAILED = "send failed: the RPC could not take the transaction (the cause is in Connect's log)"
+
+
+@pytest.mark.parametrize("tool", ["safe_transaction", "send_transaction"])
+@pytest.mark.parametrize(
+    ("answer", "counted"),
+    [
+        ({"isError": True, "content": [{"type": "text", "text": RPC_FAILED}]}, 2),
+        (ConnectError(f"HTTP 400: {RPC_FAILED}"), 2),
+        (ConnectError(f"initialize: {RPC_FAILED}", unsent=True), 0),
+        (ConnectError("HTTP 400: send failed: execution reverted"), 0),
+    ],
+)
+def test_a_send_the_rpc_failed_on_counts_but_is_asked_about_again(asked_ws, monkeypatch, tool, answer, counted):
+    """It may have been broadcast, but Connect frees its request_id: a repeat is a new send."""
+    rt, asked = asked_ws
+    before = rt.broker.value_sends
+    args = {k: v for k, v in TX.items() if k != "target"} | {"to": TX["target"]} if tool == "send_transaction" else TX
+    _call_twice(asked_ws, monkeypatch, answer, tool, args)
+    assert len(asked) == 2 and rt.broker.value_sends == before + counted
+    assert ("outcome is unknown" in rt.broker.command_killed()) == bool(counted)
+
+
 @pytest.mark.parametrize(
     ("said", "counted"),
     [
         ("rule 'mech-request-rejected': no", 0),
         ("only 3.0s left; nothing was sent", 0),
+        (RPC_FAILED, 0),  # these words are a send's only
         ("only 3.0s left; nothing was sent; its prepaid 5 stays in the mech balance", 2),
         ("rule 'mech-request-rejected': Auto-deposit did not clear the 402: deposited to 0x1", 2),
         ("this call's top-up needs; the request was not sent (only the token's approve was)", 2),
