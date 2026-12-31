@@ -59,10 +59,8 @@ DEFAULT_EXTRA_WRITE = [
 
 # The macOS system services a command may look up: each is here for the named tools that need it.
 MACH_SERVICES = (
-    "com.apple.SystemConfiguration.DNSConfiguration",  # curl, git, node, python: the resolvers for name lookup
-    "com.apple.SystemConfiguration.configd",  # uv, python (urllib): the system's proxy settings
     "com.apple.system.opendirectoryd.libinfo",  # git, python: the user's name and home directory
-    "com.apple.trustd.agent",  # curl, git, uv: HTTPS certificates
+    "com.apple.trustd.agent",  # uv: HTTPS certificates
 )
 NAME_LOOKUP_SOCKET = "/private/var/run/mDNSResponder"
 
