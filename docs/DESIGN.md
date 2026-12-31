@@ -394,12 +394,12 @@ The policy sits in front of Connect's checks, never instead of them.
   JSON-RPC error other than a protocol one: they may have run; an HTTP 4xx or a JSON-RPC protocol error ran
   nothing, except Connect's own answer that the transaction "may have been sent" or a mech deposit "may have
   landed", an HTTP 400 or `isError` result listed as unknown with its hash, or that a mech request was paid for or may
-  have been) and the one being sent at the kill.
+  have been, or left a deposit with the mech) and the one being sent at the kill.
   A call is listed only under the command it arrived under, not one started since (a backgrounded `pearl`).
 - **A call OCB can't decide on is refused** (`undecided-call`: reading it or asking about it
   failed, with the place in OCB), logged and reported like any other refusal.
-- **Beside an open question nothing else is printed:** the turn's output (the model's text, commands and their output,
-  blocked calls) is held back until the question closes. In that output, and in error messages, a character that can't
+- **Beside an open question OCB prints nothing else** (`screen.py`): the turn's output (the model's text, commands and
+  their output, blocked calls) and OCB's warnings are held back until the question closes. In that output, and in error messages, a character that can't
   be printed is a space, tabs and line breaks aside.
 - **Every decision is logged:** each policy decision on a call (read-only passes aside) is an `approval` event in
   the session JSONL: tool, request_id, a short summary in base units, `prompt` (the text as the user saw it, null when
@@ -418,7 +418,7 @@ The policy sits in front of Connect's checks, never instead of them.
 
 Any EVM chain in principle, 9 EVM chains out of the box (Ethereum, Gnosis, Polygon, Arbitrum, Optimism, Base, Celo,
 Mode, Robinhood). A value call's chain is the one it names: the prompt takes the native symbol, the price and the
-token list from it, and Connect refuses a chain it doesn't have. A mech request must name one. `chains.py` is data only (per
+token list from it, and Connect refuses a chain it doesn't have. In `ask`, a mech request must name one. `chains.py` is data only (per
 chain: the native symbol, a rough USD price and CoinGecko's name for it), used for the approval prompt's native amounts and
 token names, a `connect:` model's budget and the default native cap; other chains have a dollar figure only with `--native-usd`. Mech payment
 assets are read from the mech itself. A Connect that publishes its own chain list would make the table a fallback.

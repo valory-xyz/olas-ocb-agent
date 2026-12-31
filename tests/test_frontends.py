@@ -153,7 +153,7 @@ def test_cli_main_paths(connect_ws, mock, monkeypatch, capsys):
 
     def send(self, text, ui=None):
         if text == "boom":
-            raise ModelError("budget exhausted")
+            raise ModelError("budget\x1b[2J exhausted")
         if text == "stop":
             raise KeyboardInterrupt
         return real_send(self, text, ui)
@@ -161,7 +161,7 @@ def test_cli_main_paths(connect_ws, mock, monkeypatch, capsys):
     monkeypatch.setattr(cli.build.__globals__["Agent"], "send", send)
     assert cli.main(args) == 0
     out = capsys.readouterr().out
-    assert "model: " in out and "[model] budget exhausted" in out and "[interrupted]" in out
+    assert "model: " in out and "[model] budget [2J exhausted" in out and "[interrupted]" in out
     monkeypatch.setattr("builtins.input", lambda *a: (_ for _ in ()).throw(EOFError()))
     assert cli.main(args) == 0  # end of input ends the REPL
 
@@ -169,12 +169,12 @@ def test_cli_main_paths(connect_ws, mock, monkeypatch, capsys):
 def test_headless_model_error_exits_cleanly(connect_ws, mock, monkeypatch, capsys):
     class Broken:
         def query(self, messages, on_token=None):
-            raise ModelError("budget exhausted")
+            raise ModelError("budget\x1b[2J exhausted")
 
     real = cli.build
     monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": Broken()}))
     assert cli.main(["--dir", str(connect_ws), "--sandbox", "none", "-p", "hi"]) == 1
-    assert "[model] budget exhausted" in capsys.readouterr().err
+    assert "[model] budget [2J exhausted" in capsys.readouterr().err
 
 
 def test_litellm_model_prefers_what_openrouter_billed(monkeypatch):

@@ -16,7 +16,6 @@ import json
 import os
 import re
 import stat
-import sys
 import threading
 import time
 import uuid
@@ -27,6 +26,7 @@ from itertools import accumulate
 from pathlib import Path
 
 from .model import AnswerUnusable, ContextTooLarge
+from .screen import SCREEN
 from .shell import ELIDED, MAX_OUTPUT
 from .workspace import safe_dir, write_file
 
@@ -403,7 +403,7 @@ class TimingLog:
             except OSError as e:
                 if not self._warned:
                     self._warned = True
-                    print(f"ocb-agent: warning: timing log lines dropped: {self.path} ({e})", file=sys.stderr)
+                    SCREEN.warn(f"timing log lines dropped: {self.path} ({e})")
 
 
 @dataclass

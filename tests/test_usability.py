@@ -406,7 +406,7 @@ def test_an_unexpected_error_in_the_repl_is_one_line(tmp_path, monkeypatch, caps
 
     class Bad:
         def query(self, messages, on_token=None):
-            raise LookupError("model 'x' not found at the provider")
+            raise LookupError("model 'x' not found\x1b[2J at the provider")
 
     real = cli.build
     monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": Bad()}))
@@ -415,7 +415,9 @@ def test_an_unexpected_error_in_the_repl_is_one_line(tmp_path, monkeypatch, caps
         cli.main([*d, "-p", "hi"])
     replies = iter(["hi", "/exit"])
     monkeypatch.setattr("builtins.input", lambda *a: next(replies))
-    assert cli.main(d) == 0 and "[error] LookupError" in capsys.readouterr().out
+    assert cli.main(d) == 0
+    out = capsys.readouterr().out
+    assert "[error] LookupError" in out and "found [2J at" in out
 
 
 def test_cost_report_with_no_caps(tmp_path, connect_ws, mock):

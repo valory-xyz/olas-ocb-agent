@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import sys
 import threading
 import time
 import urllib.request
@@ -19,6 +18,7 @@ from . import __version__
 from .call_view import TokenName, clean_cut, is_address
 from .chains import OLAS_EVM_CHAINS
 from .connect_client import NO_REDIRECTS
+from .screen import SCREEN
 
 LISTS_URL = "https://tokens.coingecko.com/{slug}/all.json"
 LOOKUP_WAIT_S = 5.0  # how long a prompt waits for a token's name and decimals
@@ -36,7 +36,7 @@ READ_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeErr
 
 
 class RpcError(ValueError):
-    """An RPC's error answer: only its code, since its message may quote anything."""
+    """An RPC's error answer, by its code only."""
 
     def __init__(self, code):
         super().__init__("the RPC answered with an error")
@@ -50,14 +50,13 @@ class Warnings:
         self._said: set[str] = set()
 
     def __call__(self, what: str, why: Exception | str) -> None:
-        # an exception's text may quote the call, or an RPC's URL, which can hold a key; its number (an HTTP status, an
-        # RPC's error code) can't
+        # never an exception's text, which may quote the call, or an RPC's URL and its key; a numeric code can't
         code = getattr(why, "code", None)
         text = why if isinstance(why, str) else type(why).__name__ + (f" {code}" if isinstance(code, int) else "")
-        line = f"ocb-agent: warning: couldn't read {clean_cut(what)} ({clean_cut(text)})"
+        line = f"couldn't read {clean_cut(what)} ({clean_cut(text)})"
         if line not in self._said:
             self._said.add(line)
-            print(line, file=sys.stderr)
+            SCREEN.warn(line)
 
 
 def fetch_list(slug: str) -> bytes:

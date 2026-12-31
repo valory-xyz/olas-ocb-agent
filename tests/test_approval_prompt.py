@@ -32,6 +32,7 @@ from olas_ocb_agent.policy import (
     Policy,
 )
 from olas_ocb_agent.runtime import TERMS_TIMEOUT_S, build
+from olas_ocb_agent.token_names import Warnings
 
 TX = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "request_id": "r1"}
 OTHER = "0x" + "cd" * 20
@@ -44,7 +45,7 @@ class Terminal:
     def __init__(self, monkeypatch, capsys):
         self.keys, fd = os.openpty()
         self.stdin = os.fdopen(fd, "r")
-        self._capsys, self._out, self._drops = capsys, "", 0
+        self._capsys, self._out, self.err, self._drops = capsys, "", "", 0
         monkeypatch.setattr(sys, "stdin", self.stdin)
         drop = cli._drop_typed
 
@@ -59,7 +60,8 @@ class Terminal:
         time.sleep(0.05)  # the line discipline has it
 
     def out(self) -> str:
-        self._out += self._capsys.readouterr().out
+        out, err = self._capsys.readouterr()
+        self._out, self.err = self._out + out, self.err + err
         return self._out
 
     def wait_for(self, text: str, times: int = 1) -> None:
@@ -184,7 +186,7 @@ def test_a_line_typed_as_the_turn_ends_is_left_alone(terminal, monkeypatch):
     assert answer is cli.CLOSED and terminal.next_line() == "for the chat\n"
 
 
-def test_what_is_printed_beside_a_question_waits_for_its_end(terminal, capsys):
+def test_what_is_printed_beside_a_question_waits_for_its_end(terminal):
     ui = cli.console_ui()
     asking = Asking(Policy())
     terminal.wait_for("[y/N")
@@ -193,8 +195,9 @@ def test_what_is_printed_beside_a_question_waits_for_its_end(terminal, capsys):
     ui.on_observation({"output": "one\x1b[1A\ttwo\r\nthree\u202e", "returncode": 0})
     ui.on_info("a note\x9b")
     cli._note("[blocked] x")
+    Warnings()("a list", "down")
     shown = terminal.out()
-    assert shown.endswith("min] ")  # nothing after the question
+    assert shown.endswith("min] ") and terminal.err == ""  # nothing after the question
     terminal.type("n\n")
     asking.result()
     after = terminal.out()[len(shown) :]
@@ -203,8 +206,23 @@ def test_what_is_printed_beside_a_question_waits_for_its_end(terminal, capsys):
     assert places == sorted(places)
     own = re.sub(r"\x1b\[\d*m", "", after)  # OCB's own colours
     assert not [c for c in own if not c.isprintable() and c not in "\n\t"]
+    assert terminal.err == "[blocked] x\nocb-agent: warning: couldn't read a list (down)\n"
     ui.on_token("at once")
     assert "at once" in terminal.out()[len(shown) + len(after) :]
+
+
+def test_a_question_that_fails_holds_nothing_back(terminal, monkeypatch):
+    def broken(*args):
+        ui.on_info("during")
+        cli.SCREEN.write("x", SimpleNamespace(write=lambda text: raise_(OSError("closed"))))
+        ui.on_info("still during")
+        raise OSError("the terminal is gone")
+
+    ui = cli.console_ui(color=False)
+    monkeypatch.setattr(cli, "_read_line", broken)
+    assert decide(Policy(approver=cli.approver), "safe_transaction", TX).by == "undecided-call"
+    ui.on_info("after")
+    assert terminal.out().endswith("during\nstill during\nafter\n")
 
 
 def test_a_line_sent_in_parts_is_read_whole(terminal):
@@ -596,22 +614,25 @@ MECH = {"chain": "gnosis", "priority_mech": LLM_MECH, "tool": "t", "prompt": "p"
 
 
 @pytest.mark.parametrize(
-    ("said", "paid"),
+    ("said", "remembered", "counted"),
     [
-        ("the mech failed the request and was paid for it: 1: x (fault: mech). payment 5", True),
-        ("rule 'mech-answer-unknown': reset; pending_request_ids: ['1'] (mech_result collects it)", True),
-        ("request 'm1' failed (reset), so this server cannot tell whether it was paid for.", True),
-        ("mech request failed: an error Connect doesn't repeat", True),
-        ("mech request 'm1' is already in flight; retry shortly", False),
+        ("the mech failed the request and was paid for it: 1: x (fault: mech). payment 5", True, True),
+        ("rule 'mech-answer-unknown': reset; pending_request_ids: ['1'] (mech_result collects it)", True, True),
+        ("request 'm1' failed (reset), so this server cannot tell whether it was paid for.", True, True),
+        ("mech request failed: an error Connect doesn't repeat", True, True),
+        ("only 3.0s left; nothing was sent; its prepaid 5 stays in the mech balance", False, True),
+        ("mech request 'm1' is already in flight; retry shortly", False, False),
     ],
 )
-def test_a_mech_request_that_may_have_been_paid_is_remembered(asked_ws, monkeypatch, said, paid):
+def test_a_mech_request_that_may_have_been_paid_is_remembered(asked_ws, monkeypatch, said, remembered, counted):
     rt, asked = asked_ws
-    before, answer = rt.broker.value_sends, {"isError": True, "content": [{"type": "text", "text": said}]}
+    before = rt.broker.value_sends
+    # Connect sends data beside some of these texts
+    answer = {"isError": True, "content": [{"type": "text", "text": said}], "structuredContent": {"payment": 5}}
     _call_twice(asked_ws, monkeypatch, answer, "mech_request", MECH)
-    assert len(asked) == (1 if paid else 2) and rt.broker.value_sends - before == (2 if paid else 0)
+    assert len(asked) == (1 if remembered else 2) and rt.broker.value_sends - before == (2 if counted else 0)
     note = rt.broker.command_killed()
-    assert ("mech_request (request_id m1)" in note and "outcome is unknown" in note) if paid else note == ""
+    assert ("mech_request (request_id m1)" in note and "outcome is unknown" in note) if counted else note == ""
     _call_twice(asked_ws, monkeypatch, answer, "safe_transaction", TX)  # these words are a mech request's only
     assert rt.broker.command_killed() == ""
 
@@ -718,7 +739,7 @@ def test_an_unsent_script_call_is_logged_as_it_was_asked_about(asked_ws):
     assert f"{10**18} wei" in events[0]["summary"]
 
 
-def test_a_decision_missing_from_the_session_log_is_said(capsys):
+def test_a_decision_missing_from_the_session_log_is_said(monkeypatch, capsys):
     def full(event):
         raise OSError("no space left on device: /home/someone")
 
@@ -726,8 +747,10 @@ def test_a_decision_missing_from_the_session_log_is_said(capsys):
     assert decide(p, "safe_transaction", TX).allowed
     p.unsent("safe_transaction", TX, "mcp", "why", TURN_ENDED)
     allowed, refused = capsys.readouterr().err.splitlines()
-    assert "the session log is missing a call that was allowed (OSError)" in allowed
-    assert "the session log is missing a call that was refused (OSError)" in refused
+    assert "the session log is missing that safe_transaction (request_id r1) was allowed (OSError)" in allowed
+    assert "the session log is missing that safe_transaction (request_id r1) was refused (OSError)" in refused
+    monkeypatch.setattr(sys, "stderr", SimpleNamespace(write=lambda text: raise_(OSError("full too"))))
+    assert decide(p, "safe_transaction", TX).allowed
     events = []
     d = decide(Policy(mode="deny", on_decision=events.append), "safe_transaction", [1])
     assert not d.allowed and [(e["by"], e["request_id"]) for e in events] == [("mode-deny", None)]

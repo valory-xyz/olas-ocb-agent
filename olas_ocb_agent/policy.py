@@ -13,7 +13,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import sys
 import threading
 import time
 import traceback
@@ -27,6 +26,7 @@ from .call_view import (
     Surface,
     TokenName,
     chain_of,
+    clean_cut,
     one_line,
     read_argument,
     refusal,
@@ -35,6 +35,7 @@ from .call_view import (
     view_call,
 )
 from .caps import SessionCaps
+from .screen import SCREEN
 
 # One deadline for a broker call: an unanswered approval is refused when it passes; the agent's shell
 # command waits for the broker meanwhile (shell.py `hold`).
@@ -73,6 +74,7 @@ UNANSWERED = {
 
 UNDECIDED = "undecided-call"  # the policy's own rule: reading the call or asking about it failed
 BY_USER = "user"  # `Decision.by` for the user's yes
+BY_READ_ONLY = "read-only"  # and for a tool that only reads
 
 Closed = Callable[[], "str | None"]  # None while the question may stay open, else the refusal's rule
 Approver = Callable[[str, Closed], "bool | str"]
@@ -164,8 +166,7 @@ class Policy:
             self.end_turn()
 
     def closed(self, turn: int | None) -> str | None:
-        """The rule that turn's open question is refused by; None while the turn runs. A call that comes later is
-        refused as TURN_ENDED, whichever rule this is (see `_ask`)."""
+        """The rule that turn's open question is refused by; None while the turn runs."""
         with self._turns:
             if turn is None or turn != self._turn:
                 return TURN_ENDED
@@ -208,16 +209,15 @@ class Policy:
     def _record(self, tool: str, args: dict, surface: Surface, d: Decision, wait_s: float) -> None:
         """The decision in `log`, and in the session log unless it is a read. A failed write never changes it."""
         self.log.append({"tool": tool, "args": args, "allowed": d.allowed, "rule": d.rule})
-        if d.by == "read-only" or self.on_decision is None:
+        if d.by == BY_READ_ONLY or self.on_decision is None:
             return
         try:
             self.on_decision(self.event(tool, args, surface, d, wait_s))
         except Exception as e:  # noqa: BLE001 - a full disk, say
+            rid = args.get("request_id") if isinstance(args, dict) else None
+            call = f"{clean_cut(tool)} (request_id {clean_cut(rid) or 'none'})"
             outcome = "allowed" if d.allowed else "refused"
-            print(
-                f"ocb-agent: warning: the session log is missing a call that was {outcome} ({type(e).__name__})",
-                file=sys.stderr,
-            )
+            SCREEN.warn(f"the session log is missing that {call} was {outcome} ({type(e).__name__})")
 
     def event(self, tool: str, args: dict, surface: Surface, d: Decision, wait_s: float) -> dict:
         """The session log's record of a decision: the tool, its request_id, a one-line summary in base units, the
@@ -241,7 +241,7 @@ class Policy:
 
     def _check(self, tool: str, args: dict, reason: str | None, turn: int | None, surface: Surface) -> Decision:
         if tool in self.read_only and tool not in VALUE_TOOLS:
-            return Decision(True, by="read-only")
+            return Decision(True, by=BY_READ_ONLY)
         if self.mode == "deny":
             return Decision(False, "broker: value calls disabled for this session (approval mode 'deny')", "mode-deny")
         if tool == "sign_message" and not self.caps.allow_sign_message:

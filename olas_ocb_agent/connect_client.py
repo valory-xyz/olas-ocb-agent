@@ -245,11 +245,15 @@ class ConnectClient:
         return json.loads(body) if body.strip() else {}
 
 
+def result_text(res: dict) -> str:
+    """A tool result's text, whatever data comes with it."""
+    return "\n".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+
+
 def decode_tool_result(res: dict):
     if "structuredContent" in res and res["structuredContent"] is not None:
         return res["structuredContent"]
-    texts = [c.get("text", "") for c in res.get("content", []) if c.get("type") == "text"]
-    text = "\n".join(texts)
+    text = result_text(res)
     try:
         return json.loads(text)
     except ValueError:

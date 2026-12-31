@@ -91,8 +91,7 @@ def clean(text) -> str:
 
 
 def printable(text: str) -> str:
-    """Text of several lines that is safe in the user's terminal: a space for each character that isn't printable,
-    except newlines and tabs."""
+    """Text that is safe in the user's terminal, with its line breaks and tabs kept."""
     return "".join(c if c.isprintable() or c in "\n\t" else " " for c in text)
 
 

@@ -44,6 +44,7 @@ from .policy import (
     Closed,
 )
 from .runtime import SessionNotFound, build, list_sessions, session_started
+from .screen import SCREEN
 from .workspace import CACHE_VARS, discover_connect_workspace
 
 DIM, BOLD, YEL, RED, RST = "\033[2m", "\033[1m", "\033[33m", "\033[31m", "\033[0m"
@@ -58,39 +59,6 @@ DEFAULT_MODEL = "connect:chat"
 def palette(on: bool) -> tuple[str, str, str, str, str]:
     """(DIM, BOLD, YEL, RED, RST) when `on`, else five empty strings: no ANSI codes in a pipe or a file."""
     return (DIM, BOLD, YEL, RED, RST) if on else ("",) * 5
-
-
-class _Screen:
-    """What is printed beside a question: held back while one is open, so that nothing comes after what it shows."""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._held: list | None = None  # (stream, text) in order while a question is open
-
-    def write(self, text: str, stream=None) -> None:
-        stream = stream or sys.stdout
-        with self._lock:
-            if self._held is not None:
-                self._held.append((stream, text))
-                return
-            stream.write(text)
-            stream.flush()
-
-    @contextlib.contextmanager
-    def question(self):
-        with self._lock:
-            self._held = []
-        try:
-            yield
-        finally:
-            with self._lock:
-                held, self._held = self._held, None
-                for stream, text in held:
-                    stream.write(text)
-                    stream.flush()
-
-
-SCREEN = _Screen()
 
 
 @SCREEN.question()

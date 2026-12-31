@@ -24,11 +24,13 @@ from connect.mech_types import (
     MechDeliveryFailed,
     MechDepositUnknown,
     MechError,
+    MechNoTimeLeft,
     MechRequestInFlight,
     PricedMech,
     answer_lost,
     nothing_to_replay,
     spend_uncertain,
+    time_left,
 )
 from connect.signer import Signer, SignerError
 from connect.simulate import NATIVE_LOG_ADDRESS
@@ -40,7 +42,7 @@ from eth_keys import keys
 from hexbytes import HexBytes
 from policy_calls import transfer, transfer_from, word, yes
 
-from olas_ocb_agent.broker import Broker, mech_paid, send_unknown
+from olas_ocb_agent.broker import MECH_PREPAID_WORDS, Broker, mech_paid, send_unknown
 from olas_ocb_agent.call_view import HIDDEN, REST_ARGUMENTS, MechTerms, TokenName, view_call
 from olas_ocb_agent.caps import SessionCaps
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError
@@ -232,6 +234,7 @@ def rig():
         tools=tools,
         upstream=upstream,
         policy=policy,
+        broker=broker,
         client=ConnectClient(broker.url, broker.token),
         signer=app.signer.address,
         recorded=recorded,
@@ -429,8 +432,23 @@ def test_a_mech_request_that_was_or_may_have_been_paid_is_recognised():
     ]
     assert [mech_paid("mech_request", str(e)) for e in paid] == [True] * 4
     assert send_unknown(str(MechDepositUnknown(DIGEST)))
+    late = MagicMock(prefunded=SimpleNamespace(amount=5))
+    with pytest.raises(MechNoTimeLeft) as prepaid:
+        time_left(time.monotonic(), 1, MagicMock(), late)
+    assert MECH_PREPAID_WORDS in str(prepaid.value) and not mech_paid("mech_request", str(prepaid.value))
     unpaid = [MechRequestInFlight("mech request 'r1' is already in flight; retry shortly"), nothing_to_replay("r1")]
     assert not any(mech_paid("mech_request", str(e)) or send_unknown(str(e)) for e in unpaid)
+
+
+def test_a_failed_delivery_is_remembered_and_counted(rig, monkeypatch):
+    """Connect sends data beside this error's text."""
+    failed = MechDeliveryFailed({"request_ids": ["1"], "failed_runs": {"1": {"error": "x"}}, "payment": 5}, "gnosis", A)
+    monkeypatch.setattr(MechService, "request", MagicMock(side_effect=failed))
+    args, before = BASE["mech_request"] | {"request_id": "r1"}, rig.broker.value_sends
+    rig.decisions.clear(), rig.policy.approved.clear()
+    answers = [rig.client.call_tool_raw("mech_request", args) for _ in range(2)]
+    assert all(a["isError"] and a["structuredContent"] for a in answers)
+    assert [d.by for d in rig.decisions] == ["user", "approved-before"] and rig.broker.value_sends == before + 2
 
 
 def test_a_mech_request_without_a_chain_is_refused(rig):

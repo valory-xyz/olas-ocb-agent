@@ -25,8 +25,9 @@ from urllib.parse import urlsplit
 from . import __version__
 from .call_view import Surface, read_argument
 from .caps import cap_rule, explain
-from .connect_client import ConnectClient, ConnectError, decode_tool_result
+from .connect_client import ConnectClient, ConnectError, decode_tool_result, result_text
 from .policy import (
+    BY_READ_ONLY,
     BY_USER,
     REST_READ_ROUTES,
     REST_VALUE_ROUTES,
@@ -74,6 +75,8 @@ MECH_PAID_WORDS = (
     "cannot tell whether it was paid for",
     "mech request failed: ",  # a failure after the request started, whose spend Connect doesn't know
 )
+# a deposit for the mech went out, but no request did: Connect frees the request_id, so a repeat can pay
+MECH_PREPAID_WORDS = "stays in the mech balance"
 TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
 
@@ -82,9 +85,9 @@ def send_unknown(text) -> bool:
     return isinstance(text, str) and any(w in text for w in SEND_UNKNOWN_WORDS)
 
 
-def mech_paid(tool: str, text) -> bool:
+def mech_paid(tool: str, text: str) -> bool:
     """Whether Connect's error answer to a mech request says it was paid for, or may have been."""
-    return tool == "mech_request" and isinstance(text, str) and any(w in text for w in MECH_PAID_WORDS)
+    return tool == "mech_request" and any(w in text for w in MECH_PAID_WORDS)
 
 
 def hash_in(text: str) -> str | None:
@@ -335,7 +338,7 @@ class Broker:
         if rule is None:
             return None, res
         why = KILLED if rule == COMMAND_KILLED else UNANSWERED[rule]
-        if d.by != "read-only":
+        if d.by != BY_READ_ONLY:
             self.policy.unsent(name, args, surface, why, rule)  # outside the upstream lock: it writes the session log
             self.refused(name, args, why)
         return why, None
@@ -354,7 +357,7 @@ class Broker:
                     self._sending = (name, rid, command)
             if killed:
                 return COMMAND_KILLED, None
-            res, ok, lost, tx = None, False, False, None
+            res, ok, lost, prepaid, tx = None, False, False, False, None
             try:
                 res = call()
                 failed = isinstance(res, dict) and res.get("isError")
@@ -362,10 +365,11 @@ class Broker:
                 if ok:
                     tx = tx_hash_of(res)
                 elif failed and name in VALUE_TOOLS:  # Connect's own answer may say that it was sent, or paid
-                    text = decode_tool_result(res)
+                    text = result_text(res)
                     if send_unknown(text):
                         lost, tx = True, hash_in(text)
                     lost = lost or mech_paid(name, text)
+                    prepaid = name == "mech_request" and MECH_PREPAID_WORDS in text
             except BaseException as e:
                 lost = name in VALUE_TOOLS and not ran_nothing(e)  # it may have run: its outcome is unknown
                 tx = hash_in(str(e)) if lost else None
@@ -378,8 +382,9 @@ class Broker:
                     self._sending = None
                     # sent (answered, or its outcome unknown): named in the kill note, even if the kill came while it
                     # was sent; only in its own command's list, not in one started since it arrived
-                    self.value_sends += ok or lost
-                    if (ok or lost) and self._command == command:
+                    went_out = ok or lost or prepaid
+                    self.value_sends += went_out
+                    if went_out and self._command == command:
                         self._sent.append((name, rid, tx, ok))
             return None, res
 
