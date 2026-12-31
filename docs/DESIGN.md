@@ -66,13 +66,15 @@ exist, the stopgap goes:
           connect server :8716 (keys, guardrail, signing, audit log)
 ```
 
-**Pearl Connect** is the local server the agent works through. It custodies the agent EOA key, signs and
-broadcasts, and applies a guardrail: delegatecall and self-calls are never allowed, plus operator rules
-(`unrestricted` or a per-chain whitelist), integrity-checked so a hand-edit resets them to safe defaults. It exposes
-MCP tools (`wallet_info`, `safe_transaction`, `send_transaction`, `preflight_transaction`, `transaction_status`,
-`sign_message`, `mech_tools`, `mech_request`, `mech_result`) and REST routes for scripts (`signer_client.py`), and it
-already writes the workspace files harnesses read (`AGENTS.md`, `CLAUDE.md`, skills, `.mcp.json`). The agent
-consumes those same files, so Connect needs nothing agent-specific.
+**Pearl Connect** is the local server the agent works through. It custodies the agent EOA key, signs and broadcasts,
+and applies a guardrail to the transactions it sends: delegatecall and self-calls are never allowed, from Connect vTBD
+also when they are wrapped in a Multicall3 batch or pre-approved with `approveHash`. On top come operator rules
+(`unrestricted` or a per-chain whitelist), integrity-checked so a hand-edit resets them to safe defaults. The
+guardrail doesn't check raw signatures (`sign_message`), which OCB refuses unless it is started with
+`--allow-sign-message`. Connect exposes MCP tools (`wallet_info`, `safe_transaction`, `send_transaction`,
+`preflight_transaction`, `transaction_status`, `sign_message`, `mech_tools`, `mech_request`, `mech_result`) and REST
+routes for scripts (`signer_client.py`), and it already writes the workspace files harnesses read (`AGENTS.md`,
+`CLAUDE.md`, skills, `.mcp.json`). The agent consumes those same files, so Connect needs nothing agent-specific.
 
 **Why the broker and the sandbox exist:** Connect's token sits in the workspace's `.mcp.json`, and
 `signer_client.py` reads it from any script the agent runs. A harness's "don't read it" rule is an instruction, not
