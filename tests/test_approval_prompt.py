@@ -20,6 +20,7 @@ from mock_connect.server import LLM_MECH
 from policy_calls import approve, decide, raise_, transfer, wait_until, yes
 
 from olas_ocb_agent import cli, connect_client
+from olas_ocb_agent.agent import TimingLog
 from olas_ocb_agent.call_view import TokenName
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError
 from olas_ocb_agent.policy import (
@@ -186,7 +187,7 @@ def test_a_line_typed_as_the_turn_ends_is_left_alone(terminal, monkeypatch):
     assert answer is cli.CLOSED and terminal.next_line() == "for the chat\n"
 
 
-def test_what_is_printed_beside_a_question_waits_for_its_end(terminal):
+def test_what_is_printed_beside_a_question_waits_for_its_end(terminal, tmp_path):
     ui = cli.console_ui()
     asking = Asking(Policy())
     terminal.wait_for("[y/N")
@@ -196,6 +197,7 @@ def test_what_is_printed_beside_a_question_waits_for_its_end(terminal):
     ui.on_info("a note\x9b")
     cli._note("[blocked] x")
     Warnings()("a list", "down")
+    TimingLog(tmp_path).write("command", {})  # a directory: it can't be written
     shown = terminal.out()
     assert shown.endswith("min] ") and terminal.err == ""  # nothing after the question
     terminal.type("n\n")
@@ -206,7 +208,9 @@ def test_what_is_printed_beside_a_question_waits_for_its_end(terminal):
     assert places == sorted(places)
     own = re.sub(r"\x1b\[\d*m", "", after)  # OCB's own colours
     assert not [c for c in own if not c.isprintable() and c not in "\n\t"]
-    assert terminal.err == "[blocked] x\nocb-agent: warning: couldn't read a list (down)\n"
+    blocked, lookup, timing = terminal.err.splitlines()
+    assert blocked == "[blocked] x" and lookup == "ocb-agent: warning: couldn't read a list (down)"
+    assert "timing log lines dropped" in timing
     ui.on_token("at once")
     assert "at once" in terminal.out()[len(shown) + len(after) :]
 
@@ -214,7 +218,8 @@ def test_what_is_printed_beside_a_question_waits_for_its_end(terminal):
 def test_a_question_that_fails_holds_nothing_back(terminal, monkeypatch):
     def broken(*args):
         ui.on_info("during")
-        cli.SCREEN.write("x", SimpleNamespace(write=lambda text: raise_(OSError("closed"))))
+        for error in (OSError("full"), ValueError("I/O operation on closed file")):
+            cli.SCREEN.write("x", SimpleNamespace(write=lambda text, error=error: raise_(error)))
         ui.on_info("still during")
         raise OSError("the terminal is gone")
 
@@ -749,8 +754,11 @@ def test_a_decision_missing_from_the_session_log_is_said(monkeypatch, capsys):
     allowed, refused = capsys.readouterr().err.splitlines()
     assert "the session log is missing that safe_transaction (request_id r1) was allowed (OSError)" in allowed
     assert "the session log is missing that safe_transaction (request_id r1) was refused (OSError)" in refused
-    monkeypatch.setattr(sys, "stderr", SimpleNamespace(write=lambda text: raise_(OSError("full too"))))
-    assert decide(p, "safe_transaction", TX).allowed
+    decide(Policy(mode="deny", on_decision=full), "x\n\x1b[2Jy", [1])  # not an object
+    assert "is missing that x [2Jy (request_id none) was refused" in capsys.readouterr().err
+    for error in (OSError("full too"), ValueError("I/O operation on closed file")):
+        monkeypatch.setattr(sys, "stderr", SimpleNamespace(write=lambda text, error=error: raise_(error)))
+        assert decide(p, "safe_transaction", TX | {"request_id": str(error)}).by == "user"
     events = []
     d = decide(Policy(mode="deny", on_decision=events.append), "safe_transaction", [1])
     assert not d.allowed and [(e["by"], e["request_id"]) for e in events] == [("mode-deny", None)]
