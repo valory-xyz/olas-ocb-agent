@@ -149,16 +149,16 @@ class Broker:
                     return self._send(404, {"detail": f"broker: route {path} not exposed"})
                 if target.query:
                     path += f"?{target.query}"
-                with broker.counting():  # a read waits on the upstream lock too: a hold like any other
+                # a read waits on the upstream lock too: a hold like any other. An OSError here is a client that is gone
+                with broker.counting(), contextlib.suppress(OSError):
                     try:
                         with broker._lock:
                             self._send(200, broker.upstream.rest("GET", path))
                     except ConnectError as e:
                         self._send(400, {"detail": explain(str(e))})
                     except Exception as e:  # noqa: BLE001 - an answer that is cut short or isn't JSON, or a crash
-                        with contextlib.suppress(OSError):  # unless the client is gone
-                            # the error's name only: its text may quote the request sent to Connect
-                            self._send(502, {"detail": f"broker: could not read Connect's answer: {type(e).__name__}"})
+                        # the error's name only: its text may quote the request sent to Connect
+                        self._send(502, {"detail": f"broker: could not read Connect's answer: {type(e).__name__}"})
 
             def do_POST(self):
                 with broker.counting():

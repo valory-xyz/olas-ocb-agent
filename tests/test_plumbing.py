@@ -136,24 +136,28 @@ def _idle(b, within: float = 5.0) -> bool:
     return not b.busy()
 
 
-def _get(broker, target: str, seen: list) -> tuple[int, bytes, list]:
-    """GET `target` as it is written, without a client that tidies it, and what the broker then sent to Connect."""
+def _get(broker, target: str) -> tuple[int, bytes]:
+    """GET `target` as it is written, without a client that tidies it: the status and the whole answer."""
     host, port = broker.server.server_address[:2]
-    seen.clear()
     with socket.create_connection((host, port), timeout=10) as s:
         s.sendall(f"GET {target} HTTP/1.0\r\nAuthorization: Bearer {broker.token}\r\n\r\n".encode())
         answer = b"".join(iter(lambda: s.recv(65536), b""))
-    return int(answer.split()[1]), answer, list(seen)
+    return int(answer.split()[1]), answer
 
 
 @pytest.fixture
 def reads(connect_ws, mock):
-    """A real broker and client, and the URL of every request the client makes."""
+    """GET a target from a real broker: the status, the answer, and the URL of every request its client then made."""
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
     client, seen = rt.broker.upstream, []
     http = client._http
     client._http = lambda url, *a, **k: (seen.append(url), http(url, *a, **k))[1]
-    yield lambda target: _get(rt.broker, target, seen)
+
+    def read(target):
+        seen.clear()
+        return *_get(rt.broker, target), list(seen)
+
+    yield read
     rt.close()
 
 
@@ -190,6 +194,7 @@ def test_a_read_target_is_percent_encoded(reads, target):
     [
         (b"HTTP/1.0 200 OK\r\nContent-Length: 99\r\n\r\n{}", b"IncompleteRead"),
         (b"HTTP/1.0 200 OK\r\n\r\n<html>", b"JSONDecodeError"),
+        (b"HTTP/1.0 200 OK\r\n\r\n\xff\xfe", b"UnicodeDecodeError"),
         (b"nonsense\r\n\r\n", b"BadStatusLine"),
     ],
 )
@@ -208,10 +213,10 @@ def test_a_read_answers_when_connects_answer_is_unusable(answer, why):
         client = ConnectClient(f"http://127.0.0.1:{connect.server_address[1]}/mcp/", "t")
         b = Broker(client, Policy(mode="auto")).start()
         try:
-            code, body, _ = _get(b, "/wallet", [])
+            code, body = _get(b, "/wallet")
         finally:
             b.stop()
-    assert code == 502 and b"could not read Connect's answer: " + why in body
+    assert code == 502 and body.endswith(b"could not read Connect's answer: " + why + b'"}')
 
 
 def test_a_failed_request_isnt_quoted():
@@ -220,7 +225,7 @@ def test_a_failed_request_isnt_quoted():
 
     b = Broker(ConnectClient("http://127.0.0.1:1/mcp/", "secret\n"), Policy(mode="auto")).start()
     try:
-        read = _get(b, "/wallet", [])[1].decode()
+        read = _get(b, "/wallet")[1].decode()
         listed = json.dumps(_req(b.url, b.token, "POST", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
     finally:
         b.stop()
@@ -228,7 +233,8 @@ def test_a_failed_request_isnt_quoted():
         assert "the request to Connect failed: ValueError" in answer and "secret" not in answer
 
 
-def test_a_read_whose_client_is_gone_ends_quietly():
+@pytest.mark.parametrize("refusal", [None, ConnectError("HTTP 403: no")])
+def test_a_read_whose_client_is_gone_ends_quietly(refusal):
     from olas_ocb_agent.broker import Broker
     from olas_ocb_agent.policy import Policy
 
@@ -238,6 +244,8 @@ def test_a_read_whose_client_is_gone_ends_quietly():
         def rest(self, method, path, body=None):
             asked.set()
             gone.wait(10)
+            if refusal:
+                raise refusal
             return {}
 
     b = Broker(Slow(), Policy(mode="auto")).start()

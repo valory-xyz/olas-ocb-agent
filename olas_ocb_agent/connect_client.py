@@ -151,7 +151,9 @@ class ConnectClient:
             raise ConnectError(f"HTTP {e.code}: {detail}") from None
         except OSError as e:  # refused, reset, timed out: the connect server isn't reachable
             raise ConnectError(f"connect server unreachable: {e}") from None
-        except ValueError as e:  # a header that can't be sent, or an answer that isn't UTF-8: the text may quote either
+        except UnicodeDecodeError:  # Connect answered: not a failed request
+            raise
+        except ValueError as e:  # a header that can't be sent: the text may quote it
             raise ConnectError(f"the request to Connect failed: {type(e).__name__}") from None
 
     @staticmethod
