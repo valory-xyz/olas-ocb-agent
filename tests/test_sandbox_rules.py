@@ -216,7 +216,7 @@ def failure(session, cmd: str, control_dir: str = ".") -> tuple[str, bool]:
         if control_failed:
             errors.append(f"outside: {cmd}: {why}")
         elif (r := session.run(cmd))["returncode"] != 0:
-            errors.append(f"{cmd}: {r['output']}")
+            errors.append(f"{cmd}: {r}")
         else:
             return "", False
     return "\n".join(errors), control_failed
@@ -353,7 +353,7 @@ def test_macos_commands_look_up_no_other_service(session):
     cmd = "command -v scutil && echo list | scutil"  # the keys of the system configuration service, which only that service can list
     assert "subKey" in outside(cmd).stdout
     r = session.run(cmd)
-    assert "/scutil" in r["output"] and 0 <= r["returncode"] < 126, r  # it is there, and it started
+    assert "/scutil" in r["output"] and 0 <= r["returncode"] < 126, r  # 126 and 127: the shell couldn't start it
     assert "subKey" not in r["output"]
 
 
