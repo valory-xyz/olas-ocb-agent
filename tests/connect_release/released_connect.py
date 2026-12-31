@@ -38,6 +38,7 @@ from connect.signer import Signer, SignerError
 from connect.signer_errors import SendUnknown
 from connect.simulate import NATIVE_LOG_ADDRESS
 from connect.simulate import TRANSFER as TRANSFER_EVENT
+from connect.texts import MINED_REVERT, tool_failed
 from eth_abi import decode
 from eth_account import Account
 from eth_account.typed_transactions import TypedTransaction
@@ -49,7 +50,15 @@ from mech_client.services import marketplace_service
 from mech_client.services.marketplace_service import MarketplaceService
 from policy_calls import transfer, transfer_from, wait_until, word, yes
 
-from olas_ocb_agent.broker import MECH_DEPOSIT_WORDS, Broker, mech_deposited, mech_paid, send_unknown
+from olas_ocb_agent.broker import (
+    MECH_DEPOSIT_WORDS,
+    Broker,
+    mech_deposited,
+    mech_paid,
+    reverted_tx,
+    send_unknown,
+    unworded,
+)
 from olas_ocb_agent.call_view import HIDDEN, REST_ARGUMENTS, MechTerms, TokenName, view_call
 from olas_ocb_agent.caps import SessionCaps
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError
@@ -438,19 +447,31 @@ def test_a_mech_request_that_was_or_may_have_been_paid_is_recognised():
     )
 
 
+@pytest.mark.parametrize("tool", sorted(VALUE_TOOLS))
+def test_an_error_after_a_send_is_recognised(tool):
+    """Connect's fixed answer to a failure it has no words for, and its answer to a mined revert."""
+    assert unworded(tool, tool_failed(tool))
+    sends = tool in ("safe_transaction", "send_transaction")
+    assert reverted_tx(tool, MINED_REVERT(DIGEST, "no")) == (DIGEST if sends else None)
+
+
 def test_a_mech_request_refused_after_a_deposit_is_recognised():
     """Where Connect's words don't say whether it deposited, unless the call lets it deposit nothing."""
     # mech-client raises this one deep in its HTTP exchange with the mech: only its words are checked
     assert MECH_DEPOSIT_WORDS[1] in inspect.getsource(marketplace_service)
-    late = MagicMock(prefunded=SimpleNamespace(amount=5))
-    with pytest.raises(MechNoTimeLeft) as prepaid:
-        time_left(time.monotonic(), 1, MagicMock(), late)
-    assert mech_deposited("mech_request", {"auto_deposit": False}, str(prepaid.value))
+
+    def out_of_time(deposited: int) -> str:
+        with pytest.raises(MechNoTimeLeft) as e:
+            time_left(time.monotonic(), 1, MagicMock(), MagicMock(prefunded=SimpleNamespace(amount=deposited)))
+        return str(e.value)
+
+    prepaid, unseen = out_of_time(5), out_of_time(0)  # it may not see the deposit it made
+    assert mech_deposited("mech_request", {"auto_deposit": False}, prepaid)
     rejected = refusal(NonceRefused(RULE_REQUEST_REJECTED, "no"), "")
     failed = [not_bought(RuntimeError("x"), "a request", posted=posted, note="") for posted in (False, True)]
-    for text in map(str, (prepaid.value, rejected, *failed)):
+    for text in map(str, (prepaid, unseen, rejected, *failed)):
         assert mech_deposited("mech_request", {}, text) and not mech_paid("mech_request", text)
-    assert not any(mech_deposited("mech_request", {"auto_deposit": False}, str(e)) for e in (rejected, *failed))
+    assert not any(mech_deposited("mech_request", {"auto_deposit": False}, str(e)) for e in (unseen, rejected, *failed))
 
 
 def test_a_mech_request_that_fails_on_its_way_is_told_by_connects_words(rig, monkeypatch):
@@ -462,6 +483,14 @@ def test_a_mech_request_that_fails_on_its_way_is_told_by_connects_words(rig, mon
     def said() -> str:
         return rig.client.call_tool_raw("mech_request", BASE["mech_request"])["content"][0]["text"]
 
+    lookup = socket.getaddrinfo
+
+    def local_only(host, *args, **kwargs):  # else mech-client finds public endpoints for the chain, and asks them
+        if host not in ("127.0.0.1", "localhost"):
+            raise socket.gaierror(f"no lookup of {host} in a test")
+        return lookup(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", local_only)
     on_chain = functools.partialmethod(rig.mech_request, legacy_on_chain=True)  # needs no mech to answer
     monkeypatch.setattr(MechService, "request", on_chain)
     info = marketplace_service.MechInfo(A, 1, PaymentType.NATIVE, 1)

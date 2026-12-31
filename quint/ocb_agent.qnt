@@ -521,7 +521,6 @@ module ocb_agent {
   // the agent never sees a timeout for a call that is then sent: no call is sent after its command was reported timed
   // out, and every call the command sent before the kill is named in the kill note
   val inv6_noTimeoutThenSent = not(t.lateSend) and not(t.unnoted)
-  // and only those: an earlier command's call isn't the killed one's
   val inv6_noteOwnCalls = not(t.misnoted)
   // a hold never shortens the command's own budget: below the hard cap, a kill comes only after T_SHELL ticks of
   // the command's own work

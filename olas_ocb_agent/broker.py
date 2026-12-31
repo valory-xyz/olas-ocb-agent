@@ -50,6 +50,15 @@ class Ticket(NamedTuple):
     turn: int | None  # the turn; None between turns
 
 
+class Sent(NamedTuple):
+    """A value call that went out, or may have."""
+
+    tool: str
+    request_id: object
+    tx: str | None
+    answered: bool  # Connect said what came of it
+
+
 def tx_hash_of(res) -> str | None:
     """The tx hash in Connect's answer to a value call (an MCP result or a REST body), if it names one."""
     value = decode_tool_result(res) if isinstance(res, dict) and "content" in res else res
@@ -83,13 +92,26 @@ MECH_LATE_REFUSALS = (
     "mech request not sent: ",
     "could not read the marketplace nonce: ",
     "the mech asked for a top-up (HTTP 402), which failed: ",
+    "s left; nothing was sent",
 )
+MINED_REVERT = re.compile(r"transaction (0x[0-9a-fA-F]{64}) reverted: ")
 TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
 
 def send_unknown(text) -> bool:
     """Whether Connect's error answer says the call's transaction may have been sent."""
     return isinstance(text, str) and any(w in text for w in SEND_UNKNOWN_WORDS)
+
+
+def unworded(tool: str, text: str) -> bool:
+    """Whether Connect's error answer is its fixed one, which doesn't say whether anything was sent or paid."""
+    return f"{tool} failed (the cause is in Connect's log)" in text
+
+
+def reverted_tx(tool: str, text: str) -> str | None:
+    """The hash of a send that Connect says was mined and reverted: it went out, and its gas was paid."""
+    m = MINED_REVERT.search(text) if tool in ("safe_transaction", "send_transaction") else None
+    return m.group(1) if m else None
 
 
 def mech_paid(tool: str, text: str) -> bool:
@@ -143,9 +165,7 @@ class Broker:
         self.epoch = 0  # bumped when the shell kills a command: its calls not yet sent are refused
         self._sending = None  # (tool, request_id, command) of the call being sent upstream, if any
         self.value_sends = 0  # value calls that sent or paid something, or may have, since the start
-        # the running command's (tool, request_id, tx hash, whether Connect answered without an error): named if it is
-        # killed
-        self._sent: list[tuple[str, object, object, bool]] = []
+        self._sent: list[Sent] = []  # the running command's value calls, for the kill note
         self._command = 0  # bumped when the shell starts a command: a call is listed only under the one it came in
         self.in_flight = 0  # requests being handled (approvals, upstream calls, reads); see busy()
         self._held, self._busy_since = 0.0, 0.0  # seconds with a request in flight, summed; when this run began
@@ -374,14 +394,14 @@ class Broker:
             try:
                 res = call()
                 failed = isinstance(res, dict) and res.get("isError")
-                ok = name in VALUE_TOOLS and not failed
-                if ok:
-                    tx = tx_hash_of(res)
-                elif failed and name in VALUE_TOOLS:  # Connect's own answer may say that it was sent, or paid
+                if name in VALUE_TOOLS and not failed:
+                    ok, tx = True, tx_hash_of(res)
+                elif name in VALUE_TOOLS:  # Connect's own answer may say that it was sent, or paid
                     text = result_text(res)
-                    unknown = send_unknown(text)
-                    tx = hash_in(text) if unknown else None
-                    lost = unknown or mech_paid(name, text)
+                    unknown, reverted = send_unknown(text), reverted_tx(name, text)
+                    ok = reverted is not None
+                    tx = hash_in(text) if unknown else reverted
+                    lost = not ok and (unknown or unworded(name, text) or mech_paid(name, text))
                     deposited = mech_deposited(name, args, text)
             except BaseException as e:
                 lost = name in VALUE_TOOLS and not ran_nothing(e)  # it may have run: its outcome is unknown
@@ -393,12 +413,10 @@ class Broker:
                 self._after_send()  # a test's hook: between the answer and the bookkeeping below
                 with self._count_lock:  # one step: the call is never in neither place for a kill to miss
                     self._sending = None
-                    # named in the kill note, even if the kill came while it was sent; only in its own command's list,
-                    # not in one started since it arrived
-                    went_out = ok or lost or deposited
+                    went_out = ok or lost or deposited  # recorded even if the kill came during the send
                     self.value_sends += went_out
                     if went_out and self._command == command:
-                        self._sent.append((name, rid, tx, ok))
+                        self._sent.append(Sent(name, rid, tx, ok))
             return None, res
 
     def _after_send(self) -> None:
@@ -421,19 +439,19 @@ class Broker:
 
         def listed(calls) -> str:
             return "; ".join(
-                name
-                + (f" (request_id {rid}" if rid is not None else " (no request_id")
-                + (f", tx {tx})" if tx else ")")
-                for name, rid, tx, _ in calls
+                c.tool
+                + (f" (request_id {c.request_id}" if c.request_id is not None else " (no request_id")
+                + (f", tx {c.tx})" if c.tx else ")")
+                for c in calls
             )
 
         notes = []
-        if answered := [c for c in sent if c[3]]:
+        if answered := [c for c in sent if c.answered]:
             notes.append(
                 "broker: the killed command had already sent these calls to Connect, which answered them: "
                 f"{listed(answered)}. Check their outcomes before doing any of them again"
             )
-        if lost := [c for c in sent if not c[3]]:
+        if lost := [c for c in sent if not c.answered]:
             notes.append(
                 "broker: the killed command sent these calls to Connect, but their outcome is unknown (no answer, an "
                 "internal or server error, or Connect said that the transaction, or a payment or deposit for the mech, "

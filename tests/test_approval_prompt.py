@@ -616,19 +616,22 @@ def test_only_a_clear_refusal_is_forgotten(asked_ws, monkeypatch, answer, questi
     assert len(asked_ws[1]) == questions
 
 
+HASH = "0x" + "ab" * 32
 MECH = {"chain": "gnosis", "priority_mech": LLM_MECH, "tool": "t", "prompt": "p", "request_id": "m1"}
 
 
 @pytest.mark.parametrize(
     ("said", "remembered", "counted"),
     [
-        ("the mech failed the request and was paid for it: 1: x (fault: mech). payment 5", True, True),
+        (f"the mech failed the request and was paid for it: {HASH}: x (fault: mech). payment 5", True, True),
+        ("mech_request failed (the cause is in Connect's log)", True, True),
         ("rule 'mech-answer-unknown': reset; pending_request_ids: ['1'] (mech_result collects it)", True, True),
         ("request 'm1' failed (reset), so this server cannot tell whether it was paid for.", True, True),
         ("mech request failed: an error Connect doesn't repeat", True, True),
         ("only 3.0s left; nothing was sent; its prepaid 5 stays in the mech balance", False, True),
+        ("only 0.0s left; nothing was sent", False, True),
         ("rule 'mech-request-rejected': Auto-deposit did not clear the 402: deposited to 0x1", False, True),
-        ("rule 'mech-request-rejected': the mech refused it", False, True),
+        (f"rule 'mech-request-rejected': the mech refused {HASH}", False, True),
         ("mech request 'm1' is already in flight; retry shortly", False, False),
     ],
 )
@@ -641,8 +644,27 @@ def test_a_mech_request_that_may_have_been_paid_is_remembered(asked_ws, monkeypa
     assert len(asked) == (1 if remembered else 2) and rt.broker.value_sends - before == (2 if counted else 0)
     note = rt.broker.command_killed()
     assert ("mech_request (request_id m1)" in note and "outcome is unknown" in note) if counted else note == ""
+    assert ", tx " not in note  # a hash there isn't a transaction's
     _call_twice(asked_ws, monkeypatch, answer, "safe_transaction", TX)  # these words are a mech request's only
     assert rt.broker.command_killed() == ""
+
+
+@pytest.mark.parametrize("tool", ["safe_transaction", "send_transaction"])
+@pytest.mark.parametrize(
+    ("said", "note"),
+    [
+        (f"transaction {HASH} reverted: execution reverted", f"which answered them: {{}} (request_id a1, tx {HASH})"),
+        ("{} failed (the cause is in Connect's log)", "moved funds: {} (request_id a1)"),
+    ],
+)
+def test_a_send_that_failed_after_it_went_out_is_remembered(asked_ws, monkeypatch, tool, said, note):
+    rt, asked = asked_ws
+    before = rt.broker.value_sends
+    answer = {"isError": True, "content": [{"type": "text", "text": said.format(tool)}]}
+    args = {k: v for k, v in TX.items() if k != "target"} | {"to": TX["target"]} if tool == "send_transaction" else TX
+    _call_twice(asked_ws, monkeypatch, answer, tool, args | {"request_id": "a1"})
+    assert len(asked) == 1 and rt.broker.value_sends == before + 2
+    assert note.format(tool) in rt.broker.command_killed()
 
 
 def test_a_refusal_without_a_deposit_moved_nothing(asked_ws, monkeypatch):

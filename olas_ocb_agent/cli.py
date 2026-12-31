@@ -555,11 +555,7 @@ def turn_report(
     detail: str | None = None,
     paid: bool = False,
 ) -> dict:
-    """What --output json prints after a -p turn. Counts, tokens and cost are session totals (restored across
-    --resume); `steps` is this turn's model calls. error: None, 'model' (a model budget or cap), 'provider',
-    'harness', 'timeout' (--turn-seconds) or 'terminated' (SIGTERM). may_have_paid: the turn may have paid or moved
-    funds beyond its answered model calls: a value call sent or paid something, or may have, or its failed model
-    call may have been paid (false: neither)."""
+    """What --output json prints after a -p turn; the README says what each field means."""
     moved = rt.broker is not None and rt.broker.value_sends > rec.value_sends
     a = rt.agent
     last = a.messages[-1] if a.messages else {}

@@ -392,10 +392,11 @@ The policy sits in front of Connect's checks, never instead of them.
   command's pending calls are refused, and the kill note lists the value calls it already sent (tool, request_id,
   tx hash), those whose answer was lost or was an error that could follow a run (a timeout, a reset, a 5xx, a
   JSON-RPC error other than a protocol one: they may have run; an HTTP 4xx or a JSON-RPC protocol error ran
-  nothing, except Connect's own answer that the transaction "may have been sent" or a mech deposit "may have
-  landed", an HTTP 400 or `isError` result listed as unknown with its hash, or that a mech request was paid for or may
-  have been, or refused after a deposit for the mech, which may have gone out unless `auto_deposit`
-  is false) and the one being sent at the kill.
+  nothing, with the exceptions below) and the one being sent at the kill.
+  These answers of Connect's are an HTTP 400 or an `isError` result, yet the call is listed: a transaction that was
+  mined and reverted (as sent, with its hash); one that "may have been sent", or a mech deposit that "may have landed"
+  (as unknown, with its hash); a failure Connect has no words for; a mech request that was paid for, or may have been;
+  and one refused after a deposit for the mech, which may have gone out unless `auto_deposit` is false.
   A call is listed only under the command it arrived under, not one started since (a backgrounded `pearl`).
 - **A call OCB can't decide on is refused** (`undecided-call`: reading it or asking about it
   failed, with the place in OCB), logged and reported like any other refusal.

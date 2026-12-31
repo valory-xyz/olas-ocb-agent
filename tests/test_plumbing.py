@@ -399,7 +399,7 @@ def test_runtime_reads_read_only_flags_from_connect(connect_ws, mock, monkeypatc
     )  # no list, no flags: every call goes through the policy
     rt.close()
     err = capsys.readouterr().err
-    assert len(calls) == 2 and "warning: Connect's tool list failed (ConnectError: down [2J)" in err  # tried twice, said
+    assert len(calls) == 2 and "warning: Connect's tool list failed (ConnectError: down [2J)" in err
     flaky = iter([ConnectError("once")])
 
     def once(self):

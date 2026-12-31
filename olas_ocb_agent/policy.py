@@ -73,7 +73,7 @@ UNANSWERED = {
 }
 
 UNDECIDED = "undecided-call"  # the policy's own rule: reading the call or asking about it failed
-BY_USER = "user"  # `Decision.by`, as is the next
+BY_USER = "user"
 BY_READ_ONLY = "read-only"
 
 Closed = Callable[[], "str | None"]  # None while the question may stay open, else the refusal's rule
