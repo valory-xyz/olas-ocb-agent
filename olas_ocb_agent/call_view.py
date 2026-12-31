@@ -60,7 +60,8 @@ class CallView:
     tool: str
     surface: Surface
     used: dict[str, object]  # the arguments Connect acts on, under Connect's names
-    ignored: dict[str, object]  # by Connect's tools; on a script route, the arguments OCB doesn't know
+    ignored: dict[str, object]  # the arguments Connect's tools drop
+    unknown: dict[str, object]  # a script's arguments OCB doesn't know: Connect may refuse or use them
     args_checked: bool  # False: Connect's live list couldn't be read, or doesn't say what the tool takes
     # who is paid (not a token's contract); an approve's spender; an unread call's contract
     recipient: str | None = None
@@ -211,14 +212,15 @@ def _token_call(data: str) -> tuple[Kind, list[str], int, tuple[str, ...]] | Non
     return kind, ["0x" + p[24:] for p in parts[:-1]], int(parts[-1], 16), tuple(warnings)
 
 
-def _split(tool: str, args: dict, surface: Surface, arguments: Mapping | None) -> tuple[dict, dict, bool]:
-    """(the arguments Connect acts on, those it ignores, whether that could be checked)."""
+def _split(tool: str, args: dict, surface: Surface, arguments: Mapping | None) -> tuple[dict, dict, dict, bool]:
+    """(the arguments Connect acts on, those it ignores, those OCB doesn't know, whether that could be checked)."""
     if surface == "rest":
-        known, checked = REST_ARGUMENTS.get(tool, set()), True
-    else:
-        live = None if arguments is None else arguments.get(tool)
-        known, checked = {*(live or ()), *HIDDEN.get(tool, ())}, live is not None
-        args = {k: read_argument(tool, k, v) for k, v in args.items()}
+        known = REST_ARGUMENTS.get(tool, set())
+        used = {k: v for k, v in args.items() if k in known}
+        return used, {}, {k: v for k, v in args.items() if k not in known}, True
+    live = None if arguments is None else arguments.get(tool)
+    known, checked = {*(live or ()), *HIDDEN.get(tool, ())}, live is not None
+    args = {k: read_argument(tool, k, v) for k, v in args.items()}
     used = {k: v for k, v in args.items() if k in known or not checked}
     ignored = {k: v for k, v in args.items() if k not in used}
     if tool == "safe_transaction" and "to" in used:  # another name for `target`, which wins when both are given
@@ -227,7 +229,7 @@ def _split(tool: str, args: dict, surface: Surface, arguments: Mapping | None) -
             ignored["to"] = to
         else:
             used["target"] = to
-    return used, ignored, checked
+    return used, ignored, {}, checked
 
 
 def chain_of(args: Mapping) -> str:
@@ -250,9 +252,10 @@ def view_call(
     """arguments: each tool's arguments in Connect's live list, None if it couldn't be read. token: (chain, address)
     -> its name. mech: (chain, mech) -> its terms. native_prices: the user's prices, by chain. failed: told of a lookup
     that raised."""
-    used, ignored, checked = _split(tool, args, surface, arguments)
+    used, ignored, unknown, checked = _split(tool, args, surface, arguments)
     chain = chain_of(used)
-    base = {"tool": tool, "surface": surface, "used": used, "ignored": ignored, "args_checked": checked}
+    base = {"tool": tool, "surface": surface, "used": used, "ignored": ignored, "unknown": unknown}
+    base["args_checked"] = checked
     base["native_usd"] = native_usd(chain, native_prices)
 
     def looked_up(what: str, lookup: Callable | None, address: str):
@@ -346,8 +349,6 @@ def refusal_text(rule: str, view: CallView) -> str:
 
 def _second_addresses(view: CallView) -> list[str]:
     """The ignored arguments that hold an address other than those the call acts on."""
-    if view.surface == "rest":
-        return []
     acts_on = [view.used.get(k) for k in (SENDS.get(view.tool), "priority_mech")]
     used = {a.lower() for a in _addresses([*acts_on, view.recipient, view.owner])}
     return [k for k, v in view.ignored.items() if used and any(a.lower() not in used for a in _addresses(v))]
@@ -380,7 +381,7 @@ UNLISTED_TOKEN = "unlisted token"
 UNCHECKED_NAME = "name couldn't be checked"
 INVALID = "not a valid amount"
 NOT_GIVEN = "not given"
-IGNORED_MAX = 10  # ignored arguments listed one by one
+UNUSED_MAX = 10  # ignored or unknown arguments listed one by one
 
 
 def _who(view: CallView) -> str:
@@ -407,16 +408,18 @@ def render(view: CallView, caps: str, note: str | None) -> str:
     lines += _other_lines(view)
     if not view.args_checked:
         lines.append(UNCHECKED_ARGS)
-    if view.ignored:
-        listed = [f"{shown(str(k))} {shown(v)}" for k, v in sorted(view.ignored.items())[:IGNORED_MAX]]
-        more = len(view.ignored) - len(listed)
-        what = "ignored by Connect" if view.surface == "mcp" else UNKNOWN_ARGS
-        lines.append(f"{what}: " + ", ".join(listed) + (f", and {more} more" if more else ""))
+    lines += [*_unused_line("ignored by Connect", view.ignored), *_unused_line(UNKNOWN_ARGS, view.unknown)]
     lines.append(_field("caps", caps))
     if why := clean_cut(note):
         lines.append(f'agent\'s note (unverified): "{why}"')
     title = TITLES[view.kind].format(who=_who(view), tool=shown(view.tool))
     return "\n    ".join([title, *lines])
+
+
+def _unused_line(what: str, args: dict) -> list[str]:
+    listed = [f"{shown(str(k))} {shown(v)}" for k, v in sorted(args.items())[:UNUSED_MAX]]
+    more = len(args) - len(listed)
+    return [f"{what}: " + ", ".join(listed) + (f", and {more} more" if more else "")] if args else []
 
 
 def _transfer_lines(view: CallView) -> list[str]:

@@ -388,7 +388,7 @@ def test_prompt_matches_connect(rig, surface, tool, name, value):
         checked = rig.upstream.call_tool("preflight_transaction", {**BASE[tool], "value": 7, "data": "0xabcd"})
         args |= {"value": 7, "data": "0xabcd", name: checked["payload_id"]}
     d, record, answer = ask(rig, surface, tool, args)
-    assert d.by == "user" and d.view.args_checked and not d.view.ignored
+    assert d.by == "user" and d.view.args_checked and not d.view.ignored and not d.view.unknown
     refused = value in REFUSED.get((surface, name), [])
     assert (record is None) == refused, answer
     if record is None:

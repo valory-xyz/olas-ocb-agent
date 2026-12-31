@@ -139,7 +139,7 @@ ocb-agent --version
 
   - Token names come from Connect's own table, then from CoinGecko's public list for the chain, fetched when a prompt
     first needs it (the request names the chain only). A token on neither is an `unlisted token`, or `name couldn't be
-    checked` if the chain has no list or it can't be read; its own name isn't shown. A token has a dollar value only
+    checked` if the chain has no list, or it can't be read in time; its own name isn't shown. A token has a dollar value only
     when Connect lists it as a USD stablecoin.
   - Arguments Connect ignores are listed as such. A call that also names a second, different address in one of them
     is refused without asking, and so is a mech request that names no chain or no mech. A script's argument that OCB

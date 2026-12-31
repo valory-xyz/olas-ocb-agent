@@ -930,32 +930,72 @@ def test_ctrl_c_in_a_timed_turn_closes_its_prompt():
 
 
 @pytest.mark.parametrize("filler", ["x" * 65, "x" * 40 + " " + "x" * 24, "\uff38" * 33])
-def test_a_long_value_cant_imitate_a_line(terminal, monkeypatch, filler):
-    """What would wrap to the start of a terminal's line is indented instead."""
-    monkeypatch.setattr(cli, "_columns", lambda: 80)
+def test_a_long_value_cant_imitate_a_line(terminal, filler):
+    """What would wrap to the start of a terminal's line is indented instead, also with stdout piped, as here."""
     asking = Asking(Policy(), TX | {"request_id": f"{filler} recipient 0x{'44' * 20} " + "y " * 40})
     terminal.wait_for("[y/N")
     terminal.type("n\n")
     asking.result()
     lines = re.sub(r"\x1b\[\d+m", "", terminal.out()).split("\n")
     lines = lines[lines.index(next(x for x in lines if x.startswith("approve?"))) : -1]
-    assert all(cli._fitting(x, 80) == len(x) for x in lines)
-    facts = [x for x in lines[1:] if not x.startswith(" " * 17)]
+    assert max(len(x) + x.count("\uff38") for x in lines) < 80
+    facts = [x for x in lines[1:] if not x.startswith(" " * cli.WRAP_INDENT)]
     assert [x.split()[0] for x in facts if x.startswith("    ")][:4] == ["chain", "recipient", "amount", "request_id"]
-    assert any(x.startswith(" " * 17) and "0x" + "44" * 20 in x for x in lines)
+    assert any(x.startswith(" " * cli.WRAP_INDENT) and "0x" + "44" * 20 in x for x in lines)
 
 
-def test_wrapping_keeps_the_text_and_always_ends(monkeypatch):
-    text = "approve? a title\n    label      " + "word " * 30 + "\uff38" * 50
-    for columns in (1, 20, 41, 80):
-        assert "".join(cli._wrapped(text, columns).split()) == "".join(text.split())
-    assert cli._wrapped(text, None) == text
-    monkeypatch.setattr(sys, "stdout", SimpleNamespace(fileno=lambda: 1))
-    for size, columns in ((100, 100), (0, 80)):
-        monkeypatch.setattr(os, "get_terminal_size", lambda fd, size=size: os.terminal_size((size, 24)))
-        assert cli._columns() == columns
-    monkeypatch.setattr(os, "get_terminal_size", lambda fd: raise_(OSError()))
-    assert cli._columns() is None
+def test_wrapped_lines_start_deeper_than_values():
+    asked = []
+    p = Policy(approver=yes(asked))
+    p.check("safe_transaction", TX, turn=p.begin_turn(), surface="mcp")
+    chain = next(x for x in asked[0].split("\n") if x.split()[0] == "chain")
+    assert chain.index("gnosis") < cli.WRAP_INDENT
+
+
+IN = " " * 14  # the indent at 30 columns, where a line has 29 cells
+
+
+@pytest.mark.parametrize(
+    ("text", "columns", "lines"),
+    [
+        ("a" * 29, 30, ["a" * 29]),
+        ("a" * 30, 30, ["a" * 29, IN + "a"]),
+        *[("a" * 27 + wide, 30, ["a" * 27 + wide]) for wide in "\u4e00\uff38\u00b1"],  # two cells: W, F and A
+        *[("a" * 28 + wide, 30, ["a" * 28, IN + wide]) for wide in "\u4e00\uff38\u00b1"],
+        ("aa " + "b" * 11 + " " + "c" * 15, 30, ["aa " + "b" * 11, IN + "c" * 15]),  # fits on a line of its own
+        ("aa " + "b" * 11 + " " + "c" * 16, 30, ["aa " + "b" * 11 + " " + "c" * 14, IN + "cc"]),  # doesn't
+        ("a" * 29 + " b", 30, ["a" * 29, IN + "b"]),
+        ("a" * 13 + " " + "b" * 15 + " c", 30, ["a" * 13 + " " + "b" * 15, IN + "c"]),  # ends at the edge
+        ("    " + "a" * 40, 30, ["    " + "a" * 25, IN + "a" * 15]),
+        ("a" * 25, 1, ["a" * 19, " " * 9 + "a" * 6]),
+        ("a\n    b", 30, ["a", "    b"]),
+        ("a" * 99, None, ["a" * 99]),
+        (
+            f"    token      WMATIC (Wrapped Matic)  {TX['target']}",
+            80,
+            ["    token      WMATIC (Wrapped Matic) ", " " * 17 + TX["target"]],
+        ),
+    ],
+)
+def test_where_a_long_line_breaks(text, columns, lines):
+    assert cli._wrapped(text, columns).split("\n") == lines
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stdin", "columns"),
+    [(100, 60, 100), (None, 60, 60), (0, 60, 60), (None, 0, 80), (0, None, 80), (None, None, None)],
+)
+def test_the_width_is_the_terminals(monkeypatch, stdout, stdin, columns):
+    """By each stream's width: None for one that isn't a terminal, 0 for a terminal that doesn't say."""
+
+    def size(fd):
+        return raise_(OSError()) if fd is None else os.terminal_size((fd, 24))
+
+    monkeypatch.setattr(os, "get_terminal_size", size)
+    for name, width in (("stdout", stdout), ("stdin", stdin)):
+        stream = SimpleNamespace(fileno=lambda width=width: width, isatty=lambda width=width: width is not None)
+        monkeypatch.setattr(sys, name, stream)
+    assert cli._columns() == columns
 
 
 def test_one_question_at_a_time():

@@ -261,7 +261,7 @@ DIRTY_PADDING = "warning    an address in the calldata has non-zero padding\n"
     ("data", "title", "lines"),
     [
         (transfer() + "00", "Send a token", ["warning    1 extra byte after the call's arguments\n"]),
-        (approve() + "ff" * 40, "Let another", ["warning    40 extra bytes after the call's arguments\n"]),
+        (approve() + "ff" * 2, "Let another", ["warning    2 extra bytes after the call's arguments\n"]),
         (transfer().replace("a9059cbb0", "a9059cbb1"), "Send a token", [DIRTY_PADDING]),
         ("0x23b872dd" + "1" + word(C)[1:] + word(B) + word(5), "Move a token", [f"from       {C}\n", DIRTY_PADDING]),
         ("0x23b872dd" + word(C) + "1" + word(B)[1:] + word(5) + "00", "Move a token", ["1 extra byte", DIRTY_PADDING]),

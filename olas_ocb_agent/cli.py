@@ -55,6 +55,9 @@ CLOSED = object()  # _read_line's answer when the question was closed
 APPROVAL_TIMEOUT_S = CALL_DEADLINE_S  # an unanswered approval is refused after 10 minutes
 # --model's default, which Pearl's install (no model extra) must be able to start
 DEFAULT_MODEL = "connect:chat"
+WRAP_INDENT = 17  # must stay deeper than the column where the prompt's values start (call_view.py's render, _field)
+MIN_COLUMNS = 20  # a narrower terminal is wrapped as if this wide
+DEFAULT_COLUMNS = 80  # for a terminal that doesn't say
 
 
 def palette(on: bool) -> tuple[str, str, str, str, str]:
@@ -63,28 +66,34 @@ def palette(on: bool) -> tuple[str, str, str, str, str]:
 
 
 def _columns() -> int | None:
-    """The width of the terminal that is stdout; None if it isn't one."""
-    try:
-        return os.get_terminal_size(sys.stdout.fileno()).columns or 80
-    except (OSError, ValueError):
-        return None
+    """The width of the terminal the prompt is read at: stdout's, or stdin's if stdout is piped (`| tee log`). None if
+    neither is a terminal."""
+    for stream in (sys.stdout, sys.stdin):
+        with contextlib.suppress(OSError, ValueError):
+            if columns := os.get_terminal_size(stream.fileno()).columns:
+                return columns
+    return DEFAULT_COLUMNS if sys.stdout.isatty() or sys.stdin.isatty() else None
 
 
 def _wrapped(text: str, columns: int | None) -> str:
-    """Text with its long lines wrapped and indented, so that no value can start a line that looks like a fact."""
+    """Text with its long lines wrapped and indented, so that no value can start a line that looks like a fact. A word
+    is cut only if it doesn't fit on a line of its own."""
     if columns is None:
         return text
-    width = max(columns, 20) - 1
-    indent = min(17, width // 2)
+    width = max(columns, MIN_COLUMNS) - 1
+    indent = " " * min(WRAP_INDENT, width // 2)
     out = []
     for full in text.split("\n"):
         line = full
         while (fits := _fitting(line, width)) < len(line):
             margin = len(line) - len(line.lstrip())
+            cut = max(fits, margin + 1)
             space = line.rfind(" ", margin, fits + 1)
-            cut = space if space > max(margin, fits // 2) else max(fits, margin + 1)
+            if space > margin:
+                word = indent + line[space:].lstrip().split(" ")[0]
+                cut = space if _fitting(word, width) == len(word) else cut
             out.append(line[:cut])
-            line = " " * indent + line[cut:].lstrip()
+            line = indent + line[cut:].lstrip()
         out.append(line)
     return "\n".join(out)
 
