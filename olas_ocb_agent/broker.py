@@ -23,7 +23,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from . import __version__
-from .call_view import Surface, may_deposit, read_argument
+from .call_view import SENDS, Surface, may_deposit, read_argument
 from .caps import cap_rule, explain
 from .connect_client import ConnectClient, ConnectError, decode_tool_result, result_text
 from .policy import (
@@ -56,7 +56,7 @@ class Sent(NamedTuple):
     tool: str
     request_id: object
     tx: str | None
-    answered: bool  # Connect said what came of it
+    settled: bool  # it succeeded, or was mined and reverted; else its outcome is listed as unknown
 
 
 def tx_hash_of(res) -> str | None:
@@ -84,8 +84,13 @@ MECH_PAID_WORDS = (
     "cannot tell whether it was paid for",
     "mech request failed: ",  # a failure after the request started, whose spend Connect doesn't know
 )
-# and for one it refused although a deposit for the mech went out: it frees the request_id, so a repeat can pay
-MECH_DEPOSIT_WORDS = ("stays in the mech balance", "Auto-deposit did not clear the 402")
+# and for one it refused although a deposit for the mech, or the token approval for one, went out: it frees the
+# request_id, so a repeat can pay
+MECH_DEPOSIT_WORDS = (
+    "stays in the mech balance",
+    "Auto-deposit did not clear the 402",
+    "(only the token's approve was)",
+)
 # its refusals once it may have deposited, which don't say whether it did
 MECH_LATE_REFUSALS = (
     "rule 'mech-",
@@ -110,7 +115,7 @@ def unworded(tool: str, text: str) -> bool:
 
 def reverted_tx(tool: str, text: str) -> str | None:
     """The hash of a send that Connect says was mined and reverted: it went out, and its gas was paid."""
-    m = MINED_REVERT.search(text) if tool in ("safe_transaction", "send_transaction") else None
+    m = MINED_REVERT.search(text) if tool in SENDS else None
     return m.group(1) if m else None
 
 
@@ -120,7 +125,7 @@ def mech_paid(tool: str, text: str) -> bool:
 
 
 def mech_deposited(tool: str, args: dict, text: str) -> bool:
-    """Whether Connect refused a mech request after a deposit for the mech went out, or may have."""
+    """Whether Connect refused a mech request after a deposit, or its token approval, went out, or may have."""
     if tool != "mech_request":
         return False
     return any(w in text for w in MECH_DEPOSIT_WORDS + (MECH_LATE_REFUSALS if may_deposit(args) else ()))
@@ -164,7 +169,7 @@ class Broker:
         self._lock = threading.Lock()  # one upstream MCP session; serialize calls on it
         self.epoch = 0  # bumped when the shell kills a command: its calls not yet sent are refused
         self._sending = None  # (tool, request_id, command) of the call being sent upstream, if any
-        self.value_sends = 0  # value calls that sent or paid something, or may have, since the start
+        self.value_sends = 0  # value calls that sent, signed or paid something, or may have, since the start
         self._sent: list[Sent] = []  # the running command's value calls, for the kill note
         self._command = 0  # bumped when the shell starts a command: a call is listed only under the one it came in
         self.in_flight = 0  # requests being handled (approvals, upstream calls, reads); see busy()
@@ -390,33 +395,33 @@ class Broker:
                     self._sending = (name, rid, command)
             if killed:
                 return COMMAND_KILLED, None
-            res, ok, lost, deposited, tx = None, False, False, False, None
+            res, settled, lost, deposited, tx = None, False, False, False, None
             try:
                 res = call()
                 failed = isinstance(res, dict) and res.get("isError")
                 if name in VALUE_TOOLS and not failed:
-                    ok, tx = True, tx_hash_of(res)
+                    settled, tx = True, tx_hash_of(res)
                 elif name in VALUE_TOOLS:  # Connect's own answer may say that it was sent, or paid
                     text = result_text(res)
                     unknown, reverted = send_unknown(text), reverted_tx(name, text)
-                    ok = reverted is not None
+                    settled = reverted is not None
                     tx = hash_in(text) if unknown else reverted
-                    lost = not ok and (unknown or unworded(name, text) or mech_paid(name, text))
+                    lost = not settled and (unknown or unworded(name, text) or mech_paid(name, text))
                     deposited = mech_deposited(name, args, text)
             except BaseException as e:
                 lost = name in VALUE_TOOLS and not ran_nothing(e)  # it may have run: its outcome is unknown
                 tx = hash_in(str(e)) if lost else None
                 raise
             finally:
-                if ok or lost:
+                if settled or lost:
                     self.policy.sent(name, args)
                 self._after_send()  # a test's hook: between the answer and the bookkeeping below
                 with self._count_lock:  # one step: the call is never in neither place for a kill to miss
                     self._sending = None
-                    went_out = ok or lost or deposited  # recorded even if the kill came during the send
+                    went_out = settled or lost or deposited  # recorded even if the kill came during the send
                     self.value_sends += went_out
                     if went_out and self._command == command:
-                        self._sent.append(Sent(name, rid, tx, ok))
+                        self._sent.append(Sent(name, rid, tx, settled))
             return None, res
 
     def _after_send(self) -> None:
@@ -446,17 +451,17 @@ class Broker:
             )
 
         notes = []
-        if answered := [c for c in sent if c.answered]:
+        if settled := [c for c in sent if c.settled]:
             notes.append(
                 "broker: the killed command had already sent these calls to Connect, which answered them: "
-                f"{listed(answered)}. Check their outcomes before doing any of them again"
+                f"{listed(settled)}. Check their outcomes before doing any of them again"
             )
-        if lost := [c for c in sent if not c.answered]:
+        if lost := [c for c in sent if not c.settled]:
             notes.append(
                 "broker: the killed command sent these calls to Connect, but their outcome is unknown (no answer, an "
-                "internal or server error, or Connect said that the transaction, or a payment or deposit for the mech, "
-                f"went out or may have), so they may have moved funds: {listed(lost)}. Check their outcomes before "
-                "doing any of them again"
+                "internal or server error, or Connect said that the transaction, or a payment, deposit or token "
+                f"approval for the mech, went out or may have), so they may have moved funds: {listed(lost)}. Check "
+                "their outcomes before doing any of them again"
             )
         if sending is not None:
             name, rid, _ = sending

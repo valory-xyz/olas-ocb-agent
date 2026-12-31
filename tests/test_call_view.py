@@ -1006,10 +1006,10 @@ def test_a_users_price_counts_however_its_chain_is_written():
 def test_an_rpcs_refusal_is_told_from_a_missing_answer(monkeypatch, capsys):
     """By its number alone: the RPC's own text may quote its URL."""
 
-    def said(answer) -> str:
+    def said(answer, decimals=None) -> str:
         monkeypatch.setattr(token_names.urllib.request, "urlopen", lambda req, timeout: raise_or_return(answer))
         look = names(rpc="http://rpc/key", wait=10)
-        assert look("gnosis", A).decimals is None
+        assert look("gnosis", A).decimals == decimals
         return capsys.readouterr().err
 
     def raise_or_return(answer):
@@ -1018,11 +1018,6 @@ def test_an_rpcs_refusal_is_told_from_a_missing_answer(monkeypatch, capsys):
     err = said({"error": {"code": -32005, "message": "slow down, http://rpc/key"}})
     assert "(RpcError -32005)" in err and "slow down" not in err and "rpc/key" not in err
     assert "(RpcError)" in said({"error": {"code": "http://rpc/key"}})
-    monkeypatch.setattr(
-        token_names.urllib.request,
-        "urlopen",
-        lambda req, timeout: _Response(b'{"result": "0x6", "error": null}'),
-    )
-    assert names(rpc="http://rpc", wait=10)("gnosis", A).decimals == 6 and "RpcError" not in capsys.readouterr().err
+    assert "RpcError" not in said({"result": "0x6", "error": None}, decimals=6)
     err = said(urllib.error.HTTPError("http://rpc/key", 429, "slow down", {}, None))
     assert "(HTTPError 429)" in err and "slow down" not in err and "rpc/key" not in err

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from policy_calls import decide
 
+from olas_ocb_agent.call_view import TEXT_MAX
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError, decode_tool_result, find_mcp_config
 from olas_ocb_agent.model import ScriptedModel
 from olas_ocb_agent.runtime import build, make_model, timing_log, tool_list
@@ -1018,7 +1019,7 @@ def test_broker_reports_tool_listings(connect_ws, mock):
 
 def test_the_starts_warnings_wait_for_an_open_question(tmp_path, capsys):
     def down():
-        raise ConnectError("down")
+        raise ConnectError("down" * TEXT_MAX)
 
     (tmp_path / "file").write_text("")
     with SCREEN.question():
@@ -1027,3 +1028,4 @@ def test_the_starts_warnings_wait_for_an_open_question(tmp_path, capsys):
         assert capsys.readouterr().err == ""
     err = capsys.readouterr().err
     assert "Connect's tool list failed" in err and "no timing log" in err
+    assert "down" * TEXT_MAX not in err and f"({4 * TEXT_MAX} characters)" in err  # a long error is cut

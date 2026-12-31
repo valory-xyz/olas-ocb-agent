@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 import connect.testing
 import pytest
 import uvicorn
-from connect import switches
+from connect import mech_allowances, switches
 from connect.mech import MechService
 from connect.mech_allowances import deposit_cap
 from connect.mech_budget import DEFAULT_MAX_PAYMENT
@@ -456,9 +456,11 @@ def test_an_error_after_a_send_is_recognised(tool):
 
 
 def test_a_mech_request_refused_after_a_deposit_is_recognised():
-    """Where Connect's words don't say whether it deposited, unless the call lets it deposit nothing."""
-    # mech-client raises this one deep in its HTTP exchange with the mech: only its words are checked
+    """Always where Connect's words name a deposit or its token approval; where they leave it open, unless the call
+    lets it deposit nothing."""
+    # these two are raised deep in the exchange with the mech, and in the deposit: only their words are checked
     assert MECH_DEPOSIT_WORDS[1] in inspect.getsource(marketplace_service)
+    assert MECH_DEPOSIT_WORDS[2] in inspect.getsource(mech_allowances)
 
     def out_of_time(deposited: int) -> str:
         with pytest.raises(MechNoTimeLeft) as e:

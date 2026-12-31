@@ -396,7 +396,8 @@ The policy sits in front of Connect's checks, never instead of them.
   These answers of Connect's are an HTTP 400 or an `isError` result, yet the call is listed: a transaction that was
   mined and reverted (as sent, with its hash); one that "may have been sent", or a mech deposit that "may have landed"
   (as unknown, with its hash); a failure Connect has no words for; a mech request that was paid for, or may have been;
-  and one refused after a deposit for the mech, which may have gone out unless `auto_deposit` is false.
+  and one refused after a deposit for the mech, or the token approval for one, went out, or may have. With
+  `auto_deposit` false, that last one is listed only when the answer names a deposit or an approval.
   A call is listed only under the command it arrived under, not one started since (a backgrounded `pearl`).
 - **A call OCB can't decide on is refused** (`undecided-call`: reading it or asking about it
   failed, with the place in OCB), logged and reported like any other refusal.

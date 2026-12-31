@@ -8,7 +8,8 @@ cd "$(dirname "$0")/.."
 if [ -z "$1" ]; then
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
-  trap 'exit 130' INT  # a signal alone doesn't run the EXIT trap in every sh
+  trap 'exit 129' HUP  # a signal alone doesn't run the EXIT trap in every sh
+  trap 'exit 130' INT
   trap 'exit 143' TERM
 fi
 venv=${1:-$tmp/venv}

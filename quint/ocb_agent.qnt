@@ -519,7 +519,7 @@ module ocb_agent {
   // the command's life never exceeds the hard cap (the shell deadline plus the call deadline), holds included
   val inv6_hardCap = t.maxCmdAge <= T_SHELL + D_CALL
   // the agent never sees a timeout for a call that is then sent: no call is sent after its command was reported timed
-  // out, and every call the command sent before the kill is named in the kill note
+  // out, and every call it sent before is named in the kill note (a command stopped with its turn leaves no note)
   val inv6_noTimeoutThenSent = not(t.lateSend) and not(t.unnoted)
   val inv6_noteOwnCalls = not(t.misnoted)
   // a hold never shortens the command's own budget: below the hard cap, a kill comes only after T_SHELL ticks of

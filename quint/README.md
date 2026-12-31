@@ -96,8 +96,8 @@ Connect tokens would), stablecoin symbol spoofing, other processes on the same s
 | `inv6_ownTurn` | a call that needs asking is sent only in the turn it arrived in, while that turn runs | yes |
 | `inv6_cmdBounded` | a command runs at most the shell deadline plus the call deadline (+1 tick) | yes |
 | `inv6_hardCap` | the command's life never exceeds the hard cap (the shell deadline plus the call deadline), holds included | yes |
-| `inv6_noTimeoutThenSent` | the agent never sees a timeout for a call that is then sent: no send after the kill, and every call the killed command sent before it is in the kill note | yes |
-| `inv6_noteOwnCalls` | the kill note names only the killed command's own calls | yes |
+| `inv6_noTimeoutThenSent` | the agent never sees a timeout for a call that is then sent: no send after the kill, and every call that a command that timed out had sent is in the kill note | yes |
+| `inv6_noteOwnCalls` | the kill note of a command that timed out names only its own calls | yes |
 | `inv6_fullBudget` | a hold never shortens the command's own budget: below the hard cap, a kill comes only after the shell deadline's worth of the command's own work | yes |
 | `inv8_flows` | every money flow has one known source and one known destination | yes |
 

@@ -630,6 +630,10 @@ MECH = {"chain": "gnosis", "priority_mech": LLM_MECH, "tool": "t", "prompt": "p"
         ("mech request failed: an error Connect doesn't repeat", True, True),
         ("only 3.0s left; nothing was sent; its prepaid 5 stays in the mech balance", False, True),
         ("only 0.0s left; nothing was sent", False, True),
+        ("mech request not sent: reset", False, True),
+        ("could not read the marketplace nonce: reset", False, True),
+        ("the mech asked for a top-up (HTTP 402), which failed: reset", False, True),
+        ("this call's top-up needs; the request was not sent (only the token's approve was)", False, True),
         ("rule 'mech-request-rejected': Auto-deposit did not clear the 402: deposited to 0x1", False, True),
         (f"rule 'mech-request-rejected': the mech refused {HASH}", False, True),
         ("mech request 'm1' is already in flight; retry shortly", False, False),
@@ -667,14 +671,29 @@ def test_a_send_that_failed_after_it_went_out_is_remembered(asked_ws, monkeypatc
     assert note.format(tool) in rt.broker.command_killed()
 
 
-def test_a_refusal_without_a_deposit_moved_nothing(asked_ws, monkeypatch):
-    answer = {"isError": True, "content": [{"type": "text", "text": "rule 'mech-request-rejected': no"}]}
+@pytest.mark.parametrize(
+    ("said", "counted"),
+    [
+        ("rule 'mech-request-rejected': no", 0),
+        ("only 3.0s left; nothing was sent", 0),
+        ("only 3.0s left; nothing was sent; its prepaid 5 stays in the mech balance", 2),
+        ("rule 'mech-request-rejected': Auto-deposit did not clear the 402: deposited to 0x1", 2),
+        ("this call's top-up needs; the request was not sent (only the token's approve was)", 2),
+    ],
+)
+def test_without_auto_deposit_only_a_deposit_connect_names_counts(asked_ws, monkeypatch, said, counted):
+    answer = {"isError": True, "content": [{"type": "text", "text": said}]}
     before = asked_ws[0].broker.value_sends
     _call_twice(asked_ws, monkeypatch, answer, "mech_request", MECH | {"auto_deposit": False})
-    assert asked_ws[0].broker.value_sends == before
-    answer["content"][0]["text"] = "rule 'mech-request-rejected': Auto-deposit did not clear the 402: deposited to 0x1"
-    _call_twice(asked_ws, monkeypatch, answer, "mech_request", MECH | {"auto_deposit": False})
-    assert asked_ws[0].broker.value_sends == before + 2  # Connect says that it did deposit
+    assert asked_ws[0].broker.value_sends == before + counted
+
+
+def test_a_failed_top_ups_hash_is_not_the_requests(asked_ws, monkeypatch):
+    said = f"the mech asked for a top-up (HTTP 402), which failed: transaction {HASH} reverted: x"
+    answer = {"isError": True, "content": [{"type": "text", "text": said}]}
+    _call_twice(asked_ws, monkeypatch, answer, "mech_request", MECH)
+    note = asked_ws[0].broker.command_killed()
+    assert "outcome is unknown" in note and HASH not in note
 
 
 def _call_twice(asked_ws, monkeypatch, answer, tool, args):
