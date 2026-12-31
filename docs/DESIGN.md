@@ -323,8 +323,8 @@ and the observation says so.
     a short list with the tools that need each entry.
   - This covers local sockets, not every way to reach a service: one set up to listen on a network port is part of the
     open network.
-- **Fails closed:** with `--sandbox auto` (the default) and no sandbox available (Linux without bubblewrap, native
-  Windows), the agent refuses to start, with one line naming what's missing, how to install it, and that
+- **Fails closed:** with `--sandbox auto` (the default) and no sandbox available (Linux without bubblewrap or on
+  another processor type, native Windows), the agent refuses to start, with one line naming what's missing, how to install it, and that
   `--sandbox none` runs without a sandbox. Only that explicit `--sandbox none` runs the shell unsandboxed, and then
   the broker's policy is the only guard.
 

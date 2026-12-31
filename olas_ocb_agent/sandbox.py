@@ -243,8 +243,7 @@ def bwrap_args(
     return [*args, "--seccomp", FILTER_FD, "--unshare-pid", "--new-session", "--die-with-parent", "--"]
 
 
-# Where bwrap_args leaves the filter's descriptor open for launch to fill in. bwrap refuses to start on it as it is,
-# so a wrapper started without launch runs nothing.
+# not a number, so bwrap refuses to start if launch() didn't fill it in
 FILTER_FD = "@filter"
 
 # platform.machine() -> the kernel's name for the architecture, and its numbers for socket and socketpair
@@ -258,8 +257,7 @@ _ALLOW, _REFUSE = 0x7FFF0000, 0x00050001  # SECCOMP_RET_ALLOW; SECCOMP_RET_ERRNO
 
 
 def local_socket_filter(machine: str) -> bytes:
-    """The seccomp filter (classic BPF) for platform.machine(): local (Unix) sockets, io_uring and 32-bit calls get
-    EPERM, everything else runs. Raises SandboxUnavailable for a machine it doesn't know."""
+    """The seccomp filter for `machine`: EPERM for Unix sockets (but connected pairs), io_uring and 32-bit calls."""
     if machine.lower() not in _SYSCALLS:
         raise SandboxUnavailable(
             f"no OS sandbox on this processor type ({machine or 'unknown'}): it supports x86-64 and ARM64; {NONE_HINT}"
@@ -291,8 +289,7 @@ def local_socket_filter(machine: str) -> bytes:
 
 @contextlib.contextmanager
 def launch(wrapper: list[str]) -> Iterator[tuple[list[str], tuple[int, ...]]]:
-    """The argv to start with `wrapper`, and the descriptors to pass (Popen's pass_fds). bubblewrap reads its filter
-    from one, once, so every start needs its own."""
+    """The argv and `pass_fds` for one start of `wrapper`; bubblewrap reads its filter descriptor only once."""
     if FILTER_FD not in wrapper:
         yield wrapper, ()
         return

@@ -15,14 +15,13 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
-from urllib.parse import urlsplit
 
 from . import __version__
 from .agent import Agent, AgentConfig, Session, TimingLog, append_nofollow, count_turns
 from .broker import Broker
 from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
 from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
-from .connect_client import ConnectClient, ConnectError
+from .connect_client import ConnectClient, ConnectError, url_port
 from .model import ConnectModel, LitellmModel, ModelError, import_litellm, probe_connect
 from .pearl_cli import PAYLOADS_ENV
 from .policy import CALL_DEADLINE_S, Policy, read_only_from
@@ -325,7 +324,7 @@ def build(
             protect=[ws.root] if ws.connect else [],
             mode=sandbox,
             allow_read=[ws.root],
-            connect_port=urlsplit(url).port if ws.connect else None,
+            connect_port=url_port(url) if ws.connect else None,
         )
         shell = PersistentShell(str(ws.agent_dir), env=env, wrapper=wrapper, timeout=timeout)
         if broker is not None:

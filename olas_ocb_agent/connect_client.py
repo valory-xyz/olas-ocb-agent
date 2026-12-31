@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import __version__
 
@@ -95,6 +96,12 @@ def expired(expires_at: float | None, now: float) -> str | None:
         return None
     until = datetime.fromtimestamp(expires_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     return f"rule 'token-expired': the session token expired at {until} (not sent to Connect)"
+
+
+def url_port(url: str) -> int:
+    """The port of Connect's URL, or its scheme's own."""
+    parts = urlsplit(url)
+    return parts.port or (443 if parts.scheme == "https" else 80)
 
 
 class ConnectClient:

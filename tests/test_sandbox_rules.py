@@ -15,12 +15,15 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
 from olas_ocb_agent import sandbox
+from olas_ocb_agent.connect_client import url_port
 from olas_ocb_agent.model import ScriptedModel
 from olas_ocb_agent.runtime import build
+from olas_ocb_agent.shell import PersistentShell
 
 SEATBELT = platform.system() == "Darwin" and shutil.which("sandbox-exec")
 BWRAP = platform.system() == "Linux" and shutil.which("bwrap")
@@ -113,7 +116,6 @@ assert libc.prctl(38, 1, 0, 0, 0) == 0
 assert libc.prctl(22, 2, ctypes.byref(Prog(len(f) // 8, f)), 0, 0) == 0, ctypes.get_errno()
 """
 
-# Prints one line for each thing it tries: what happened to it.
 SOCKETS = """
 import asyncio, socket, subprocess, sys
 def tried(what, f):
@@ -321,7 +323,7 @@ def test_macos_commands_use_no_other_terminal(session):
         cmd = f"{script(Path(session.cwd) / 't.py', TERMINAL)} {name}"
         assert outside(cmd).stdout.split("\n")[:2] == ["write ok", "read ok"]
         assert session.run(cmd)["output"].strip() == "write PermissionError\nread PermissionError"
-        assert session.run(f"{cmd} type")["returncode"] != 0  # no descriptor to type through
+        assert "PermissionError" in session.run(f"{cmd} type")["output"]  # no descriptor to type through
     finally:
         os.close(main)
         os.close(sub)
@@ -343,7 +345,10 @@ def test_macos_tools_work(session):
     failed = []
     with tempfile.TemporaryDirectory() as d:
         for cmd in commands:
+            host = next((h for h in ("pypi.org", "github.com") if h in cmd or "uv pip" in cmd), None)
             if (o := outside(f"cd {d} && {cmd}")).returncode != 0:
+                if host and outside(f"curl -fsS -m 20 -o /dev/null https://{host}").returncode != 0:
+                    continue  # the host is down, not the tool
                 failed.append(f"outside: {cmd}: {o.stderr}")
             elif (r := session.run(cmd))["returncode"] != 0:
                 failed.append(f"{cmd}: {r['output']}")
@@ -369,7 +374,7 @@ class _V6(HTTPServer):
 
 @macos
 def test_macos_commands_reach_connect_through_the_broker(connect_ws, mock):
-    port = int(mock.url.split(":")[2].split("/")[0])
+    port = urlsplit(mock.url).port
     v6 = _V6(("::1", port), _Answers)
     v6.seen = []
     threading.Thread(target=v6.serve_forever, daemon=True).start()
@@ -377,14 +382,15 @@ def test_macos_commands_reach_connect_through_the_broker(connect_ws, mock):
     try:
         r = rt.shell.run("pearl wallet_info")
         assert r["returncode"] == 0 and json.loads(r["output"])["chains"], r["output"]
-        for host in ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", "[::ffff:127.0.0.1]"):
+        hosts = ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", "[::ffff:127.0.0.1]")
+        for host in hosts:
             for method, path in (("POST", "chat"), ("PATCH", "settings"), ("POST", "session")):
                 cmd = f"curl -s -m 5 -o /dev/null -X {method} http://{host}:{port}/{path}"
                 assert rt.shell.run(cmd)["returncode"] == 7, cmd  # couldn't connect
         assert v6.seen == []
-        for host in ("127.0.0.1", "[::1]"):  # the control
-            assert outside(f"curl -s -m 5 -o /dev/null http://{host}:{port}/settings").returncode == 0
-        assert v6.seen == ["/settings"]
+        for host in hosts:  # the control
+            assert outside(f"curl -s -m 5 -o /dev/null http://{host}:{port}/settings").returncode == 0, host
+        assert v6.seen
     finally:
         rt.close()
         v6.shutdown()
@@ -399,7 +405,22 @@ def test_the_profile_takes_the_port_of_the_workspace(connect_ws, mock, tmp_path,
     build(connect_ws, model=ScriptedModel([]), sandbox="none").close()
     (tmp_path / "plain").mkdir()
     build(tmp_path / "plain", model=ScriptedModel([]), sandbox="none").close()
-    assert seen == [int(mock.url.split(":")[2].split("/")[0]), None]
+    assert seen == [urlsplit(mock.url).port, None]
+    assert (url_port("http://localhost/mcp/"), url_port("https://localhost/mcp/")) == (80, 443)
     rule = '(deny network-outbound (remote ip "*:8716"))'
     assert rule in sandbox.seatbelt_profile(tmp_path, [], [], connect_port=8716)
     assert "remote ip" not in sandbox.seatbelt_profile(tmp_path, [], [])
+    assert 'file-ioctl (regex #"^/dev/ttys[0-9]+$")' in sandbox.seatbelt_profile(tmp_path, [], [])
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="Linux only")
+def test_no_command_runs_when_the_filter_cant_be_set_up(tmp_path, monkeypatch):
+    def refuse(name):
+        raise OSError("no descriptor left")
+
+    monkeypatch.setattr(sandbox.os, "memfd_create", refuse)
+    started = tmp_path / "started"
+    sh = PersistentShell(str(tmp_path), wrapper=["touch", str(started), sandbox.FILTER_FD], timeout=5)
+    r = sh.run("echo hi")
+    assert r["returncode"] == -1 and "no descriptor left" in r["output"]
+    assert not started.exists()
