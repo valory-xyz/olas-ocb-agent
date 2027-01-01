@@ -554,4 +554,5 @@ def one_line(view: CallView) -> str:
         return f"{_who(view)} {where}: call {_given(view, SENDS[view.tool])}, value {coin}{selector}, {size}"
     owner = f" from {view.owner}" if view.owner else ""
     what = f"{view.kind}{owner} to {view.recipient}, {view.amount} base units of {view.token.address}"
-    return f"{_who(view)} {where}: {what}, value {coin}"
+    odd = "".join(f", warning: {w}" for w in view.warnings)
+    return f"{_who(view)} {where}: {what}, value {coin}{odd}"

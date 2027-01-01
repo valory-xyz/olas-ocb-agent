@@ -253,24 +253,41 @@ def test_another_call_is_unread(data):
     assert f"selector   {data[:10]}\n    size       {(len(data) - 2) // 2} bytes of calldata\n" in prompt
 
 
-DIRTY_PADDING = "warning    an address in the calldata has non-zero padding\n"
+DIRTY_PADDING = "an address in the calldata has non-zero padding"
+
+
+def warned(view) -> list[str]:
+    """The warnings of a token call, which the prompt and the log's line must both give, and no others."""
+    lines = re.findall(r"^ {4}warning    (.*)$", render(view, "none", None), re.M)
+    assert one_line(view).split(", warning: ")[1:] == lines
+    return lines
 
 
 @pytest.mark.parametrize(
-    ("data", "title", "lines"),
+    ("data", "title", "warnings"),
     [
-        (transfer() + "00", "Send a token", ["warning    1 extra byte after the call's arguments\n"]),
-        (approve() + "ff" * 2, "Let another", ["warning    2 extra bytes after the call's arguments\n"]),
+        (transfer(), "Send a token", []),
+        (transfer() + "00", "Send a token", ["1 extra byte after the call's arguments"]),
+        (approve() + "ff" * 2, "Let another", ["2 extra bytes after the call's arguments"]),
         (transfer().replace("a9059cbb0", "a9059cbb1"), "Send a token", [DIRTY_PADDING]),
-        ("0x23b872dd" + "1" + word(C)[1:] + word(B) + word(5), "Move a token", [f"from       {C}\n", DIRTY_PADDING]),
-        ("0x23b872dd" + word(C) + "1" + word(B)[1:] + word(5) + "00", "Move a token", ["1 extra byte", DIRTY_PADDING]),
+        ("0x23b872dd" + "1" + word(C)[1:] + word(B) + word(5), "Move a token", [DIRTY_PADDING]),
+        (
+            "0x23b872dd" + word(C) + "1" + word(B)[1:] + word(5) + "00",
+            "Move a token",
+            ["1 extra byte after the call's arguments", DIRTY_PADDING],
+        ),
+        (
+            transfer(B, 0).replace("a9059cbb0", "a9059cbb1")[:-2],
+            "Send a token",
+            ["1 byte missing at the end, read as zeros", DIRTY_PADDING],
+        ),
     ],
 )
-def test_an_odd_token_call_still_says_who_gets_what(data, title, lines):
+def test_an_odd_token_call_still_says_who_gets_what(data, title, warnings):
     prompt, _ = ask("safe_transaction", safe(data=data), token_name=names({A: USDCE}))
     assert prompt.startswith(title) and re.search(f"(recipient|spender)  +{B}\n", prompt) and "USDC.e" in prompt
-    assert all(line in prompt for line in lines)
-    assert "warning" not in ask("safe_transaction", safe(data=transfer()), token_name=names({A: USDCE}))[0]
+    assert (f"\n    from       {C}\n" in prompt) == (title == "Move a token")
+    assert warned(view_call("safe_transaction", safe(data=data), "mcp", arguments=LIVE)) == warnings
 
 
 @pytest.mark.parametrize(
@@ -288,7 +305,7 @@ def test_an_odd_token_call_still_says_who_gets_what(data, title, lines):
 def test_missing_bytes_are_read_as_zeros(data, recipient, amount, missing):
     view = view_call("safe_transaction", safe(data=data), "mcp", arguments=LIVE)
     assert (view.recipient, view.amount) == (recipient, amount)
-    assert f"\n    warning    {missing} missing at the end, read as zeros\n" in render(view, "none", None)
+    assert warned(view) == [f"{missing} missing at the end, read as zeros"]
 
 
 @pytest.mark.parametrize("target", [A[2:], "0X" + A[2:]])
