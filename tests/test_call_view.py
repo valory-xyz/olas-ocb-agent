@@ -242,12 +242,11 @@ def test_calldata_without_prefix(prefix):
 @pytest.mark.parametrize(
     "data",
     [
-        transfer()[:-2],
-        transfer_from()[:-64],
+        transfer().replace("a9059cbb", "a9059cbc"),
         "0x12345678" + "00" * 608,
     ],
 )
-def test_malformed_token_call_is_unread(data):
+def test_another_call_is_unread(data):
     prompt, _ = ask("safe_transaction", safe(value=2 * 10**18, data=data), token_name=names({A: USDCE}))
     assert prompt.startswith("Call a contract from the agent's Safe\n") and f"contract   {A}\n" in prompt
     assert "\n    OCB can't read the details of this call\n    value      2 xDAI\n" in prompt and "$" not in prompt
@@ -272,6 +271,24 @@ def test_an_odd_token_call_still_says_who_gets_what(data, title, lines):
     assert prompt.startswith(title) and re.search(f"(recipient|spender)  +{B}\n", prompt) and "USDC.e" in prompt
     assert all(line in prompt for line in lines)
     assert "warning" not in ask("safe_transaction", safe(data=transfer()), token_name=names({A: USDCE}))[0]
+
+
+@pytest.mark.parametrize(
+    ("data", "recipient", "amount", "missing"),
+    [
+        (transfer(B, 25 * 2**16)[:-2], B, 25 * 2**16, "1 byte"),
+        (transfer(B, 25 * 2**16)[:-4], B, 25 * 2**16, "2 bytes"),
+        (transfer(B, 0x1234)[:-2], B, 0x1200, "1 byte"),  # a cut digit counts as zero, not as left out
+        (approve(B, 0)[:-64], B, 0, "32 bytes"),
+        (transfer_from(C, B, 0)[:-64], B, 0, "32 bytes"),
+        (transfer()[:-68], B[:-4] + "0000", 0, "34 bytes"),
+        (transfer()[:10], "0x" + "0" * 40, 0, "64 bytes"),
+    ],
+)
+def test_missing_bytes_are_read_as_zeros(data, recipient, amount, missing):
+    view = view_call("safe_transaction", safe(data=data), "mcp", arguments=LIVE)
+    assert (view.recipient, view.amount) == (recipient, amount)
+    assert f"\n    warning    {missing} missing at the end, read as zeros\n" in render(view, "none", None)
 
 
 @pytest.mark.parametrize("target", [A[2:], "0X" + A[2:]])

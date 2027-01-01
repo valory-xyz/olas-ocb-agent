@@ -329,10 +329,10 @@ The policy sits in front of Connect's checks, never instead of them.
     read, or doesn't say what it takes, every argument is shown, with a line saying so;
   - amounts are read as Connect reads them on that surface; one it would refuse is shown as given, marked `not a valid
     amount`;
-  - calldata with the selector and at least the arguments of a `transfer`, `approve` or `transferFrom` is shown as that
-    call. Extra bytes and non-zero address padding get a warning line: many tokens ignore them and pay. Any other call
-    is shown as one OCB can't read, with its contract, value, selector and size. Calldata that isn't plain hex is
-    shown as given;
+  - calldata with the selector of a `transfer`, `approve` or `transferFrom` is shown as that call, with missing bytes
+    read as zeros, as the EVM does. Missing or extra bytes and non-zero address padding get a warning line: many tokens
+    accept them. Any other call is shown as one OCB can't read, with its contract, value, selector and size. Calldata
+    that isn't plain hex is shown as given;
   - a mech request shows the most that can leave the safe: the price limit, and the larger of it and the mech's
     `default_max_payment` for a deposit;
   - the lines always come in the same order, however the agent wrote the call. An argument it left out has no line,

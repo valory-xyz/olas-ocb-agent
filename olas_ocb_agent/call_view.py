@@ -202,11 +202,17 @@ def _calldata(value) -> str | None:
 def _token_call(data: str) -> tuple[Kind, list[str], int, tuple[str, ...]] | None:
     """An ERC-20 transfer, approve or transferFrom as (kind, its addresses, the amount, warnings)."""
     kind, words = ERC20.get(data[:8], ("", 0))
-    extra = (len(data) - 8 - 64 * words) // 2
-    if not words or extra < 0:
+    if not words:
         return None
+    size = 8 + 64 * words
+    extra, missing = (len(data) - size) // 2, (size - len(data)) // 2
+    data = data.ljust(size, "0")  # as the EVM reads it
     parts = [data[8 + 64 * i : 72 + 64 * i] for i in range(words)]
-    warnings = [f"{extra} extra byte{'s' * (extra > 1)} after the call's arguments"] if extra else []
+    warnings = []
+    if extra > 0:
+        warnings.append(f"{extra} extra byte{'s' * (extra > 1)} after the call's arguments")
+    if missing > 0:  # many tokens accept it
+        warnings.append(f"{missing} byte{'s' * (missing > 1)} missing at the end, read as zeros")
     if any(p[:24] != "0" * 24 for p in parts[:-1]):  # many tokens ignore it and pay the address all the same
         warnings.append("an address in the calldata has non-zero padding")
     return kind, ["0x" + p[24:] for p in parts[:-1]], int(parts[-1], 16), tuple(warnings)

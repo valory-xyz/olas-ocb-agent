@@ -420,16 +420,24 @@ def test_prompt_matches_connect(rig, surface, tool, name, value):
 
 
 @pytest.mark.parametrize("surface", ["mcp", "rest"])
-@pytest.mark.parametrize("data", [TRANSFER, TRANSFER + "00", TRANSFER.replace("a9059cbb0", "a9059cbb1")])
+@pytest.mark.parametrize(
+    ("data", "amount"),
+    [
+        (TRANSFER, 25),
+        (TRANSFER + "00", 25),
+        (TRANSFER.replace("a9059cbb0", "a9059cbb1"), 25),
+        (transfer(B, 10**18).removeprefix("0x")[:-4], 10**18),
+    ],
+)
 @pytest.mark.parametrize("target", [A, A[2:]])
-def test_an_odd_transfer_that_connect_signs_names_its_recipient(rig, surface, data, target):
+def test_an_odd_transfer_that_connect_signs_names_its_recipient(rig, surface, data, amount, target):
     args = BASE["safe_transaction"] | {"target": target, "data": "0x" + data}
     d, record, answer = ask(rig, surface, "safe_transaction", args)
     if target != A and surface == "mcp":
         assert record is None and not rig.signed
         return
     check_signed(rig, d.view, answer)
-    assert (d.view.recipient, d.view.amount, d.view.token.address) == (B, 25, A)
+    assert (d.view.recipient, d.view.amount, d.view.token.address) == (B, amount, A)
     assert ("warning" in d.prompt) == (data != TRANSFER)
 
 
