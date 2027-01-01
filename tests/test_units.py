@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
+from policy_calls import decide
 
 from olas_ocb_agent.agent import (
     LAST_STEP,
@@ -19,7 +20,7 @@ from olas_ocb_agent.agent import (
     is_request,
 )
 from olas_ocb_agent.model import ScriptedModel
-from olas_ocb_agent.policy import Policy, SessionCaps, _int, summarize
+from olas_ocb_agent.policy import Policy, SessionCaps
 from olas_ocb_agent.sandbox import BWRAP, SandboxUnavailable, wrapper_for
 from olas_ocb_agent.shell import PersistentShell, _truncate
 
@@ -455,49 +456,16 @@ def test_a_slow_sandbox_start_is_waited_for_by_the_first_command(tmp_path, monke
 
 def test_policy_refusal_paths():
     tx = {"target": "0x" + "ab" * 20, "value": 10**15, "chain": "gnosis"}
-    assert not Policy(mode="deny").check("safe_transaction", tx).allowed
-    assert "signing is off" in Policy(mode="auto").check("sign_message", {"digest": "0x00"}).rule
-    assert Policy(mode="auto", caps=SessionCaps(allow_sign_message=True)).check("sign_message", {"digest": "0x0"})
+    assert not decide(Policy(mode="deny"), "safe_transaction", tx).allowed
+    assert "signing is off" in decide(Policy(mode="auto"), "sign_message", {"digest": "0x00"}).rule
+    assert decide(
+        Policy(mode="auto", caps=SessionCaps(allow_sign_message=True)), "sign_message", {"digest": "0x0"}
+    ).allowed
     # no counts or prices any more: Connect holds each call to the token's caps
     p = Policy(mode="auto")
-    assert all(p.check("safe_transaction", {**tx, "chain": "x"}).allowed for _ in range(30))
-    assert "unknown tool" in Policy(mode="auto").check("weird_tool", {}).rule
-    assert not Policy(mode="ask").check("safe_transaction", tx).allowed  # no approver: declined
-
-
-def test_int_and_summaries():
-    assert _int(7) == 7 and _int("0x10") == 16 and _int("") == 0 and _int(" 5 ") == 5
-    assert _int(None) == 0 and _int("0X10") == 16 and _int(True) == 1 and _int("-0") == 0
-
-
-def test_amounts_the_prompt_reads_and_summaries():
-    """_int reads an amount for the approval prompt; anything else is shown as given (Connect refuses it)."""
-    import pytest
-
-    for v in (-1, "-5", "-0x10", "abc", 1.5, "0x", 10**400, 2**256, hex(2**256)):
-        with pytest.raises(ValueError):
-            _int(v)
-    assert _int(2**256 - 1) == 2**256 - 1
-    for v in ("1_000", "+5", "\u0665", "-", "0x-1", " 1 2 ", "9" * 5000):  # int() would take three of these
-        with pytest.raises(ValueError):
-            _int(v)
-    assert "value ten wei" in summarize("send_transaction", {"target": "0x1", "value": "ten"}, native=("xDAI", 1.0))
-    assert "agent EOA" in summarize("send_transaction", {"target": "0x1", "value": 1, "data": "0xa9059cbb" + "0" * 8})
-    assert "(plain transfer)" in summarize("safe_transaction", {"to": "0x1"})
-    # ERC-20 transfers and approvals name the recipient or spender and the amount, so an approval can be judged
-    rcpt = "ab" * 20
-    tr = summarize(
-        "safe_transaction",
-        {"target": "0xt", "data": "0xa9059cbb" + rcpt.rjust(64, "0") + hex(3_500_000)[2:].rjust(64, "0")},
-    )
-    assert f"recipient 0x{rcpt}, amount 3500000" in tr
-    ap = summarize("safe_transaction", {"target": "0xt", "data": "0x095EA7B3" + rcpt.rjust(64, "0") + "f" * 64})
-    assert f"ERC-20 approve: spender 0x{rcpt}, amount unlimited (2**256-1) of the token at the target" in ap
-    some = summarize("safe_transaction", {"target": "0xt", "data": "0x095ea7b3" + rcpt.rjust(64, "0") + "0" * 63 + "5"})
-    assert "amount 5 base units of the token at the target" in some
-    assert "pay mech" in summarize("mech_request", {"tool": "t", "prompt": "p"})
-    assert "raw digest" in summarize("sign_message", {"digest": "0x1"})
-    assert summarize("other", {"a": 1}) == "other({'a': 1})"
+    assert all(decide(p, "safe_transaction", {**tx, "chain": "x"}).allowed for _ in range(30))
+    assert "unknown tool" in decide(Policy(mode="auto"), "weird_tool", {}).rule
+    assert not decide(Policy(mode="ask"), "safe_transaction", tx).allowed  # no approver: refused
 
 
 def test_read_only_tools_come_from_connect():
@@ -512,8 +480,8 @@ def test_read_only_tools_come_from_connect():
     assert read_only_from([{"name": "wallet_info"}]) == set()  # no flags at all: every call asks
     p = Policy(mode="auto", read_only={"wallet_info", "safe_transaction"})
     tx = {"target": "0x" + "ab" * 20, "value": 10**15, "chain": "gnosis"}
-    assert p.check("safe_transaction", tx).allowed and p.log[-1]["tool"] == "safe_transaction"  # a value call
-    assert "unknown tool" in p.check("mech_tools", {}).rule  # not flagged here: needs asking
+    assert decide(p, "safe_transaction", tx).allowed and p.log[-1]["tool"] == "safe_transaction"  # a value call
+    assert "unknown tool" in decide(p, "mech_tools", {}).rule  # not flagged here: needs asking
     assert Policy().read_only == set()  # nothing passes unasked until Connect's flags are read
 
 

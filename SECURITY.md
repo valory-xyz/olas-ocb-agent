@@ -20,8 +20,9 @@ Only the latest release is supported with security fixes.
 - **The sandbox** (`olas_ocb_agent/sandbox.py`: Seatbelt on macOS, bubblewrap on Linux): the agent's shell reading
   what it's denied (keys, the real Connect token, session files, other services under `~/.operate`) or writing
   outside its own directory, including the workspace brief and skills.
-- **The broker and its policy** (`broker.py`, `policy.py`): a call that moves funds or signs without the approval
-  the session's `--approval` mode requires; a call that reaches Connect with the workspace token instead of the
+- **The broker and its policy** (`broker.py`, `policy.py`, `call_view.py`, `token_names.py`): a call that moves funds or
+  signs without the approval the session's `--approval` mode requires; an approval prompt that doesn't show what Connect
+  will send; a call that reaches Connect with the workspace token instead of the
   session's scoped token while caps are on, a session that starts with caps on and no scoped token, or caps off in
   `--approval auto` without `--no-caps` (caps are off by default only in `ask`, where each value call is approved,
   and in `deny`); the model
@@ -39,11 +40,11 @@ Only the latest release is supported with security fixes.
   is a Connect bug (see below). So are the limits Connect adds under any value cap (its `intent.Capped`): calls held
   to their declared intent, EOA sends gated, and no ERC-721 or ERC-1155 position (a staked service NFT, a Uniswap v3
   LP position) leaving the safe. They apply only with caps on.
-- **The session caps start over in each new process.** This is a documented limit. Connect counts spend per token,
-  and a process mints its own tokens. So a session resumed with `--resume`, and each headless `-p` turn of a
-  multi-turn run, gets the full caps again; across N processes the total can reach N times the caps. Approvals and
-  the model budget do carry over. If you need a total across processes, set the caps per process with that in mind,
-  or use `--approval ask`.
+- **The session caps start over in each new process.** This is a documented limit. Connect counts spend per token, and
+  a process mints its own tokens. So a session resumed with `--resume`, and each headless `-p` turn of a multi-turn
+  run, gets the full caps again; across N processes the total can reach N times the caps. The model budget does carry
+  over; approvals don't, so a resumed session asks again. If you need a total across processes, set the caps per
+  process with that in mind, or use `--approval ask`.
 - Runs with `--sandbox none`, where there is no sandbox (the default `--sandbox auto` refuses to start where none is
   available, e.g. native Windows or Linux without bubblewrap).
 - Bugs in Pearl Connect, the mech marketplace or a model provider: report those to their

@@ -39,6 +39,10 @@
 //                     can't settle any more;  false = it may still settle (assumption A1: the facilitator pauses)
 //   REFUSE_NEGATIVE   true = a negative value or max_payment is refused (rule 'negative-amount');  false = it is
 //                     counted, lowering the counters
+//   SENT_ONLY         true = an approval is remembered once Connect sent the call;  false = as soon as it is given
+//   TURN_CHECK        true = a call is sent only in the turn it arrived in, while that turn runs;  false = any time
+//   NOTE_OWN          true = the kill note names the killed command's calls only;  false = an earlier command's too
+//   FORGET_ON_RESUME  true = a resumed session has no approvals;  false = they are kept
 module ocb_agent {
   const REQUIRE_PRIORITY: bool
   const CONNECT_FALLBACK: bool
@@ -56,6 +60,10 @@ module ocb_agent {
   const REFUSE_NEGATIVE: bool
   const RECHECK_AT_SEND: bool
   const SAVE_FLOOR: bool
+  const SENT_ONLY: bool
+  const TURN_CHECK: bool
+  const FORGET_ON_RESUME: bool
+  const NOTE_OWN: bool
 
   // ---------------------------------------------------------------- constants
   pure val MAXN = 10            // native cap, cents
@@ -78,6 +86,7 @@ module ocb_agent {
   pure val D_CALL = 4
   pure val STEP_LIMIT = 6
   pure val MAX_NUDGES = 3
+  pure val MAX_TURNS = 3
 
   // ---------------------------------------------------------------- state
   type Spend = { native: int, mech: int, calls: int, model: int, deposited: int }
@@ -86,7 +95,8 @@ module ocb_agent {
     mem: Spend,                    // this process's counters
     saved: Spend,                  // the last state event in the session file
     savedFloor: int,               // the gate's pending floor in that state event, -1 = none
-    approved: Set[(int, int, str)],// (request id, args hash, tool)
+    approved: Set[(int, int, str)],// (request id, args hash, tool); in memory only
+    since: Set[(int, int, str)],   // the ones given since this process started
     paid: Set[int],                // request ids Connect has paid (idempotency)
     flagged: Set[str],             // tools Connect flags read-only
     realNative: int, realMech: int, realModel: int,   // what actually left the safe, whole session, cents
@@ -106,19 +116,27 @@ module ocb_agent {
     givenUp: Set[int],             // Connect slots whose floor the gate dropped
   }
   // state: waiting (approval, gate) | queued (approved, waiting on the upstream lock) | sent | declined
-  type Call = { arrive: int, state: str, sentAt: int }
+  type Call = { arrive: int, state: str, sentAt: int,
+                turn: int,         // the one it arrived in, -1 = none running
+                epoch: int,        // the kills before it arrived (Ticket.epoch)
+                cmd: int }         // the command it arrived under (Ticket.command)
   type Turn = {
     now: int,
     cmdStart: int,                 // -1 = no command running
+    cmd: int,                      // commands started so far (Broker._command)
     cmdKilled: bool,               // the shell reported this command timed out
+    epoch: int,                    // kills so far (Broker.epoch)
     calls: List[Call],
     lateSend: bool,                // a call was sent after its command was reported timed out
     maxCmdAge: int,                // longest a command has run
     heldTicks: int,                // ticks of the running command during which the broker held one of its calls
     killedEarly: bool,             // a command was killed below the hard cap before T_SHELL ticks of its own work
     unnoted: bool,                 // a killed command had sent a call its kill note didn't name
+    misnoted: bool,                // a kill note named a call of another command
     paidBack: bool,                // a held command went on working past T_SHELL ticks of age (witness)
     steps: int, nudges: int, turnOver: bool,
+    turnNo: int,
+    foreignSend: bool,             // a call was sent outside the turn it arrived in
   }
 
   var p: Policy
@@ -130,13 +148,13 @@ module ocb_agent {
   action init = all {
     nondet mode = Set("ask", "auto", "deny").oneOf()
     nondet mislabel = Set(Set("wallet_info"), Set("wallet_info", "safe_transaction")).oneOf()
-    p' = { mode: mode, mem: ZERO, saved: ZERO, savedFloor: -1, approved: Set(), paid: Set(), flagged: mislabel,
+    p' = { mode: mode, mem: ZERO, saved: ZERO, savedFloor: -1, approved: Set(), since: Set(), paid: Set(), flagged: mislabel,
            realNative: 0, realMech: 0, realModel: 0, flows: [], lastCounters: ZERO, lastWasReplay: false },
     m' = { nonce: 0, facNext: 0, facRows: Set(), conn: Set(), paused: false, floor: -1, failures: 0, alloc: 0,
            givenUp: Set() },
-    t' = { now: 0, cmdStart: -1, cmdKilled: false, calls: [], lateSend: false, maxCmdAge: 0,
-           heldTicks: 0, killedEarly: false, unnoted: false, paidBack: false,
-           steps: 0, nudges: 0, turnOver: false },
+    t' = { now: 0, cmdStart: -1, cmd: 0, cmdKilled: false, epoch: 0, calls: [], lateSend: false, maxCmdAge: 0,
+           heldTicks: 0, killedEarly: false, unnoted: false, misnoted: false, paidBack: false,
+           steps: 0, nudges: 0, turnOver: false, turnNo: 0, foreignSend: false },
   }
 
   action keepM = m' = m
@@ -188,7 +206,7 @@ module ocb_agent {
             calls: before.mem.calls + 1,
             mech: before.mem.mech + (if (isMech) usd else 0),
             native: before.mem.native + (if (isMech) 0 else usd),
-          }).with("approved", before.approved.union(Set((rid, args, tool))))
+          })
         // Connect: pays at most once per request id; a mech request pays the mech it routes to, up to max_payment
         val payee = if (mech == NONE or CONNECT_FALLBACK) actual else mech
         val paidNow =
@@ -201,7 +219,12 @@ module ocb_agent {
           else counted.with("realMech", counted.realMech + price(payee) * rate(payee))
                       .with("paid", counted.paid.union(Set(rid)))
                       .with("flows", counted.flows.append({ src: "safe", dst: payee, amt: price(payee) * rate(payee) }))
-        saveIfOnSpend(paidNow)
+        // Connect sent it (or had already) when its request id is paid; an approval it refused is forgotten
+        val remembered = if (not(SENT_ONLY) or paidNow.paid.contains(rid))
+                           paidNow.with("approved", paidNow.approved.union(Set((rid, args, tool))))
+                                  .with("since", paidNow.since.union(Set((rid, args, tool))))
+                         else paidNow
+        saveIfOnSpend(remembered)
 
   action brokerCall = all {
     nondet tool = TOOLS.oneOf()
@@ -244,9 +267,11 @@ module ocb_agent {
   // the state event after each command (the gate's current floor with it)
   action commandEnds = all { p' = save(p).with("savedFloor", m.floor), keepM, keepT }
 
-  // the process dies; `--resume` restores the last saved state (the gate's failed-wait count isn't saved)
+  // the process dies; `--resume` restores the last saved state (the gate's failed-wait count and the approvals aren't
+  // saved)
   action crashAndResume = all {
-    p' = p.with("mem", p.saved).with("lastCounters", p.saved).with("lastWasReplay", false),
+    p' = p.with("mem", p.saved).with("lastCounters", p.saved).with("lastWasReplay", false)
+          .with("approved", if (FORGET_ON_RESUME) Set() else p.approved).with("since", Set()),
     m' = m.with("floor", if (SAVE_FLOOR) p.savedFloor else -1).with("failures", 0),
     keepT,
   }
@@ -329,40 +354,61 @@ module ocb_agent {
 
   // ================================================================ deadlines (shell.py, broker.py, cli.py)
   pure def waiting(tt: Turn): bool = tt.calls.select(c => c.state == "waiting").length() > 0
-  // a call the broker is still handling (Broker.busy): waiting, or queued behind the upstream lock
-  pure def pending(tt: Turn): bool = tt.calls.select(c => c.state == "waiting" or c.state == "queued").length() > 0
+  // the calls the broker is still handling (Broker.busy): waiting, or queued behind the upstream lock
+  pure def unfinished(tt: Turn): List[Call] = tt.calls.select(c => c.state == "waiting" or c.state == "queued")
+  pure def pending(tt: Turn): bool = unfinished(tt).length() > 0
 
   action startCommand = all {
     t.cmdStart < 0, not(t.turnOver),
-    // a new command: its own calls (Broker.command_started), and no held time yet
-    t' = t.with("cmdStart", t.now).with("cmdKilled", false).with("calls", []).with("heldTicks", 0),
+    // a new command: its own calls (Broker.command_started) beside a background command's not yet sent, and no held
+    // time yet
+    t' = t.with("cmdStart", t.now).with("cmd", t.cmd + 1).with("cmdKilled", false).with("heldTicks", 0)
+          .with("calls", unfinished(t)),
     keepP, keepM,
   }
 
+  // from the running command, or from one left in the background: also between commands and between turns
   action arriveCall = all {
-    t.cmdStart >= 0, t.calls.length() < 3,
-    t' = t.with("calls", t.calls.append({ arrive: t.now, state: "waiting", sentAt: -1 })),
+    t.calls.length() < 3,
+    val turn = if (t.turnOver) -1 else t.turnNo
+    t' = t.with("calls", t.calls.append({ arrive: t.now, state: "waiting", sentAt: -1, turn: turn, epoch: t.epoch,
+                                          cmd: t.cmd })),
     keepP, keepM,
   }
+
+  // its command was killed since it arrived
+  pure def killed(tt: Turn, c: Call): bool = c.epoch != tt.epoch
+  // the kill declines the waiting calls at once; a queued call learns of it only at the send (RECHECK_AT_SEND)
+  pure def killCommand(tt: Turn): Turn = {
+    val calls = if (KILL_CANCELS)
+                  tt.calls.foldl([], (acc, c) => acc.append(if (c.state == "waiting") { ...c, state: "declined" } else c))
+                else tt.calls
+    tt.with("cmdStart", -1).with("cmdKilled", true).with("epoch", tt.epoch + 1).with("calls", calls)
+  }
+  // the turn a call arrived in is still running (Policy.closed)
+  pure def inTurn(tt: Turn, c: Call): bool = not(tt.turnOver) and c.turn == tt.turnNo
 
   // the user answers yes (or the gate opens): the call queues behind the upstream lock, where another call may be
   // slow to send
   action approve = all {
     t.calls.indices().exists(i => t.calls[i].state == "waiting"),
     nondet i = t.calls.indices().filter(i => t.calls[i].state == "waiting").oneOf()
-    t' = t.with("calls", t.calls.replaceAt(i, { ...t.calls[i], state: "queued" })),
+    val state = if (TURN_CHECK and not(inTurn(t, t.calls[i]))) "declined" else "queued"
+    t' = t.with("calls", t.calls.replaceAt(i, { ...t.calls[i], state: state })),
     keepP, keepM,
   }
 
-  // the call takes the lock and is sent; with the re-check, a call whose command was killed is declined instead
+  // the call takes the lock and is sent; with the re-checks, a call whose command was killed or whose turn is over is
+  // declined instead
   action send = all {
     t.calls.indices().exists(i => t.calls[i].state == "queued"),
     nondet i = t.calls.indices().filter(i => t.calls[i].state == "queued").oneOf()
-    if (RECHECK_AT_SEND and t.cmdKilled)
+    if ((RECHECK_AT_SEND and killed(t, t.calls[i])) or (TURN_CHECK and not(inTurn(t, t.calls[i]))))
       t' = t.with("calls", t.calls.replaceAt(i, { ...t.calls[i], state: "declined" }))
     else
       t' = t.with("calls", t.calls.replaceAt(i, { ...t.calls[i], state: "sent", sentAt: t.now }))
-            .with("lateSend", t.lateSend or t.cmdKilled),
+            .with("lateSend", t.lateSend or killed(t, t.calls[i]))
+            .with("foreignSend", t.foreignSend or not(inTurn(t, t.calls[i]))),
     keepP, keepM,
   }
 
@@ -394,20 +440,19 @@ module ocb_agent {
     keepP, keepM,
   }
 
-  // the shell's deadline check: the kill declines the waiting calls at once; a queued call is past that check and
-  // learns of the kill only at the send (RECHECK_AT_SEND). The kill note names the calls the command already sent
-  // (NOTE_SENT), so none of them is a bare timeout to the agent
+  // the kill note names the calls the killed command already sent (NOTE_SENT), so none of them is a bare timeout to the
+  // agent
   action shellDeadline = all {
     deadlineDue(t),
     all {
-      val calls = if (KILL_CANCELS)
-                    t.calls.foldl([], (acc, c) => acc.append(if (c.state == "waiting") { ...c, state: "declined" } else c))
-                  else t.calls
       val work = t.now - t.cmdStart - t.heldTicks         // the command's own ticks, holds aside
-      val sentAny = t.calls.select(c => c.state == "sent").length() > 0
-      t' = t.with("cmdStart", -1).with("cmdKilled", true).with("calls", calls)
+      val sent = t.calls.select(c => c.state == "sent")
+      val noted = if (NOTE_SENT) sent.select(c => not(NOTE_OWN) or c.cmd == t.cmd) else []
+      val own = sent.select(c => c.cmd == t.cmd)
+      t' = killCommand(t)
             .with("killedEarly", t.killedEarly or (t.now < hardCap(t) and work < T_SHELL))
-            .with("unnoted", t.unnoted or (sentAny and not(NOTE_SENT))),
+            .with("unnoted", t.unnoted or noted.select(c => c.cmd == t.cmd).length() < own.length())
+            .with("misnoted", t.misnoted or noted.select(c => c.cmd != t.cmd).length() > 0),
     },
     keepP, keepM,
   }
@@ -427,10 +472,25 @@ module ocb_agent {
     keepP, keepM,
   }
 
+  // the user stops the turn (Ctrl-C), or its time is up: the running command is killed
+  action stopTurn = all {
+    not(t.turnOver),
+    val stopped = if (t.cmdStart >= 0) killCommand(t) else t
+    t' = stopped.with("turnOver", true),
+    keepP, keepM,
+  }
+
+  action nextTurn = all {
+    t.turnOver, t.turnNo + 1 < MAX_TURNS,
+    t' = t.with("turnOver", false).with("turnNo", t.turnNo + 1).with("steps", 0).with("nudges", 0),
+    keepP, keepM,
+  }
+
   action step = any {
     brokerCall, modelCall, deposit, commandEnds, crashAndResume,
     facSign, gateWaitFails, facSettle, connSign, onePayerModelSign, connSettle, connExpire,
     startCommand, arriveCall, approve, send, tick, shellDeadline, commandFinishes, replyWithoutAction,
+    stopTurn, nextTurn,
   }
 
   // ================================================================ invariants (README.md)
@@ -442,6 +502,10 @@ module ocb_agent {
   }
   // 2. an approved (id, args) replayed changes no counter
   val inv2_retry = p.lastWasReplay implies p.mem == p.lastCounters
+  // an approval is remembered only for a call Connect sent
+  val inv2_sentOnly = p.approved.forall(a => p.paid.contains(a._1))
+  // approvals don't survive a resume
+  val inv2_notResumed = p.approved.subseteq(p.since)
   // 3. model budget and deposit allowance, whole session
   val inv3_model = p.realModel <= BUDGET and p.mem.deposited <= 6
   // 4. with the gate (or ONE_PAYER), the facilitator is never paused by a collision
@@ -449,12 +513,15 @@ module ocb_agent {
   // 6. bounded turns and waits; no value call sent after its command was reported timed out
   val inv6_turn = t.steps <= STEP_LIMIT and t.nudges <= MAX_NUDGES
   val inv6_noLateSend = not(t.lateSend)
+  // a call is sent only in the turn it arrived in, while that turn runs
+  val inv6_ownTurn = not(t.foreignSend)
   val inv6_cmdBounded = t.maxCmdAge <= T_SHELL + D_CALL + 1
   // the command's life never exceeds the hard cap (the shell deadline plus the call deadline), holds included
   val inv6_hardCap = t.maxCmdAge <= T_SHELL + D_CALL
   // the agent never sees a timeout for a call that is then sent: no call is sent after its command was reported timed
-  // out, and every call the command sent before the kill is named in the kill note
+  // out, and every call it sent before is named in the kill note (a command stopped with its turn leaves no note)
   val inv6_noTimeoutThenSent = not(t.lateSend) and not(t.unnoted)
+  val inv6_noteOwnCalls = not(t.misnoted)
   // a hold never shortens the command's own budget: below the hard cap, a kill comes only after T_SHELL ticks of
   // the command's own work
   val inv6_fullBudget = not(t.killedEarly)
@@ -464,8 +531,9 @@ module ocb_agent {
   val inv8_flows = p.flows.foldl(true, (ok, f) => ok and SOURCES.contains(f.src) and SINKS.contains(f.dst) and f.amt > 0)
 
   val allInvariants = and {
-    inv1_caps, inv2_retry, inv3_model, inv4_noCollision, inv6_turn, inv6_noLateSend, inv6_cmdBounded,
-    inv6_hardCap, inv6_noTimeoutThenSent, inv6_fullBudget, inv8_flows,
+    inv1_caps, inv2_retry, inv2_sentOnly, inv2_notResumed, inv3_model, inv4_noCollision, inv6_turn, inv6_noLateSend,
+    inv6_ownTurn, inv6_cmdBounded,
+    inv6_hardCap, inv6_noTimeoutThenSent, inv6_noteOwnCalls, inv6_fullBudget, inv8_flows,
   }
 
   // ================================================================ witnesses (expected to be violated: reachable)
@@ -476,9 +544,11 @@ module ocb_agent {
   val wNeverConnSettled = m.nonce < 2
   val wNeverPaused = not(m.paused)
   val wNeverHeldSend = t.calls.select(c => c.state == "sent" and c.sentAt >= c.arrive + T_SHELL).length() == 0
-  val wNeverTurnOver = not(t.turnOver)
+  val wNeverStepLimit = not(t.turnOver and t.steps >= STEP_LIMIT)
+  val wNeverSentInALaterTurn = t.calls.select(c => c.state == "sent" and c.turn > 0).length() == 0
   val wNeverPaidBack = not(t.paidBack)          // a held command works on past T_SHELL ticks of age (PAUSE)
-  val wNeverKillAfterSend = not(t.cmdKilled and t.calls.select(c => c.state == "sent").length() > 0)
+  val wNeverKillAfterSend = not(t.cmdKilled and t.calls.select(c =>
+    c.state == "sent" and c.epoch < t.epoch and c.cmd == t.cmd).length() > 0)
 }
 
 // ==================================================================== instances
@@ -487,7 +557,9 @@ module main {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 
 // The target design, one payer: every request through Connect's allocator, no facilitator, no gate. No pause
@@ -496,7 +568,9 @@ module one_payer {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = false, ONE_PAYER = true, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = false, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 
 // ---- regressions and assumptions: each flips one switch of `main` and must violate the named invariant
@@ -506,14 +580,18 @@ module save_after_command {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = false,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // formal checking F2: a killed command's waiting calls stay and can be sent late (the earlier code) (inv6_noLateSend)
 module kill_keeps_calls {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = false,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = false, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = false, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F4: a call queued behind a slow send passed the kill check before the kill, and is sent after it
 // (inv6_noLateSend)
@@ -521,7 +599,9 @@ module kill_misses_queued {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = false, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = false, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F5: the gate's pending floor in memory only; after a crash the facilitator signs the slot Connect's pending
 // request holds (inv4_noCollision)
@@ -529,63 +609,81 @@ module floor_lost_on_crash {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = false).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = false,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // A1 (assumption): a Connect request may settle after the gate gave up on it: the facilitator pauses (inv4)
 module late_settle_after_drop {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = false, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // no gate: the facilitator and Connect sign the same nonce, and the facilitator pauses, as seen in live use (inv4)
 module no_gate {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = false, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F6: the default-asset fallback under-counts a stablecoin mech (inv1)
 module default_asset {
   import ocb_agent(REQUIRE_PRIORITY = false, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // residual assumption: Connect falls back from the named mech to one paid in another asset (inv1)
 module connect_fallback {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = true, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // the value guard off: a value tool Connect mislabels read-only is trusted and pays uncounted (inv1)
 module no_value_guard {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = false, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F7: a paid model call whose follow-up fails isn't counted (inv3)
 module paid_uncounted {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = false, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F8: no hold, the shell times out under a pending approval (inv6_noLateSend)
 module no_hold {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = false, HOLD_CAP = true, KILL_CANCELS = false,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = false, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = false, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F9: an uncapped hold lets broker calls keep a command alive (inv6_cmdBounded)
 module hold_uncapped {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = false, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F10: the hold only waits, and the deadline fires as soon as the hold ends: a long approval eats the
 // command's own budget (inv6_fullBudget)
@@ -593,7 +691,9 @@ module hold_no_payback {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = false, NOTE_SENT = true,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F11: the kill note names only a call being sent at the kill, not those the command already sent: the agent
 // sees a bare timeout for a call that went out (inv6_noTimeoutThenSent)
@@ -601,12 +701,52 @@ module note_misses_sent {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = false,
-               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
 }
 // finding F3: a negative value or max_payment counted lowers the counters and lifts the caps (inv1)
 module negative_counted {
   import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
                PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
                EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
-               REFUSE_NEGATIVE = false, RECHECK_AT_SEND = true, SAVE_FLOOR = true).*
+               REFUSE_NEGATIVE = false, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
+}
+// an approval remembered as soon as it is given, whether or not Connect sent the call (inv2_sentOnly)
+module remember_unsent {
+  import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
+               PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
+               EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = false, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
+}
+// no turn check: a call of a background command is sent in another turn, or in none (inv6_ownTurn)
+module no_turn_check {
+  import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
+               PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
+               EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = false, FORGET_ON_RESUME = true,
+               NOTE_OWN = true).*
+}
+// approvals kept across a crash and `--resume` (inv2_notResumed)
+module resume_keeps_approvals {
+  import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
+               PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
+               EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = false,
+               NOTE_OWN = true).*
+}
+// the kill note names an earlier command's calls too (inv6_noteOwnCalls)
+module note_names_others {
+  import ocb_agent(REQUIRE_PRIORITY = true, CONNECT_FALLBACK = false, VALUE_GUARD = true, SAVE_ON_SPEND = true,
+               PAID_COUNTED = true, GATE = true, ONE_PAYER = false, HOLD = true, HOLD_CAP = true, KILL_CANCELS = true,
+               EXPIRED_BEFORE_DROP = true, PAUSE = true, NOTE_SENT = true,
+               REFUSE_NEGATIVE = true, RECHECK_AT_SEND = true, SAVE_FLOOR = true,
+               SENT_ONLY = true, TURN_CHECK = true, FORGET_ON_RESUME = true,
+               NOTE_OWN = false).*
 }

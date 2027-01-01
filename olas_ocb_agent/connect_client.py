@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import stat
 import time
 import urllib.error
@@ -21,11 +22,24 @@ from . import __version__
 
 class ConnectError(RuntimeError):
     """A refusal or failure reported by the server (HTTP error or JSON-RPC/tool error). `code` is the JSON-RPC error
-    code, for a JSON-RPC error."""
+    code, for a JSON-RPC error; `unsent` when the call itself never left."""
 
-    def __init__(self, *args, code=None):
+    def __init__(self, *args, code=None, unsent: bool = False):
         super().__init__(*args)
-        self.code = code
+        self.code, self.unsent = code, unsent
+
+
+# the failures that prove an attempt never reached Connect: the connection was refused, or the host name didn't
+# resolve. urllib raises both (as a URLError's reason) before a byte of the request is written.
+NEVER_SENT = (ConnectionRefusedError, socket.gaierror)
+
+
+def never_sent(e: BaseException | None) -> bool:
+    """Whether a failed attempt never reached Connect (NEVER_SENT); after anything else, the call may have run."""
+    if e is None or isinstance(e, urllib.error.HTTPError):
+        return False
+    reason = e.reason if isinstance(e, urllib.error.URLError) else e
+    return isinstance(reason, NEVER_SENT)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -129,7 +143,7 @@ class ConnectClient:
 
     def _http(self, url: str, payload: dict | None, method: str = "POST") -> tuple[int, dict, str]:
         if refusal := expired(self.expires_at, self.clock()):
-            raise ConnectError(refusal)
+            raise ConnectError(refusal, unsent=True)
         data = json.dumps(payload).encode() if payload is not None else None
         req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
         try:
@@ -143,7 +157,7 @@ class ConnectClient:
                 detail = body
             raise ConnectError(f"HTTP {e.code}: {detail}") from None
         except OSError as e:  # refused, reset, timed out: the connect server isn't reachable
-            raise ConnectError(f"connect server unreachable: {e}") from None
+            raise ConnectError(f"connect server unreachable: {e}", unsent=never_sent(e)) from None
 
     @staticmethod
     def _parse_rpc_body(headers: dict, body: str) -> dict | None:
@@ -205,7 +219,13 @@ class ConnectClient:
     def call_tool_raw(self, name: str, arguments: dict, meta: dict | None = None) -> dict:
         """Return the MCP CallToolResult as-is (content, isError, structuredContent). meta goes in the request's
         `_meta`, outside the tool's arguments (the `pearl` CLI's reason for the broker)."""
-        self.initialize()
+        try:
+            self.initialize()
+        except ConnectError as e:
+            e.unsent = True
+            raise
+        except Exception as e:  # its answer was cut short, or isn't one
+            raise ConnectError(f"initialize: {type(e).__name__}: {e}", unsent=True) from e
         params = {"name": name, "arguments": arguments}
         if meta:
             params["_meta"] = meta
@@ -225,11 +245,15 @@ class ConnectClient:
         return json.loads(body) if body.strip() else {}
 
 
+def result_text(res: dict) -> str:
+    """A tool result's text, whatever data comes with it."""
+    return "\n".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+
+
 def decode_tool_result(res: dict):
     if "structuredContent" in res and res["structuredContent"] is not None:
         return res["structuredContent"]
-    texts = [c.get("text", "") for c in res.get("content", []) if c.get("type") == "text"]
-    text = "\n".join(texts)
+    text = result_text(res)
     try:
         return json.loads(text)
     except ValueError:

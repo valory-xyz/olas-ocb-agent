@@ -5,13 +5,12 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
-import json
 import math
 import os
 import sys
 import time
-import urllib.request
 import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
@@ -19,15 +18,18 @@ from pathlib import Path, PurePath
 from . import __version__
 from .agent import Agent, AgentConfig, Session, TimingLog, append_nofollow, count_turns
 from .broker import Broker
+from .call_view import MechTerms, clean_cut, is_address
 from .caps import SESSION_TOKEN_TTL_S, SessionCaps, session_tokens
-from .chains import CHAT_MECHS, STABLE_SYMBOLS, native_symbol, native_usd
+from .chains import CHAT_MECHS, NATIVE, OLAS_EVM_CHAINS, STABLE_SYMBOLS, native_symbol, native_usd
 from .connect_client import ConnectClient, ConnectError
 from .model import ConnectModel, LitellmModel, ModelError, import_litellm, probe_connect
 from .pearl_cli import PAYLOADS_ENV
-from .policy import CALL_DEADLINE_S, Policy, read_only_from
+from .policy import CALL_DEADLINE_S, Policy, arguments_from, read_only_from
 from .sandbox import BWRAP, wrapper_for
 from .sandbox import resolve as resolve_sandbox
+from .screen import SCREEN
 from .shell import PersistentShell
+from .token_names import READ_ERRORS, SYMBOL, TokenNames, Warnings, eth_call, read_decimals
 from .workspace import Workspace, build_system_prompt
 
 
@@ -38,6 +40,8 @@ def state_dir() -> Path:
 
 
 STATE_DIR = state_dir()
+TERMS_TIMEOUT_S = 10.0  # a mech's terms for a prompt: per request, and the first lookup also opens the MCP session
+PRICING_TIMEOUT_S = 20.0  # an RPC read that prices the model's spend
 
 
 def default_sessions_dir(root: Path) -> Path:
@@ -270,16 +274,22 @@ def build(
         if ws.connect:
             url, root = ws.upstream_mcp()
             setup = ConnectClient(url, root)
-            why = ""
+            asking = ConnectClient(url, root, timeout=TERMS_TIMEOUT_S)  # for a prompt, which waits for the answer
+            why, warn = "", Warnings()
             try:  # the chain that calls omitting `chain` act on, and the chains the default native cap covers
                 chains = setup.rest("GET", "/wallet").get("chains") or {}
                 policy.default_chain = next((c for c, e in chains.items() if e.get("actionable")), None)
             except Exception as e:  # noqa: BLE001 - best effort; without a default chain, value calls need `chain`
-                policy.default_chain = None
+                chains, policy.default_chain = {}, None
+                warn(
+                    "Connect's GET /wallet: its token table and unlisted tokens' decimals are missing this session",
+                    f"{type(e).__name__}: {e}",
+                )
                 why = f" (Connect's GET /wallet failed: {type(e).__name__}: {e})"  # for the errors that need it
             policy.caps = policy.caps.resolved(chains, policy.native_prices)
-            policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices)
-            policy.token_lookup = token_lookup(chains)  # the approval prompt's ERC-20 amounts
+            policy.mech_asset_lookup = mech_asset_lookup(setup, chains, policy.native_prices, warn)
+            policy.token_name, policy.mech_terms = TokenNames(chains, warn=warn), mech_terms(asking, warn, chains)
+            policy.lookup_failed = warn
             if model == "connect:chat":  # no address: the safe chain's chat mech
                 if policy.default_chain not in CHAT_MECHS:
                     raise ValueError(
@@ -288,7 +298,8 @@ def build(
                 model = f"connect:chat@{CHAT_MECHS[policy.default_chain]}"
             # a resumed model spend in another unit stops the start before the mint
             check_spend_unit(saved, spend_unit(kind))
-            policy.read_only = read_only_tools(setup)
+            if (tools := tool_list(setup)) is not None:
+                policy.read_only, policy.arguments = tools
             if kind == "connect":  # Connect's boot id, and a Connect without the chat endpoint stops the start here
                 try:
                     boot = probe_connect(setup.base_url, root)
@@ -301,7 +312,8 @@ def build(
             policy.token_capped = tokens is not None
             agent_token, model_token = tokens or (root, root)
             expires_at = tokens.expires_at if tokens else None  # past it, calls are refused here, not sent
-            setup.token, setup.expires_at = agent_token, expires_at  # the lookups above keep this client
+            for client in (setup, asking):  # the lookups above keep these clients
+                client.token, client.expires_at = agent_token, expires_at
             del root
     except BaseException:
         unlock_workspace(lock_fd)
@@ -335,7 +347,7 @@ def build(
         )
         # a connect: model bills in USD; a payment Connect doesn't bill is priced through the mech's payment asset
         m = make_model(model, upstream, model_budget, connect_pricer(policy), boot)
-        ledger = SpendLedger(policy, m)
+        ledger = SpendLedger(m)
         if path is not None:
             agent = Agent.resume(Session(path), m, shell, system, config, ledger=ledger)
         else:
@@ -362,8 +374,8 @@ def build(
                 file=sys.stderr,
             )
         raise
-    policy.on_record = agent._save_state  # a call the broker approved is saved at once
-    policy.on_decision = agent.log_approval  # and every decision on a call, in the session log
+    policy.on_decision = agent.log_approval  # every decision on a call, in the session log
+    agent.turn = policy.turn
     if launch_session_id is not None or log_dir is not None:
         agent.launch_session_id = launch_session_id
         if broker is not None:
@@ -398,7 +410,7 @@ def timing_log(log_dir: Path | None, session_id: str | None) -> TimingLog | None
         path.parent.mkdir(parents=True, exist_ok=True)
         append_nofollow(path, "")  # an ocb.log that is a symlink, or not a regular file with one link, is refused
     except OSError as e:
-        print(f"ocb-agent: warning: no timing log: {path} can't be written ({e})", file=sys.stderr)
+        SCREEN.warn(f"no timing log: {path} can't be written ({e})")
         return None
     return TimingLog(path, session_id)
 
@@ -436,30 +448,25 @@ def list_sessions(root: Path, sessions_dir: Path | None = None) -> list[dict]:
 
 
 class SpendLedger:
-    """What the session spent and approved outside the agent (the model budget, the approved calls), saved in the
-    session's JSONL so `--resume` continues them. The session caps are Connect's, on the session token: a new
-    process mints a new token, whose caps start over."""
+    """The model's spend, saved in the session's JSONL so `--resume` continues it."""
 
     MODEL = ("spent",)
 
     CARRIED = ("model_spent", "model_unit", "model_usd")  # kept through a model that counts no spend of its own
 
-    def __init__(self, policy: Policy, model):
-        self.policy, self.model = policy, model
+    def __init__(self, model):
+        self.model = model
         self.carried: dict = {}
 
     def snapshot(self) -> dict:
-        # the approved (request_id, arguments hash) pairs, so a retry after --resume isn't asked about again
-        out = {"approved": sorted(map(list, self.policy.approved.copy()))}  # copy: the broker thread may add one
         if not hasattr(self.model, "spent"):  # a litellm: model: an earlier model's spend, kept for a later resume
-            return out | self.carried
-        out.update({f"model_{k}": getattr(self.model, k) for k in self.MODEL})
+            return dict(self.carried)
+        out = {f"model_{k}": getattr(self.model, k) for k in self.MODEL}
         # its unit (Connect bills in USD), so --resume never reads a spend in another unit as USD
         out["model_unit"], out["model_usd"] = USD, self.model.spent
         return out
 
     def restore(self, state: dict) -> None:
-        self.policy.approved = {tuple(x) for x in state.get("approved") or []}
         if not hasattr(self.model, "spent"):
             self.carried = {k: state[k] for k in self.CARRIED if k in state}
         for k in self.MODEL:
@@ -488,22 +495,23 @@ def spend_unit(kind: str) -> str | None:
     return USD if kind == "connect" else None
 
 
-def read_only_tools(setup: ConnectClient, sleep=time.sleep) -> set:
-    """The tools Connect flags read-only (MCP readOnlyHint). Tried twice; if Connect's tool list still fails, none
-    is (fail closed: every call needs approval, or is refused without a user), and stderr says why."""
+def tool_list(setup: ConnectClient, sleep=time.sleep) -> tuple[set, dict[str, frozenset[str]]] | None:
+    """(the tools Connect flags read-only, each tool's arguments), from its live list. Tried twice; None if it still
+    fails: no tool then counts as read-only (fail closed: a read needs approval too, and is refused under `auto` or
+    `deny`), and stderr says why."""
     for attempt in range(2):
         try:
-            return read_only_from(setup.list_tools())
+            tools = setup.list_tools()
+            return read_only_from(tools), arguments_from(tools)
         except Exception as e:  # noqa: BLE001 - any failure: fail closed, and say so
             if attempt:
-                print(
-                    f"ocb-agent: warning: Connect's tool list failed ({type(e).__name__}: {e}), so no tool counts as "
-                    "read-only this session: every call needs approval (refused under --approval auto or deny)",
-                    file=sys.stderr,
+                SCREEN.warn(
+                    f"Connect's tool list failed ({type(e).__name__}: {clean_cut(e)}), so no tool counts as read-only "
+                    "this session: reads need approval too (refused under --approval auto or deny)"
                 )
             else:
                 sleep(1.0)
-    return set()
+    return None
 
 
 def check_spend_unit(state: dict, unit: str | None) -> None:
@@ -519,50 +527,95 @@ def check_spend_unit(state: dict, unit: str | None) -> None:
         )
 
 
-def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict):
-    """(chain, mech) -> (decimals, USD price) of the mech's payment asset, read through Connect and the chain.
+def _mech_name(mech: str) -> str:
+    return mech if is_address(mech) else "a mech"  # any other text isn't repeated in a warning
 
-    `payment_token` comes from Connect's `mech_tools`; a token's decimals and symbol are read on-chain via
-    the chain's RPC from Connect's /wallet. Stablecoins (by symbol) count at $1; anything else is unknown.
-    Results are cached per (chain, mech); failures return None, and the caller falls back to the default.
-    """
+
+def mech_terms(upstream: ConnectClient, warn: Callable = lambda what, why: None, connect_chains: Iterable[str] = ()):
+    """(chain, mech) -> its MechTerms from Connect's `mech_tools`, None when unreadable; only complete ones are kept."""
     cache: dict = {}
+    known = {*OLAS_EVM_CHAINS, *(c.lower() for c in connect_chains)}
 
-    tokens = token_lookup(chains)
-
-    def resolve(chain, mech):
+    def lookup(chain: str, mech: str) -> MechTerms | None:
+        key = (chain, mech.lower())
+        if key in cache:
+            return cache[key]
+        where = chain if chain in known else "an unknown chain"  # any other name is only the agent's text
+        what = f"the terms of {_mech_name(mech)} on {where}, from Connect"
         try:
             info = upstream.call_tool("mech_tools", {"chain": chain, "priority_mech": mech})
-        except ConnectError:
+        except (ConnectError, *READ_ERRORS) as e:
+            warn(what, e)
             return None
-        token = str(info.get("payment_token") or "")
-        if token == "native":
-            return 18, native_usd(chain, prices), native_symbol(chain)
-        t = tokens(chain, token) if token.startswith("0x") else None
-        return None if t is None else (t[0], t[2], t[1])
-
-    def lookup(chain: str | None, mech: str):
-        key = (chain, mech.lower())
-        if key not in cache:
-            cache[key] = resolve(chain, mech)
-        return cache[key]
+        if not isinstance(info, dict):
+            warn(what, "its answer isn't an object")
+            return None
+        token, default = info.get("payment_token"), info.get("default_max_payment")
+        complete = True
+        if not (token in (None, NATIVE) or is_address(token)):
+            warn(what, "its answer has no valid payment_token")
+            token, complete = None, False
+        if not (isinstance(default, int) and not isinstance(default, bool) and default >= 0):
+            warn(what, "its answer has no valid default_max_payment")
+            default, complete = None, False
+        terms = MechTerms(token, default)
+        if complete:
+            cache[key] = terms
+        return terms
 
     return lookup
 
 
-def token_lookup(chains: dict):
+def mech_asset_lookup(upstream: ConnectClient, chains: dict, prices: dict, warn: Callable = lambda what, why: None):
+    """(chain, mech) -> (decimals, USD price or None, symbol) of what it is paid in; None when it can't be read."""
+    cache: dict = {}
+
+    tokens, terms = token_lookup(chains, warn), mech_terms(upstream, warn, chains)
+
+    def resolve(chain, mech):
+        if (found := terms(chain, mech)) is None:
+            return None
+        token = found.payment_token
+        if token is None:
+            warn(f"what {_mech_name(mech)} on {chain} is paid in", "Connect names no valid token")
+            return None
+        price_of = f"the USD price of what a mech on {chain} is paid in"
+        if token == NATIVE:
+            if (usd := native_usd(chain, prices)) is None:
+                warn(price_of, f"it is the native coin: give its price with --native-usd {chain}=<price>")
+            return 18, usd, native_symbol(chain)
+        if (t := tokens(chain, token)) is None:
+            return None
+        decimals, symbol, usd = t
+        if usd is None:
+            warn(price_of, f"{token} isn't a stablecoin OCB knows")
+        return decimals, usd, symbol
+
+    def lookup(chain: str | None, mech: str):
+        key = (chain, mech.lower())
+        if key not in cache and (found := resolve(chain, mech)) is not None:
+            cache[key] = found
+        return cache.get(key)
+
+    return lookup
+
+
+def token_lookup(chains: dict, warn: Callable = lambda what, why: None):
     """(chain, token) -> (decimals, symbol, USD price or None) of an ERC-20, read on-chain through the chain's RPC
-    from Connect's /wallet; stablecoins (by symbol) count at $1. Cached once read; None when it can't be."""
+    from Connect's /wallet; stablecoins (by symbol) count at $1. Cached once read; until then None, and a warning."""
     cache: dict = {}
 
     def resolve(chain, token):
+        what = f"the decimals and symbol of {token}, a mech's payment token on {chain}"
         rpc = (chains.get(chain) or {}).get("rpc")
         if not rpc:
+            warn(what, "Connect names no RPC for that chain")
             return None
         try:
-            decimals = int(_eth_call(rpc, token, "0x313ce567"), 16)  # decimals()
-            symbol = _decode_symbol(_eth_call(rpc, token, "0x95d89b41"))  # symbol()
-        except (OSError, ValueError, KeyError, TypeError):  # TypeError: an RPC that answered {"result": null}
+            decimals = read_decimals(rpc, token, PRICING_TIMEOUT_S)
+            symbol = _decode_symbol(eth_call(rpc, token, SYMBOL, PRICING_TIMEOUT_S))
+        except READ_ERRORS as e:
+            warn(what, e)
             return None
         return decimals, symbol, (1.0 if symbol.upper() in STABLE_SYMBOLS else None)
 
@@ -573,14 +626,6 @@ def token_lookup(chains: dict):
         return cache.get(key)
 
     return lookup
-
-
-def _eth_call(rpc: str, to: str, data: str) -> str:
-    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": to, "data": data}, "latest"]})
-    headers = {"Content-Type": "application/json", "User-Agent": f"olas-ocb-agent/{__version__}"}
-    req = urllib.request.Request(rpc, data=body.encode(), headers=headers)
-    with urllib.request.urlopen(req, timeout=20) as r:  # nosec B310 - the chain RPC Connect reports
-        return json.loads(r.read())["result"]
 
 
 def _decode_symbol(hexdata: str) -> str:

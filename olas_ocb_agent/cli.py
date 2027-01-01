@@ -30,6 +30,7 @@ from pathlib import Path
 
 from . import __version__
 from .agent import UI, AgentConfig
+from .call_view import clean, is_address, printable
 from .caps import AUTO, DEFAULT_MECH_PER_SESSION, SESSION_TOKEN_TTL_S, SessionCaps
 from .chains import NATIVE_ERC20_FACES, fmt_usd, parse_prices
 from .connect_client import SHIM_ENV
@@ -40,19 +41,22 @@ from .policy import (
     CALL_DEADLINE_S,
     INPUT_CLOSED,
     NO_APPROVER,
+    Closed,
 )
 from .runtime import SessionNotFound, build, list_sessions, session_started
+from .screen import SCREEN
 from .workspace import CACHE_VARS, discover_connect_workspace
 
 DIM, BOLD, YEL, RED, RST = "\033[2m", "\033[1m", "\033[33m", "\033[31m", "\033[0m"
-_prompt_lock = threading.Lock()  # one approval prompt at a time; held while it reads stdin
-_cancel = threading.Event()  # set on Ctrl-C: the prompt up gives stdin back to the REPL
-CANCELLED = object()  # _read_line's answer when the prompt was cancelled
+CLOSED = object()  # _read_line's answer when the question was closed
 
 
 APPROVAL_TIMEOUT_S = CALL_DEADLINE_S  # an unanswered approval is refused after 10 minutes
 # --model's default, which Pearl's install (no model extra) must be able to start
 DEFAULT_MODEL = "connect:chat"
+WRAP_INDENT = 17  # must stay deeper than the column where the prompt's values start
+MIN_COLUMNS = 20
+DEFAULT_COLUMNS = 80
 
 
 def palette(on: bool) -> tuple[str, str, str, str, str]:
@@ -60,66 +64,120 @@ def palette(on: bool) -> tuple[str, str, str, str, str]:
     return (DIM, BOLD, YEL, RED, RST) if on else ("",) * 5
 
 
-def approver(summary: str, timeout: float = APPROVAL_TIMEOUT_S) -> bool | str:
-    """True (yes), False (the user said no), or a policy rule when nobody answered: no terminal (or end of input),
-    the timeout, or a Ctrl-C while the prompt was up."""
+def _columns() -> int | None:
+    """The width of the user's terminal, also when stdout is piped (`| tee log`); None without one."""
+    for stream in (sys.stdout, sys.stdin):
+        with contextlib.suppress(OSError, ValueError):
+            if columns := os.get_terminal_size(stream.fileno()).columns:
+                return columns
+    return DEFAULT_COLUMNS if sys.stdout.isatty() or sys.stdin.isatty() else None
+
+
+def _wrapped(text: str, columns: int | None) -> str:
+    """Text with its long lines wrapped and indented, so that no value can start a line that looks like a fact."""
+    if columns is None:
+        return text
+    width = max(columns, MIN_COLUMNS) - 1
+    indent = " " * min(WRAP_INDENT, width // 2)
+    out = []
+    for full in text.split("\n"):
+        line = full
+        while (fits := _fitting(line, width)) < len(line):
+            margin = len(line) - len(line.lstrip())
+            cut = max(fits, margin + 1)
+            space = line.rfind(" ", margin, fits + 1)
+            if space > margin:
+                word = indent + line[space:].lstrip().split(" ")[0]
+                cut = space if _fitting(word, width) == len(word) else cut
+            out.append(line[:cut])
+            line = indent + line[cut:].lstrip()
+        out.append(line)
+    return "\n".join(out)
+
+
+def _fitting(line: str, width: int) -> int:
+    """How many of a line's characters surely fit in width cells."""
+    for i, c in enumerate(line):
+        width -= 1 if c.isascii() else 2  # which ones are wide depends on the terminal's Unicode version
+        if width < 0:
+            return i
+    return len(line)
+
+
+@SCREEN.question()
+def approver(prompt: str, closed: Closed, timeout: float = APPROVAL_TIMEOUT_S) -> bool | str:
+    """True (yes), False (no), or the policy's rule when nobody answered."""
     _, bold, yel, _, rst = palette(sys.stdout.isatty())
-    with _prompt_lock:
-        # the REPL clears _cancel before each turn; a Ctrl-C since then (even while the summary was being built,
-        # before this prompt took the lock) cancels this prompt too
-        if _cancel.is_set():
-            print(f"\n{yel}[approval cancelled]{rst}")
-            return APPROVAL_CANCELLED
-        print(f"\n{yel}{bold}approve?{rst}{yel} {summary}{rst}")
-        if not sys.stdin.isatty():
-            print(f"{yel}[nobody can approve here (stdin is not a terminal): refused, not declined]{rst}")
-            return NO_APPROVER
-        answer = _read_line(f"{yel}  [y/N, refused if unanswered after {int(timeout // 60)} min] {rst}", timeout)
-        if answer is CANCELLED:
-            print(f"\n{yel}[approval cancelled]{rst}")
-            return APPROVAL_CANCELLED
-        if answer is None:
-            print(f"\n{yel}[no answer in time: refused, not declined]{rst}")
-            return APPROVAL_TIMEOUT
+    text = _wrapped(f"approve? {prompt}", _columns()).removeprefix("approve?")
+    print(f"{rst}\n{yel}{bold}approve?{rst}{yel}{text}{rst}")  # rst first: whatever a command's output left on
+    if not sys.stdin.isatty():
+        print(f"{yel}[nobody can approve here (stdin is not a terminal): refused, not declined]{rst}")
+        return NO_APPROVER
+    end = time.monotonic() + timeout
+    question = f"{yel}    [y/N, refused if unanswered after {int(timeout // 60)} min] {rst}"
+    while True:
+        answer = _read_line(question, end, closed)
+        if not isinstance(answer, str):
+            break
         if answer == "":  # end of input (Ctrl-D) at a terminal: no answer to this call (a later one can be asked)
             print(f"\n{yel}[end of input: refused, not declined]{rst}")
             return INPUT_CLOSED
-        return answer.strip().lower() in ("y", "yes")
+        word = answer.strip().lower()
+        if word in ("y", "yes"):
+            return True
+        if word in ("", "n", "no"):
+            return False
+        print(f"{yel}    [not an answer: type y or n]{rst}")
+    _drop_typed()
+    if answer is None:
+        print(f"\n{yel}[no answer in time: refused, not declined]{rst}")
+        return APPROVAL_TIMEOUT
+    rule = closed()
+    cancelled = rule == APPROVAL_CANCELLED
+    notice = "[approval cancelled]" if cancelled else "[approval closed: the turn ended, nothing was sent]"
+    print(f"\n{yel}{notice}{rst}")
+    return rule
 
 
-def cancel_prompt(wait: float = 2.0) -> None:
-    """After Ctrl-C: the approval prompt up (if any) stops reading stdin, and this returns once it has, so the
-    REPL's next input() is the only reader. The cancel stays set, so a prompt the stopped turn opens later (its
-    summary still being built) is cancelled too, until the REPL starts the next turn (new_turn)."""
-    _cancel.set()
-    if _prompt_lock.acquire(timeout=wait):
-        _prompt_lock.release()
+if os.name == "posix":
+
+    def _drop_typed() -> None:
+        """Throw away what was typed and not read yet, half a line included."""
+        import termios
+
+        with contextlib.suppress(termios.error):  # the terminal is gone: nothing left to drop
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+
+else:  # pragma: no cover - Windows only
+
+    def _drop_typed() -> None:
+        """Not done on Windows: what was typed ahead stays."""
 
 
-def new_turn() -> None:
-    """A new REPL turn: its approval prompts may read stdin again."""
-    _cancel.clear()
-
-
-def _read_line(prompt: str, timeout: float, tick: float = 0.1):
-    """One line from stdin within `timeout`; None when the time is up, CANCELLED after cancel_prompt(). POSIX polls
-    with select, so nothing is left reading stdin afterwards (a reader thread would swallow the user's next line).
-    Windows can't select on stdin, so it falls back to a reader thread, which a cancel or timeout leaves behind."""
-    sys.stdout.write(prompt)
+def _read_line(question: str, end: float, closed: Closed, tick: float = 0.1):
+    """One line typed after `question`, "" at end of input, None when the time is up, or CLOSED. Polled: a reader
+    thread, as on Windows, would swallow the user's next line."""
+    sys.stdout.write(question)
     sys.stdout.flush()
-    end = time.monotonic() + timeout
     if os.name != "posix":
-        return _read_line_thread(end, tick)
+        return _read_line_thread(end, closed, tick)
+    _drop_typed()
+    fd, line = sys.stdin.fileno(), b""
     while (left := end - time.monotonic()) > 0:
-        if _cancel.is_set():
-            return CANCELLED
-        ready, _, _ = select.select([sys.stdin], [], [], min(tick, left))
-        if ready and not _cancel.is_set():
-            return sys.stdin.readline()
+        if closed():
+            return CLOSED
+        ready, _, _ = select.select([fd], [], [], min(tick, left))
+        if ready and not closed():
+            typed = os.read(fd, 4096)
+            line += typed
+            if not typed:
+                return ""
+            if b"\n" in typed:
+                return line.decode(errors="replace")
     return None
 
 
-def _read_line_thread(end: float, tick: float):  # pragma: no cover - Windows only (no select on stdin there)
+def _read_line_thread(end: float, closed: Closed, tick: float):  # pragma: no cover - Windows only (no select there)
     answer: list = []
 
     def read():
@@ -131,20 +189,21 @@ def _read_line_thread(end: float, tick: float):  # pragma: no cover - Windows on
     t = threading.Thread(target=read, daemon=True)
     t.start()
     while not answer and (left := end - time.monotonic()) > 0:
-        if _cancel.is_set():
-            return CANCELLED
+        if closed():
+            return CLOSED
         t.join(min(tick, left))
     return answer[0] if answer else None
 
 
 def console_ui(color: bool = True) -> UI:
+    """The turn on the user's screen. The model's text and a command's output can't move the cursor or set colours."""
     dim, bold, yel, red, rst = palette(color)
 
     def obs(o):
-        lines = o["output"].splitlines()
+        lines = [printable(x) for x in o["output"].splitlines()]
         preview = "\n".join(lines[:12]) + (f"\n… {len(lines) - 12} more lines" if len(lines) > 12 else "")
         c = red if o["returncode"] else dim
-        print(f"{c}{preview}{rst}" if preview else f"{c}(rc={o['returncode']}){rst}")
+        SCREEN.write((f"{c}{preview}{rst}" if preview else f"{c}(rc={o['returncode']}){rst}") + "\n")
 
     # whether streamed text left the cursor mid-line: the next line then starts with a newline, and only then (no
     # stray blank line before a turn's first output)
@@ -152,26 +211,25 @@ def console_ui(color: bool = True) -> UI:
 
     def token(s):
         if s:
-            sys.stdout.write(f"{dim}{s}{rst}")
-            sys.stdout.flush()
+            SCREEN.write(f"{dim}{printable(s)}{rst}")
             mid_line[0] = not s.endswith("\n")
 
     def line(text):
-        print(("\n" if mid_line[0] else "") + text)
+        SCREEN.write(("\n" if mid_line[0] else "") + text + "\n")
         mid_line[0] = False
 
     return UI(
         on_token=token,
-        on_action=lambda c: line(f"{bold}$ {c.strip()}{rst}"),
+        on_action=lambda c: line(f"{bold}$ {printable(c.strip())}{rst}"),
         on_observation=obs,
-        on_info=lambda s: line(f"{yel}{s}{rst}"),
+        on_info=lambda s: line(f"{yel}{printable(s)}{rst}"),
     )
 
 
 def _note(text: str, color: str = YEL) -> None:
     """A status line the user should see (a deposit, a blocked call, a resume recap): on stderr, so in JSON mode
     nothing new reaches stdout, even from a turn's thread after its report."""
-    print(f"{color}{text}{RST}" if sys.stderr.isatty() else text, file=sys.stderr)
+    SCREEN.write((f"{color}{text}{RST}" if sys.stderr.isatty() else text) + "\n", sys.stderr)
 
 
 def count(n: int, noun: str) -> str:
@@ -233,7 +291,7 @@ def cost_report(rt) -> str:
     if rt.broker is not None:
         lines.append(caps_line(rt))
     blocked = [e for e in p.log if not e["allowed"]] + (rt.broker.connect_refusals if rt.broker else [])
-    lines.append(f"blocked calls: {len(blocked)}" + (f" (last: {blocked[-1]['rule']})" if blocked else ""))
+    lines.append(f"blocked calls: {len(blocked)}" + (f" (last: {clean(blocked[-1]['rule'])})" if blocked else ""))
     return "\n".join(lines)
 
 
@@ -314,7 +372,7 @@ def _token_cap(v: str) -> tuple[str, int | None]:
     """--max-token-per-*: <ERC-20 address>=<base units or inf>."""
     token, sep, amount = v.partition("=")
     token = token.strip()
-    if not sep or not re.fullmatch(r"0x[0-9a-fA-F]{40}", token):
+    if not sep or not is_address(token):
         raise argparse.ArgumentTypeError(f"expected <ERC-20 address>=<base units>, got {v!r}")
     for chain, face in NATIVE_ERC20_FACES.items():
         if token.lower() == face:  # Connect books it as the native coin: a cap on it is the "native" cap
@@ -541,11 +599,7 @@ def turn_report(
     detail: str | None = None,
     paid: bool = False,
 ) -> dict:
-    """What --output json prints after a -p turn. Counts, tokens and cost are session totals (restored across
-    --resume); `steps` is this turn's model calls. error: None, 'model' (a model budget or cap), 'provider',
-    'harness', 'timeout' (--turn-seconds) or 'terminated' (SIGTERM). may_have_paid: the turn may have paid or moved
-    funds beyond its answered model calls: it sent a value call (answered, or its outcome unknown), or its failed
-    model call may have been paid (false: neither)."""
+    """What --output json prints after a -p turn; the README says what each field means."""
     moved = rt.broker is not None and rt.broker.value_sends > rec.value_sends
     a = rt.agent
     last = a.messages[-1] if a.messages else {}
@@ -680,8 +734,8 @@ def main(argv=None) -> int:
         "--native-usd",
         action="append",
         metavar="CHAIN=PRICE",
-        help="USD price of a chain's native token (any EVM chain; repeatable), for the approval prompt's amounts and "
-        "the default native cap; overrides olas_ocb_agent/chains.py",
+        help="USD price of a chain's native token (any EVM chain; repeatable), for the approval prompt's native "
+        "amounts, a connect: model's budget and the default native cap; overrides olas_ocb_agent/chains.py",
     )
     ap.add_argument(
         "--model-budget",
@@ -858,12 +912,18 @@ def _turn(rt, a: argparse.Namespace, ui: UI) -> tuple[str, str | None, str | Non
         worker.join(a.turn_seconds)
     except Terminated:
         stopped.set()
+        rt.policy.end_turn()
         return "[terminated] the turn was stopped by SIGTERM", "terminated", "SIGTERM", True
+    except KeyboardInterrupt:  # it lands here, not in the worker's turn
+        stopped.set()
+        rt.policy.end_turn(APPROVAL_CANCELLED)
+        raise
     finally:
         if main:
             signal.signal(signal.SIGTERM, old)
     if worker.is_alive():
         stopped.set()
+        rt.policy.end_turn()
         timeout = f"--turn-seconds {a.turn_seconds:g}"
         return f"[timeout] the turn passed {a.turn_seconds:g} s", "timeout", timeout, True
     e = box.get("exc")
@@ -935,10 +995,10 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
             if not isinstance(e, (ValueError, RuntimeError, OSError)):
                 raise
             # a mistyped model, price, session or sandbox: one line, not a traceback
-            print(f"ocb-agent: error: {e}", file=sys.stderr)
+            print(f"ocb-agent: error: {printable(str(e))}", file=sys.stderr)
             return 2, None
         detail = error_detail(e)
-        print(f"[error] {detail}", file=sys.stderr)
+        print(f"[error] {printable(detail)}", file=sys.stderr)
         return 1, {"reply": f"[error] {detail}", "session_id": a.resume, "done": False, "error": "harness"} | {
             "error_detail": detail,
             "may_have_paid": False,  # the session never started: nothing was sent
@@ -954,7 +1014,7 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
             rec = None if text_mode else TurnRecorder(rt, resumed=bool(a.resume))
             before = rt.agent.n_calls
             reply, error, detail, paid = _turn(rt, a, ui)
-            print(f"\n{err_red}{reply}{err_rst}" if error else "", file=sys.stderr if error else sys.stdout)
+            print(f"\n{err_red}{printable(reply)}{err_rst}" if error else "", file=sys.stderr if error else sys.stdout)
             report = turn_report(rt, rec, reply, before, error, detail, paid) if rec else None
             return (0 if reply and not error else 1), report
         while True:
@@ -973,17 +1033,16 @@ def _run(a: argparse.Namespace, root: Path) -> tuple[int, dict | None]:
                 print(cost_report(rt))
                 continue
             try:
-                new_turn()
                 rt.agent.send(text, ui)
                 print()
             except ModelError as e:  # budget exhausted, a mech refusal: report, keep the session
-                print(f"\n{red}[model] {e}{rst}")
+                print(f"\n{red}[model] {printable(str(e))}{rst}")
             except KeyboardInterrupt:
                 rt.shell.interrupt()
-                cancel_prompt()  # an approval prompt up gives stdin back before the next input()
+                rt.policy.end_turn(APPROVAL_CANCELLED)  # on POSIX, nothing else reads the keyboard at the next input()
                 print(f"\n{yel}[interrupted]{rst}")
             except Exception as e:  # noqa: BLE001 - e.g. a provider's error: one line, and the session goes on
-                print(f"\n{red}[error] {error_detail(e)}{rst}")
+                print(f"\n{red}[error] {printable(error_detail(e))}{rst}")
     finally:
         rt.close()
     return 0, None
@@ -1001,7 +1060,7 @@ def _announce(rt, a: argparse.Namespace) -> None:
                 "ask: stdin is not a terminal, so nobody can approve: every value call will be refused "
                 "(run interactively, or use --approval auto with caps)"
             )
-        rt.broker.on_refusal = lambda tool, args, rule: _note(f"[blocked] {tool}: {rule}", RED)
+        rt.broker.on_refusal = lambda tool, args, rule: _note(f"[blocked] {clean(tool)}: {clean(rule)}", RED)
     if a.resume:
         _note(recap(rt), DIM)
 

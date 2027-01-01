@@ -14,7 +14,6 @@ import importlib.util
 import json
 import math
 import re
-import socket
 import sys
 import time
 import urllib.error
@@ -23,9 +22,9 @@ import uuid
 from collections.abc import Callable
 
 from . import __version__
+from .call_view import clean_cut
 from .caps import explain
-from .connect_client import NO_REDIRECTS, ConnectClient, expired
-from .policy import clean_reason
+from .connect_client import NO_REDIRECTS, ConnectClient, expired, never_sent
 
 
 class ModelError(RuntimeError):
@@ -186,19 +185,6 @@ PROVIDER_FAILURE = re.compile(
 MAYBE_PAID_4XX = (408, 409, 424)
 # the error types that prove nothing was paid: Connect's not-charged, and OpenAI's refusals before any work
 UNPAID_KINDS = (NOT_CHARGED, "invalid_request_error", "authentication_error", "permission_error", "rate_limit_error")
-# the failures that prove an attempt never reached Connect: the connection was refused, or the host name didn't
-# resolve. urllib raises both (as a URLError's reason) before a byte of the request is written.
-NEVER_SENT = (ConnectionRefusedError, socket.gaierror)
-
-
-def never_sent(e: BaseException | None) -> bool:
-    """Whether a failed attempt never reached Connect: a refused connection or an unresolved host name, before
-    anything was written. Anything else may have come after payment: a timeout, a reset, a connection dropped or an
-    answer cut short, an unreadable answer, and any HTTP error status (an answer of Connect's, read on its own)."""
-    if e is None or isinstance(e, urllib.error.HTTPError):
-        return False
-    reason = e.reason if isinstance(e, urllib.error.URLError) else e
-    return isinstance(reason, NEVER_SENT)
 
 
 class ConnectRefusal:
@@ -279,11 +265,11 @@ class ConnectRefusal:
         hint = CONNECT_HINTS.get(self.code)
         paid = AnswerUnusable if self.code == "mech-answer-unusable" else ModelError
         run = self.failed_run() if paid is AnswerUnusable else None
-        # the mech's text, classified whole, is shown and kept only cleaned: one line, no escapes, REASON_MAX chars
+        # classified on the whole text: the provider's failure may be named after the cut
         if run is not None and PROVIDER_FAILURE.search(run):  # not a cut-off reply: asking again would fail the same
-            paid, hint = ConnectUnavailable, f"the chat mech's model provider failed: {clean_reason(run)}"
+            paid, hint = ConnectUnavailable, f"the chat mech's model provider failed: {clean_cut(run)}"
         elif run is not None:
-            hint = f"{hint}; the mech reported: {clean_reason(run)}"
+            hint = f"{hint}; the mech reported: {clean_cut(run)}"
         if self.priced:
             return paid(
                 f"Connect's model call failed: {self.message} ({hint + '; ' if hint else ''}it was paid for: not "

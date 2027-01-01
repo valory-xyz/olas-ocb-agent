@@ -74,10 +74,16 @@ jobs:
           /tmp/bare/bin/ocb-agent --version
           /tmp/bare/bin/ocb-agent --help >/dev/null
           /tmp/bare/bin/pearl --help >/dev/null
+  released-connect:  # the approval prompt against the newest olas-connect on PyPI; nothing is sent
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+      - run: scripts/check_released_connect.sh
   all-checks-passed:  # the single required status check (Valory's repo policy)
     name: All checks passed
     if: always()
-    needs: [check, check-os, extras, bare]
+    needs: [check, check-os, extras, bare, released-connect]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any required job failed or was cancelled

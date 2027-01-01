@@ -96,7 +96,7 @@ and the observation says so.
 | Chat | a reply with no bash block ends the turn and goes to the user | Pearl is conversational, not one-shot |
 | Shell state | one persistent bash (cd, exports, venvs persist); stdin is `/dev/null`; each command and its end marker (a fresh random nonce) go to bash as one line, so the command can't read the nonce or end its own output early; a reported cwd that isn't a directory is ignored; on timeout, kill the process group and restart in the same cwd (or the starting one, if that is gone); once closed, the shell stays closed and a running turn ends | real work needs state between commands; a hung command must not hang the agent; a turn its caller gave up on must not act after the session closed |
 | Long sessions | one measure, the request's serialized bytes. A command's output is cut once, on arrival, to its head and tail, with the full output saved under `.ocb-agent/outputs/` and its path in the note. The fixed parts (system prompt, first task, latest summary, latest user message) are budgeted first and never cut: a system prompt that leaves too little room fails before any paid call, and a user message too big to fit is refused, not cut. Over budget, the oldest outputs (never the newest 2) become stubs that keep the returncode and up to 4 addresses or hashes, down to half the budget; only if that isn't enough does the model summarise the older messages (in at most 8,000 bytes), keeping a tail of half the free budget. The summary request is kept to the target; a model with a bounded reply (`connect:`: the chat mech's 4,096 tokens, reasoning included) keeps it to half the target (45,000 bytes), its `summary_input_share`, so it has room to answer. The oldest command outputs it covers become stubs first, then its messages are cut to their head and tail. A failed summary (an error, or a reply with no summary in it: empty, blank or `None`) leaves the masked history and isn't retried for 3 model calls; meanwhile older replies (never the newest 2) are cut to their head and tail. Observations are tagged when logged, never recognised by their text | sessions outlive a context window; masking is free and rare, a summary paid and rarer |
-| Resume | an append-only JSONL session (messages, masks, compactions, cwd, the model's spend, the approved request ids, the model calls and tokens counted) in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/` (default `~/.local/state`), outside the agent's directory and denied to the sandbox (read and write, every workspace's sessions); without a sandbox (only with an explicit `--sandbox none`) this protection doesn't hold; `--resume last` replays it. The session caps live on Connect's session token, which is never saved: a resumed process mints a new one, and its caps start over | a crash or restart must not reset the model budget or lose the work, and the agent must not edit its own ledger or history |
+| Resume | an append-only JSONL session (messages, masks, compactions, cwd, the model's spend, the model calls and tokens counted) in `$XDG_STATE_HOME/olas-ocb-agent/sessions/<sha256 of the workspace path>/` (default `~/.local/state`), outside the agent's directory and denied to the sandbox (read and write, every workspace's sessions); without a sandbox (only with an explicit `--sandbox none`) this protection doesn't hold; `--resume last` replays it. The session caps live on Connect's session token, which is never saved: a resumed process mints a new one, and its caps start over | a crash or restart must not reset the model budget or lose the work, and the agent must not edit its own ledger or history |
 | Streaming | `on_token`, `on_action` and `on_observation` callbacks | the CLI prints them; Pearl's UI would render them |
 | Launch records | optional `--session-id` (the launcher's id: a `launch` event and `launch_session_id` in the session file, and Connect's `session_id` on each `mech_request` the broker forwards; Connect's chat completions take none) and `--log-dir` (`ocb.log`: one line per model call and per command, in the shape of Connect's timing lines, a model call with its `Idempotency-Key`; the folder must be outside the agent's working directory; the file itself is opened with `O_NOFOLLOW` and `O_NONBLOCK` where the OS has them and written only when it is a regular file with one link, so it is never a planted symlink, FIFO or hard link, though links in the folder's path are followed). A log that can't be written is said once and dropped | a launch's timings join across Connect's log and the agent's, with no change to what the agent does |
 | Limits | steps per turn, cost per session, a model budget in USD. The turn's last allowed model call is told it is the last and asked to reply without a command (what it found, what is left); a command it sends anyway is shown, not run. No countdown before it | runaway loops and runaway spend; a turn that hits the limit still ends with an answer |
@@ -315,18 +315,52 @@ and the observation says so.
   `--sandbox none` runs without a sandbox. Only that explicit `--sandbox none` runs the shell unsandboxed, and then
   the broker's policy is the only guard.
 
-## The session policy (`policy.py`)
+## The session policy (`policy.py`, `call_view.py`, `token_names.py`)
 
 The policy sits in front of Connect's checks, never instead of them.
-- **Modes:** `ask` (the default: every value call shows a one-line summary of who is paid what, in the token's
-  units and USD, with the session's caps if any, and waits for y/N; caps off unless a --max-* flag with a bound is
-  given), `auto` (allowed; Connect holds it to the caps, on by default) and `deny` (no caps: nothing is sent).
+- **Modes:** `ask` (the default: every value call is shown, one fact per line, with the session's caps if any, and
+  waits for y/N; caps off unless a --max-* flag with a bound is given), `auto` (allowed; Connect holds it to the caps,
+  on by default) and `deny` (no caps: nothing is sent).
+- **One reader of a call** (`call_view.py`): the prompt, the log's summary and the test against the released Connect
+  all use the same `CallView`, read by Connect's rules:
+  - the arguments Connect acts on are those of its live tool list, plus the few it takes without listing them, and
+    for the script routes the ones the route takes. A tool call's other arguments are shown as ignored, a script's
+    as ones OCB doesn't know: the routes publish no list, and a newer Connect may take more. If a tool's list can't be
+    read, or doesn't say what it takes, every argument is shown, with a line saying so;
+  - amounts are read as Connect reads them on that surface; one it would refuse is shown as given, marked `not a valid
+    amount`;
+  - calldata with the selector of a `transfer`, `approve` or `transferFrom` is shown as that call, with missing bytes
+    read as zeros, as the EVM does. Missing or extra bytes and non-zero address padding get a warning line, and are
+    named in the log's summary too: many tokens accept them. Any other call is shown as one OCB can't read, with its
+    contract, value, selector and size. Calldata that isn't plain hex is shown as given;
+  - a mech request shows the most that can leave the safe: the price limit, and the larger of it and the mech's
+    `default_max_payment` for a deposit;
+  - the lines always come in the same order, however the agent wrote the call. An argument it left out has no line,
+    except what decides the payment: `value` is then shown as 0 (not for a token call), `max_payment` as Connect's
+    default, and `auto_deposit` as on;
+  - text from the agent, Connect, a list or a token is one line without control characters. In an argument, a
+    character that can't be seen is spelled out (`\u200b`), but tabs, line breaks and runs of spaces are one space. A
+    long value is cut, with its full length and never inside an address; a valid address, amount or digest always
+    fits. At a terminal, long lines are wrapped and indented, and an argument without a label of its own is shown
+    behind the word `argument`, so neither a value nor an argument's name can imitate a line.
+- **Refused before asking** (in `ask` only): `second-address` (an ignored argument holds an address other than those
+  the call acts on), `missing-chain` and `missing-mech`.
+- **Token names** (`token_names.py`) are looked up by address: Connect's `known_tokens` in `GET /wallet`, then
+  CoinGecko's list for the chain, loaded when a prompt first needs it, kept in memory only. A token's own decimals
+  are read beside it, and the prompt waits at most 5 seconds for both (a slower read goes on, and a later prompt uses
+  it). A name the token gives itself is never shown.
+  Only Connect's table says that a token is a USD stablecoin, so only its tokens get a dollar value. A lookup that
+  fails leaves its line out or says so, and warns on stderr, once per cause, without the agent's text or an RPC's URL.
+- **An answer belongs to its prompt and its turn** (in `ask` only). Each call carries the turn it arrived in, noted
+  before it waits for anything. When a turn ends, however it does, its open prompt closes and its later calls that
+  need asking are refused (`turn-ended`), an approved one not yet sent included; repeats don't need asking (see
+  *Retries*). On macOS and Linux, input typed before a question, and half a line left when it closes, is thrown away.
 - **Nobody answering is not a no:** with no terminal to ask, at end of input (Ctrl-D), after the timeout, or after a
   Ctrl-C at the prompt, the call is refused by its own rule (`no-approver`, `input-closed`, `approval-timeout`,
-  `approval-cancelled`), never as "the user declined". After Ctrl-C the prompt stops reading stdin before the REPL
-  reads its next line, and any prompt the stopped turn opens afterwards is cancelled at once, so on macOS and Linux
-  there is one reader. On native Windows stdin can't be polled: the prompt reads in a thread, which a cancel leaves
-  waiting, so it may take the user's next line.
+  `approval-cancelled`), never as "the user declined". The end of a turn waits until its prompt has stopped reading
+  stdin, before the REPL reads its next line, so on macOS and Linux there is one reader. On native Windows stdin
+  can't be polled: the prompt reads in a thread, which is left waiting when the prompt closes unanswered, so it may take
+  the user's next line.
 - **Every refusal is one line on screen** (`[blocked] <tool>: <rule>`), and `/cost` counts them.
 - **Caps are Connect's, per token, in base units** (`caps.py`; minted into the session token, so the broker counts
   nothing). They are:
@@ -351,7 +385,6 @@ The policy sits in front of Connect's checks, never instead of them.
   None of this applies with caps off. Connect refuses a value-capped token raw digests, so `--allow-sign-message`
   needs caps off. The value-call count of earlier releases is gone: the per-session caps bound the total. The USD
   flags of earlier releases take `inf` only (no cap, with a warning).
-  Approved `request_id`s are saved the moment they are approved, so `--resume` doesn't ask again.
 - **One deadline per broker call**: an `ask` approval is refused (`approval-timeout`) 10 minutes after its
   prompt is shown; a call queued behind another prompt isn't timed until its own prompt comes up. The time the
   broker holds a command's calls (an approval, an upstream send) is added to that command's deadline, up to a
@@ -361,23 +394,43 @@ The policy sits in front of Connect's checks, never instead of them.
   command's pending calls are refused, and the kill note lists the value calls it already sent (tool, request_id,
   tx hash), those whose answer was lost or was an error that could follow a run (a timeout, a reset, a 5xx, a
   JSON-RPC error other than a protocol one: they may have run; an HTTP 4xx or a JSON-RPC protocol error ran
-  nothing, except Connect's own answer that the transaction "may have been sent" or a mech deposit "may have
-  landed", an HTTP 400 or `isError` result listed as unknown with its hash) and the one being sent at the kill.
+  nothing, with the exceptions below) and the one being sent at the kill.
+  These answers of Connect's are an HTTP 400 or an `isError` result, yet the call is listed: a transaction that was
+  mined and reverted (as sent, with its hash); one that "may have been sent", or a mech deposit that "may have landed"
+  (as unknown, with its hash); a send Connect's RPC "could not take", which may have failed before the broadcast or in
+  it; a failure Connect has no words for; a mech request that was paid for, or may have been;
+  and one refused after a deposit for the mech, or the token approval for one, went out, or may have. With
+  `auto_deposit` false, that last one is listed only when the answer names a deposit or an approval.
   A call is listed only under the command it arrived under, not one started since (a backgrounded `pearl`).
+- **A call OCB can't decide on is refused** (`undecided-call`: reading it or asking about it
+  failed, with the place in OCB), logged and reported like any other refusal.
+- **Beside an open question OCB prints nothing else** (`screen.py`): the turn's output (the model's text, commands and
+  their output, blocked calls) and OCB's warnings are held back until the question closes. In that
+  output, and in the errors that end a start or a turn, a character that can't be printed is a space, tabs and line
+  breaks aside.
 - **Every decision is logged:** each policy decision on a call (read-only passes aside) is an `approval` event in
-  the session JSONL: tool, request_id, a short summary in base units, `allowed`, `by` (`user`, `auto`,
-  `approved-before` or the refusal's rule), `rule` and `wait_s`. Never tokens, nor the agent's note.
-- **Retries** with an already-approved `request_id` and identical arguments pass without a new prompt or spend,
-  matching Connect's idempotency; the same id with different arguments is a new call.
+  the session JSONL: tool, request_id, a short summary in base units, `prompt` (the text as the user saw it, null when
+  nobody was asked or asking failed), `allowed`, `by` (`user`, `auto`, `approved-before` or the refusal's rule), `rule` and `wait_s`. An
+  allowed call that isn't sent after all (its turn ended, its command was killed) gets a second event that says so.
+  An event that can't be written gives a warning on stderr; the decision stands.
+  Never access tokens. The agent's note is there only as part of the prompt.
+- **Retries** of a call Connect was sent, or may have been, with the same `request_id` and identical arguments pass
+  without a new prompt or spend, matching Connect's idempotency; the same id with different arguments is a new call.
+  An approval of a call that wasn't sent (no connection to Connect included), or that Connect refused, is forgotten: also
+  of a mech request that only left a deposit with the mech, or the token approval for one, and of a send Connect's RPC
+  "could not take", because a repeat of these can send or pay again.
+  The remembered approvals are kept in memory only, so `--resume` asks again.
 - **Refusals name their rule,** and the prompt tells the agent not to work around one (for example by switching
   from the Safe to the EOA).
 
 ## Chains (`chains.py`)
 
 Any EVM chain in principle, 9 EVM chains out of the box (Ethereum, Gnosis, Polygon, Arbitrum, Optimism, Base, Celo,
-Mode, Robinhood). The chain always comes from Connect, never from the agent. `chains.py` is data only (the native
-symbol, a rough USD price and the default mech payment asset per chain), used for the approval prompt's amounts and the default native cap; other chains need `--native-usd`. Mech payment assets are read from the mech
-itself. A Connect that publishes its own chain list would make the table a fallback.
+Mode, Robinhood). A value call's chain is the one it names: the prompt takes the native symbol, the price and the
+token list from it, and Connect refuses a chain it doesn't have. In `ask`, a mech request must name one. `chains.py` is data only (per
+chain: the native symbol, a rough USD price and CoinGecko's name for it), used for the approval prompt's native amounts and
+token names, a `connect:` model's budget and the default native cap; on other chains the native coin has a dollar figure only with `--native-usd`. Mech payment
+assets are read from the mech itself. A Connect that publishes its own chain list would make the table a fallback.
 
 ## Known gaps, and what closes them
 
@@ -400,10 +453,10 @@ itself. A Connect that publishes its own chain list would make the table a fallb
 | Runaway spend on model calls | n/a (subscription) | the model budget; the mech refuses above what remains |
 | The agent writes outside the workspace | allowed, subject to the harness's permission prompts | blocked by the sandbox |
 | The agent rewrites the workspace brief or skills for the next session | allowed | blocked by the sandbox (writes go to `<workspace>/ocb-agent/` only) |
-| The agent edits its session file to reset the model budget or plant a user approval for `--resume` | n/a | the session directory is outside the workspace and unreadable and unwritable in the sandbox |
+| The agent edits its session file to reset the model budget for `--resume` | n/a | the session directory is outside the workspace and unreadable and unwritable in the sandbox |
 
-## Size and dependencies
+## Dependencies
 
-About 5,000 lines (`wc -l $(find olas_ocb_agent -name '*.py')`). Standard library only, apart from the optional
+Standard library only, apart from the optional
 `litellm` extra (bring-your-own-key); the default `connect:` model's client is `urllib`. A Quint model of the
 policy, spend across crashes and the marketplace nonce is in [../quint/](../quint/README.md).

@@ -386,7 +386,7 @@ def test_spend_units_are_checked_on_resume():
 def test_a_session_an_older_mech_model_ran_is_not_resumed_in_usd(connect_ws, mock):
     sess = build(connect_ws, model=ScriptedModel(["hi"]), approval="auto", sandbox="none")
     sess.agent.model.spent = 7  # base units, as an older mech: model counted them
-    sess.agent.ledger.snapshot = lambda: {"approved": [], "model_spent": 7, "model_unit": "base units of xDAI"}
+    sess.agent.ledger.snapshot = lambda: {"model_spent": 7, "model_unit": "base units of xDAI"}
     sess.agent.send("x")
     sess.close()
     minted = len(mock.minted)
@@ -398,12 +398,11 @@ def test_a_session_an_older_mech_model_ran_is_not_resumed_in_usd(connect_ws, moc
 def test_a_litellm_session_in_between_keeps_the_model_spend(connect_ws, mock):
     from olas_ocb_agent.runtime import SpendLedger
 
-    policy = types.SimpleNamespace(approved=set(), default_chain="gnosis")
-    saved = {"approved": [], "model_spent": 7, "model_unit": "base units", "model_usd": 0.5}
-    middle = SpendLedger(policy, LitellmModel("openai/x"))
+    saved = {"model_spent": 7, "model_unit": "base units", "model_usd": 0.5}
+    middle = SpendLedger(LitellmModel("openai/x"))
     middle.restore(saved)
     assert middle.snapshot() == saved  # carried through, so a later connect: resume still counts it
-    later = SpendLedger(policy, ConnectModel("chat@gnosis", "http://c", "t"))
+    later = SpendLedger(ConnectModel("chat@gnosis", "http://c", "t"))
     later.restore(middle.snapshot())
     assert later.model.spent == 7
 
@@ -1692,7 +1691,7 @@ def test_the_mechs_text_is_shown_cleaned_and_classified_whole(head, kind):
     err = refusal.error()
     assert type(err) is (kind or model_mod.ConnectUnavailable)
     shown = str(err).split("reported: " if kind else "provider failed: ")[1].split(" (")[0].split("; it ")[0]
-    assert _clean(str(err)) and len(shown) <= 200 and "red [ocb-agent] fake line" in shown
+    assert _clean(str(err)) and len(shown) <= 203 and "[31m red [0m [ocb-agent] fake line" in shown
     assert len(str(err)) < 600
 
 

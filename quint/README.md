@@ -46,13 +46,17 @@ quint run quint/ocb_agent.qnt --main=save_after_command --invariant=inv1_caps --
 | `hold_no_payback` | **finding F10:** the hold only waits; the deadline fires as soon as it ends (earlier code) | `inv6_fullBudget` violated |
 | `note_misses_sent` | **finding F11:** the kill note names only a call being sent at the kill (earlier code) | `inv6_noTimeoutThenSent` violated |
 | `negative_counted` | **finding F3:** a negative `value` or `max_payment` is counted, lowering the counters | `inv1_caps` violated |
+| `remember_unsent` | an approval remembered as soon as it is given | `inv2_sentOnly` violated |
+| `resume_keeps_approvals` | approvals kept across a resume | `inv2_notResumed` violated |
+| `note_names_others` | the kill note names an earlier command's calls too | `inv6_noteOwnCalls` violated |
+| `no_turn_check` | calls not tied to their turn | `inv6_ownTurn` violated |
 
 ## What is modelled
 
 - **Policy** (`olas_ocb_agent/policy.py`): modes ask/auto/deny; caps on native USD, mech USD and value calls (the
   broker's caps of earlier releases: they are Connect's now, see above); `priority_mech`
   required; the mech's own asset prices `max_payment`; read-only tools from Connect's flags, never a value tool;
-  approved `(request id, args)` retries. Connect pays at most once per request id, and never above `max_payment`.
+  `(request id, args)` retries of calls Connect was sent, forgotten on resume. Connect pays at most once per request id, and never above `max_payment`.
   Real money leaving the safe is tracked apart from the counters.
 - **Spend persistence**: process counters, the last saved state (with the gate's pending floor), crash and resume.
 - **Models:** marketplace model calls against the model budget, with follow-ups that fail after payment; the
@@ -64,13 +68,16 @@ quint run quint/ocb_agent.qnt --main=save_after_command --invariant=inv1_caps --
   its send, the call deadline (4 ticks), the shell deadline (2 ticks). The clock pauses while the broker holds a call
   of the command: the held ticks are added back to the deadline (`Broker.held()`), up to the hard cap of the shell
   deadline plus the call deadline. Then the kill, whose note names the calls the command already sent; each
-  command starts with its own list (`Broker.command_started`).
-- **Turn:** the step limit and nudges.
+  command starts with its own list (`Broker.command_started`), and a call is named only under the command it came in.
+- **Turn:** the step limit and nudges; a turn stopped by the user or by time, the next one, and calls of background
+  commands that arrive or wait between them.
 
 **Abstractions:** cents, caps scaled down (native 10, mech 40, 4 value calls, model budget 12) so random runs reach
-them; two mechs (one native, one stablecoin at 10 cents per base unit); integer ticks.
+them; every call of the turn part needs asking (a repeat of a sent call, and `auto` mode, aren't tied to a turn);
+two mechs (one native, one stablecoin at 10 cents per base unit); integer ticks.
 
-**Not modelled:** the sandbox (tested in `tests/test_units.py`), ERC-20 amounts (not capped by the broker; an intent
+**Not modelled:** a call whose outcome is unknown (the broker remembers its approval like a sent one's; here each
+call is paid or refused), the sandbox (tested in `tests/test_units.py`), ERC-20 amounts (not capped by the broker; an intent
 check in Connect would close that), Connect's `auto_deposit` top-ups (not counted by the broker; caps on scoped
 Connect tokens would), stablecoin symbol spoofing, other processes on the same safe.
 
@@ -80,13 +87,17 @@ Connect tokens would), stablecoin symbol spoofing, other processes on the same s
 |---|---|---|
 | `inv1_caps` | counters and real spend within the caps, and counters never negative, for the whole session (across crashes) | yes |
 | `inv2_retry` | an approved `(id, args)` replayed changes no counter | yes |
+| `inv2_sentOnly` | an approval is remembered only for a call Connect was sent | yes |
+| `inv2_notResumed` | after a resume, only approvals given since then are remembered | yes |
 | `inv3_model` | real model spend ≤ the budget; deposits ≤ the allowance | yes |
 | `inv4_noCollision` | the facilitator is never paused | yes (with A1) |
 | `inv6_turn` | steps ≤ the limit, nudges ≤ 3 | yes |
 | `inv6_noLateSend` | no call is sent after its command was reported timed out | yes |
+| `inv6_ownTurn` | a call that needs asking is sent only in the turn it arrived in, while that turn runs | yes |
 | `inv6_cmdBounded` | a command runs at most the shell deadline plus the call deadline (+1 tick) | yes |
 | `inv6_hardCap` | the command's life never exceeds the hard cap (the shell deadline plus the call deadline), holds included | yes |
-| `inv6_noTimeoutThenSent` | the agent never sees a timeout for a call that is then sent: no send after the kill, and every send before it is in the kill note | yes |
+| `inv6_noTimeoutThenSent` | the agent never sees a timeout for a call that is then sent: no send after the kill, and every call that a command that timed out had sent is in the kill note | yes |
+| `inv6_noteOwnCalls` | the kill note of a command that timed out names only its own calls | yes |
 | `inv6_fullBudget` | a hold never shortens the command's own budget: below the hard cap, a kill comes only after the shell deadline's worth of the command's own work | yes |
 | `inv8_flows` | every money flow has one known source and one known destination | yes |
 
@@ -94,10 +105,9 @@ Connect tokens would), stablecoin symbol spoofing, other processes on the same s
 
 - **F1 (fixed): a crash mid-command lost the session's spend.** The broker counts spend during a command, but the
   session file got it only after the command (or the model reply). A crash in between restored older counters on
-  `--resume`, so the session could spend past its caps. **Fix:** the policy saves the moment
-  it counts (`Policy.on_record`), and a model call that fails after paying saves before the error goes up
-  (`Agent._query`). Tests: `test_broker_spend_is_saved_at_once_and_survives_a_crash`,
-  `test_a_failed_paid_model_call_is_saved`. Regression module: `save_after_command`.
+  `--resume`, so the session could spend past its caps. **Fix:** the policy saved the moment
+  it counted (it no longer counts: Connect does), and a model call that fails after paying saves before the error goes up
+  (`Agent._query`). Test: `test_a_failed_paid_model_call_is_saved`. Regression module: `save_after_command`.
 - **F2 (fixed): a killed command's call could still be sent.** The capped hold (F9's fix) lets the shell
   kill a command while a second broker call still waits for approval; a later "y" sent it.
   **Fix:** the shell tells the broker when it kills a command (`Broker.command_killed`), and calls not yet sent are

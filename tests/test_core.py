@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from mock_connect.server import LLM_MECH, PRED_MECH, SAFE
+from policy_calls import decide
 
 from olas_ocb_agent.agent import Agent, AgentConfig, Session
 from olas_ocb_agent.caps import SessionCaps
@@ -350,11 +351,12 @@ def test_broker_policy_ask_auto_caps_and_idempotency(connect_ws, mock):
         model=ScriptedModel([]),
         approval="ask",
         sandbox="none",
-        approver=lambda s: answers.pop(0) if answers else False,
+        approver=lambda s, closed: answers.pop(0) if answers else False,
         caps=SessionCaps(native_per_session=10**16, enabled=True),  # in 'ask', a cap flag turns caps on
     )
     try:
         cli = ConnectClient(rt.broker.url, rt.broker.token)
+        rt.policy.begin_turn()
         tx = {"to": "0x" + "ab" * 20, "value": 10**15, "request_id": "r1"}
         res = cli.call_tool_raw("safe_transaction", tx)
         assert res["isError"] and "declined" in res["content"][0]["text"]
@@ -680,11 +682,11 @@ def test_shell_deadline_and_clean_env(tmp_path, monkeypatch):
 
 def test_retry_with_same_id_but_different_args_needs_approval():
     answers = [True, False]
-    p = Policy(mode="ask", approver=lambda s: answers.pop(0), default_chain="gnosis")
+    p = Policy(mode="ask", approver=lambda s, closed: answers.pop(0), default_chain="gnosis")
     tx = {"target": "0x" + "ab" * 20, "value": 1, "request_id": "r", "chain": "gnosis"}
-    assert p.check("safe_transaction", tx).allowed
-    assert p.check("safe_transaction", dict(tx)).allowed  # true retry: no prompt
-    assert not p.check("safe_transaction", {**tx, "value": 10**17}).allowed  # same id, bigger value: asked, declined
+    assert decide(p, "safe_transaction", tx, sent=True).allowed
+    assert decide(p, "safe_transaction", dict(tx)).allowed  # true retry: no prompt
+    assert not decide(p, "safe_transaction", {**tx, "value": 10**17}).allowed  # same id, bigger value: asked, declined
 
 
 def test_mech_session_cap_binds_in_connect(connect_ws, mock):
@@ -939,13 +941,15 @@ def test_an_unanswered_approval_is_refused_by_its_own_rule_not_declined():
 
     tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1}
     for answer in (NO_APPROVER, APPROVAL_TIMEOUT, APPROVAL_CANCELLED):
-        p = Policy(mode="ask", approver=lambda s, a=answer: a)
-        d = p.check("safe_transaction", tx)
+        p = Policy(mode="ask", approver=lambda s, closed, a=answer: a)
+        d = decide(p, "safe_transaction", tx)
         assert not d.allowed and d.rule == UNANSWERED[answer] and f"rule '{answer}'" in d.rule
         assert p.approved == set()
     for answer in (False, "y", None):  # a no, or anything that isn't a yes
-        assert Policy(mode="ask", approver=lambda s, a=answer: a).check("safe_transaction", tx).rule == DECLINED
-    assert Policy(mode="ask").check("safe_transaction", tx).rule == UNANSWERED[NO_APPROVER]  # no approver at all
+        assert (
+            decide(Policy(mode="ask", approver=lambda s, closed, a=answer: a), "safe_transaction", tx).rule == DECLINED
+        )
+    assert decide(Policy(mode="ask"), "safe_transaction", tx).rule == UNANSWERED[NO_APPROVER]  # no approver at all
 
 
 # ---- one session per workspace, the shim, the shell's holds -------------------------------------------------------
@@ -953,12 +957,13 @@ def test_an_approval_longer_than_the_timeout_then_script_work_is_not_killed(conn
     """The agent never sees a timeout for a call that is then sent: the approval's wait doesn't count against the
     command, and the script's work after it still has its budget."""
 
-    def slow_yes(summary):
+    def slow_yes(summary, closed):
         time.sleep(4)
         return True
 
     rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=slow_yes, sandbox="none", timeout=3)
     try:
+        rt.policy.begin_turn()
         tx = f"pearl safe_transaction target=0x{'11' * 20} value=1 chain=gnosis"
         # a 4 s approval (over the 3 s timeout), then about 1.5 s of the command's own work: within its budget
         r = rt.shell.run(f"{tx} && sleep 1 && echo after")
@@ -1126,9 +1131,12 @@ def test_every_decision_on_a_call_is_an_approval_event_in_the_session(connect_ws
     from olas_ocb_agent.policy import NO_APPROVER
 
     answers = [True, False, NO_APPROVER, True]
-    rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=lambda s: answers.pop(0), sandbox="none")
+    rt = build(
+        connect_ws, model=ScriptedModel([]), approval="ask", approver=lambda s, closed: answers.pop(0), sandbox="none"
+    )
     try:
         cli = ConnectClient(rt.broker.url, rt.broker.token)
+        rt.policy.begin_turn()
         tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 1, "data": "0x"}
         cli.call_tool_raw("safe_transaction", {**tx, "request_id": "r1"}, {"reason": "pay the invoice"})
         cli.call_tool_raw("safe_transaction", {**tx, "request_id": "r1"})  # retry: no prompt
@@ -1147,19 +1155,23 @@ def test_every_decision_on_a_call_is_an_approval_event_in_the_session(connect_ws
         ]
         assert "0x" + "ab" * 20 in events[0]["summary"] and "gnosis" in events[0]["summary"]
         assert all(isinstance(e["wait_s"], float) and "t" in e for e in events)
+        # the prompt as shown, the agent's note included; None when nobody was asked
+        assert events[0]["prompt"].startswith("Send native coin from the agent's Safe\n    chain      gnosis\n")
+        assert "pay the invoice" in events[0]["prompt"] and "pay the invoice" not in events[0]["summary"]
+        assert [e["prompt"] is None for e in events] == [False, True, False, True, False]
         assert "declined" in events[2]["rule"] and "no-approver" in events[3]["rule"]
         text = rt.agent.session.path.read_text()
-        assert rt.broker.token not in text and mock.token not in text and "pay the invoice" not in text
+        assert rt.broker.token not in text and mock.token not in text
         rt.agent.session.replay()  # unknown to replay: skipped
     finally:
         rt.close()
     p = Policy(mode="deny")
     seen = []
     p.on_decision = seen.append
-    p.check("safe_transaction", {"chain": "gnosis", "data": "0xa9059cbb" + "zz" * 68})  # a summary that can't be built
-    assert seen[0]["summary"] == "safe_transaction" and seen[0]["by"] == "mode-deny"
+    decide(p, "safe_transaction", {"chain": "gnosis", "data": "0xa9059cbb" + "zz" * 68})
+    assert "calldata that isn't hex" in seen[0]["summary"] and seen[0]["by"] == "mode-deny"
     p.on_decision = lambda e: 1 / 0  # a broken logger never changes the decision
-    assert not p.check("safe_transaction", {}).allowed
+    assert not decide(p, "safe_transaction", {}).allowed
 
 
 def test_the_prompt_names_the_agent_safe_and_its_actionable_chains(connect_ws, mock):

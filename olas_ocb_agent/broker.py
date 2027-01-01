@@ -19,14 +19,44 @@ import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from . import __version__
+from .call_view import SENDS, Surface, may_deposit, read_argument
 from .caps import cap_rule, explain
-from .connect_client import ConnectClient, ConnectError, decode_tool_result
-from .policy import REST_READ_ROUTES, REST_VALUE_ROUTES, VALUE_TOOLS, Policy
+from .connect_client import ConnectClient, ConnectError, decode_tool_result, result_text
+from .policy import (
+    BY_READ_ONLY,
+    BY_USER,
+    REST_READ_ROUTES,
+    REST_VALUE_ROUTES,
+    TURN_ENDED,
+    UNANSWERED,
+    VALUE_TOOLS,
+    Decision,
+    Policy,
+)
 
+COMMAND_KILLED = "command-killed"
 KILLED = "broker: the command that made this call was stopped (timed out) before it was sent; not sent"
+
+
+class Ticket(NamedTuple):
+    """What a call arrived under."""
+
+    epoch: int  # the kill epoch
+    command: int  # the shell command
+    turn: int | None  # the turn; None between turns
+
+
+class Sent(NamedTuple):
+    """A value call that went out, or may have."""
+
+    tool: str
+    request_id: object
+    tx: str | None
+    settled: bool  # it succeeded, or was mined and reverted; else its outcome is listed as unknown
 
 
 def tx_hash_of(res) -> str | None:
@@ -47,6 +77,30 @@ REFUSED_RPC_CODES = {-32700, -32600, -32601, -32602, -32001}
 # Connect's words for a broadcast that may have landed (SendUnknown, and the mech deposit's MechDepositUnknown): an
 # error answer (HTTP 400 over REST, isError over MCP) whose outcome is unknown, not a refusal.
 SEND_UNKNOWN_WORDS = ("the transaction may have been sent", "was broadcast and may have landed")
+# and for a mech request that was paid, or may have been, though no answer came of it
+MECH_PAID_WORDS = (
+    "the mech failed the request and was paid for it",
+    "pending_request_ids: [",  # the mech's answer was lost
+    "cannot tell whether it was paid for",
+    "mech request failed: ",  # a failure after the request started, whose spend Connect doesn't know
+)
+# and for one refused after a deposit or its token approval went out: the request_id is freed, so a repeat can pay
+MECH_DEPOSIT_WORDS = (
+    "stays in the mech balance",
+    "Auto-deposit did not clear the 402",
+    "(only the token's approve was)",
+)
+# its refusals once it may have deposited, which don't say whether it did
+MECH_LATE_REFUSALS = (
+    "rule 'mech-",
+    "mech request not sent: ",
+    "could not read the marketplace nonce: ",
+    "the mech asked for a top-up (HTTP 402), which failed: ",
+    "s left; nothing was sent",
+)
+# and for a send its RPC failed on, before the broadcast or in it: this frees the request_id too
+SEND_FAILED_WORDS = ("the RPC could not take the transaction",)
+MINED_REVERT = re.compile(r"transaction (0x[0-9a-fA-F]{64}) reverted: ")
 TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
 
@@ -55,29 +109,52 @@ def send_unknown(text) -> bool:
     return isinstance(text, str) and any(w in text for w in SEND_UNKNOWN_WORDS)
 
 
+def unworded(tool: str, text: str) -> bool:
+    """Whether Connect's error answer is its fixed one, which doesn't say whether anything was sent or paid."""
+    return f"{tool} failed (the cause is in Connect's log)" in text
+
+
+def send_failed(tool: str, text: str) -> bool:
+    """Whether Connect's error answer says its RPC failed on a send, which doesn't say whether it was broadcast."""
+    return tool in SENDS and any(w in text for w in SEND_FAILED_WORDS)
+
+
+def reverted_tx(tool: str, text: str) -> str | None:
+    """The hash of a send that Connect says was mined and reverted: it went out, and its gas was paid."""
+    m = MINED_REVERT.search(text) if tool in SENDS else None
+    return m.group(1) if m else None
+
+
+def mech_paid(tool: str, text: str) -> bool:
+    """Whether Connect's error answer to a mech request says it was paid for, or may have been."""
+    return tool == "mech_request" and any(w in text for w in MECH_PAID_WORDS)
+
+
+def mech_deposited(tool: str, args: dict, text: str) -> bool:
+    """Whether Connect refused a mech request after a deposit, or its token approval, went out, or may have."""
+    if tool != "mech_request":
+        return False
+    return any(w in text for w in MECH_DEPOSIT_WORDS + (MECH_LATE_REFUSALS if may_deposit(args) else ()))
+
+
 def hash_in(text: str) -> str | None:
     """The first tx hash an error text names, if any."""
     m = TX_HASH.search(text)
     return m.group(0) if m else None
 
 
-def refused_by_connect(e: BaseException) -> bool:
-    """Whether a send that raised was refused (an HTTP 4xx, a JSON-RPC protocol error) or never left (the token
-    expired): nothing ran. Anything else (a timeout, a reset, a 5xx, a body that isn't JSON, any other JSON-RPC
-    error, an error saying the transaction may have been sent) may have run."""
-    if not isinstance(e, ConnectError) or send_unknown(str(e)):
+def ran_nothing(e: BaseException) -> bool:
+    """Whether a send that raised surely ran nothing: it never left, or Connect refused it."""
+    if not isinstance(e, ConnectError):
         return False
-    return e.code in REFUSED_RPC_CODES or str(e).startswith(("HTTP 4", "rule 'token-expired'"))
+    if e.unsent:
+        return True
+    return not send_unknown(str(e)) and (e.code in REFUSED_RPC_CODES or str(e).startswith("HTTP 4"))
 
 
 def has_intent(args) -> bool:
-    """Whether a call carries an intent, as Connect reads it: a JSON string is decoded first (one that isn't JSON
-    stays the string, which Connect then refuses as a bad intent), and only None (or no `intent`) is no intent."""
-    raw = args.get("intent") if isinstance(args, dict) else None
-    if isinstance(raw, str):
-        with contextlib.suppress(ValueError):
-            raw = json.loads(raw)
-    return raw is not None
+    """Whether a call carries an intent, as Connect reads it: only None (or no `intent`) is none."""
+    return isinstance(args, dict) and read_argument("safe_transaction", "intent", args.get("intent")) is not None
 
 
 def rpc_error(e: Exception) -> dict:
@@ -98,10 +175,8 @@ class Broker:
         self._lock = threading.Lock()  # one upstream MCP session; serialize calls on it
         self.epoch = 0  # bumped when the shell kills a command: its calls not yet sent are refused
         self._sending = None  # (tool, request_id, command) of the call being sent upstream, if any
-        self.value_sends = 0  # value calls sent (answered, or outcome unknown) since the start: a turn's are new ones
-        # the value calls sent upstream for the running command (tool, request_id, tx hash): named if it is killed,
-        # and whether Connect answered (False: the send raised, its outcome is unknown)
-        self._sent: list[tuple[str, object, object, bool]] = []
+        self.value_sends = 0  # value calls that sent, signed or paid something, or may have, since the start
+        self._sent: list[Sent] = []  # the running command's value calls, for the kill note
         self._command = 0  # bumped when the shell starts a command: a call is listed only under the one it came in
         self.in_flight = 0  # requests being handled (approvals, upstream calls, reads); see busy()
         self._held, self._busy_since = 0.0, 0.0  # seconds with a request in flight, summed; when this run began
@@ -150,39 +225,40 @@ class Broker:
                         self._send(400, {"detail": explain(str(e))})
 
             def do_POST(self):
+                ticket = broker.ticket()  # before anything the call can wait for, its own body included
                 with broker.counting():
                     try:
-                        self._post()
+                        self._post(ticket)
                     except Exception as e:  # noqa: BLE001 - a malformed body or a crash: a JSON-RPC error back
                         with contextlib.suppress(OSError):  # unless the client is gone
                             self._send(200, {"jsonrpc": "2.0", "id": None, "error": rpc_error(e)})
 
-            def _post(self):
+            def _post(self, ticket: Ticket):
                 if not self._authed():
                     return
                 path = urlsplit(self.path).path.rstrip("/")
                 body = self._body()
                 if path == "/mcp":
-                    return self._mcp(body)
+                    return self._mcp(body, ticket)
                 if path in REST_VALUE_ROUTES:
-                    tool, ticket = REST_VALUE_ROUTES[path], broker.ticket()
-                    d = broker.policy.check(tool, body)
+                    tool = REST_VALUE_ROUTES[path]
+                    d = broker.policy.check(tool, body, turn=ticket.turn, surface="rest")
                     if not d.allowed:
                         broker.refused(tool, body, d.rule)
                         return self._send(400, {"detail": d.rule})
                 else:  # reads are GET-only (/wallet); nothing else is forwarded
                     return self._send(404, {"detail": f"broker: route {path} not exposed"})
                 try:
-                    forwarded, res = broker._forward(
-                        ticket, tool, body, lambda: broker.upstream.rest("POST", path, body)
+                    unsent, res = broker._forward(
+                        ticket, d, tool, body, "rest", lambda: broker.upstream.rest("POST", path, body)
                     )
-                    if not forwarded:
-                        return self._send(400, {"detail": KILLED})
+                    if unsent:
+                        return self._send(400, {"detail": unsent})
                     self._send(200, res)
                 except ConnectError as e:
                     self._send(400, {"detail": broker.connect_refused(tool, body, str(e))})
 
-            def _mcp(self, msg: dict):
+            def _mcp(self, msg: dict, ticket: Ticket):
                 mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
                 sid = {"Mcp-Session-Id": "ocb-agent-broker"}
                 if mid is None:  # notification
@@ -210,24 +286,23 @@ class Broker:
                                 broker.on_list(tools)
                         return ok({"tools": tools})
                     if method == "tools/call":
-                        name, args = params.get("name", ""), params.get("arguments") or {}
-                        ticket = broker.ticket()
+                        name = params.get("name", "")
+                        args = broker.tagged(name, params.get("arguments") or {})  # as Connect gets it
                         meta = params.get("_meta")  # the agent's reason, for the approval prompt; never forwarded
                         reason = meta.get("reason") if isinstance(meta, dict) else None
-                        d = broker.policy.check(name, args, reason)
+                        d = broker.policy.check(name, args, reason, turn=ticket.turn, surface="mcp")
                         if not d.allowed:
                             broker.refused(name, args, d.rule)
                             return ok({"content": [{"type": "text", "text": d.rule}], "isError": True})
-                        sent = broker.tagged(name, args)
                         try:
-                            forwarded, res = broker._forward(
-                                ticket, name, args, lambda: broker.upstream.call_tool_raw(name, sent)
+                            unsent, res = broker._forward(
+                                ticket, d, name, args, "mcp", lambda: broker.upstream.call_tool_raw(name, args)
                             )
                         except ConnectError as e:
                             text = broker.connect_refused(name, args, str(e))
                             return ok({"content": [{"type": "text", "text": text}], "isError": True})
-                        if not forwarded:  # killed since it arrived: nothing was sent
-                            return ok({"content": [{"type": "text", "text": KILLED}], "isError": True})
+                        if unsent:  # killed, or its turn ended, since it was allowed
+                            return ok({"content": [{"type": "text", "text": unsent}], "isError": True})
                         if isinstance(res, dict) and res.get("isError"):
                             text = decode_tool_result(res)
                             told = broker.connect_refused(name, args, text) if isinstance(text, str) else text
@@ -252,7 +327,7 @@ class Broker:
     def tagged(self, name: str, args) -> object:
         """The arguments a tool call is forwarded with: a `mech_request` carries the launch's session id as Connect's
         `session_id` (which Connect puts on its timing lines), whatever the agent sent in it; anything else as it
-        came. The policy checks the call as the agent made it."""
+        came."""
         if name == "mech_request" and self.session_id and isinstance(args, dict):
             return {**args, "session_id": self.session_id}
         return args
@@ -293,49 +368,68 @@ class Broker:
                 if self.in_flight == 0:
                     self._held += time.monotonic() - self._busy_since
 
-    def ticket(self) -> tuple[int, int]:
-        """Taken when a call arrives: the kill epoch and the shell command it came under."""
+    def ticket(self) -> Ticket:
+        """Taken when a call arrives."""
+        turn = self.policy.current_turn()
         with self._count_lock:
-            return self.epoch, self._command
+            return Ticket(self.epoch, self._command, turn)
 
-    def _forward(self, ticket: tuple[int, int], name: str, args: dict, call) -> tuple[bool, object]:
-        """Send a value call upstream (MCP or REST): (True, call()) under the upstream lock, or (False, None) if the
-        command that made it was killed since it arrived. The kill is checked here, right before the send: the call
-        may have waited on an approval or a slow call ahead of it. While the call is being sent, a kill reports it
-        (command_killed); once sent, a value call Connect didn't refuse (or whose outcome is unknown) is kept for the
-        kill note of the command it arrived under."""
-        epoch, command = ticket
+    def _forward(
+        self, ticket: Ticket, d: Decision, name: str, args: dict, surface: Surface, call
+    ) -> tuple[str | None, object]:
+        """(None, Connect's answer), or (why the call wasn't sent, None)."""
+        rule, res = self._send_upstream(ticket, d, name, args, call)
+        if rule is None:
+            return None, res
+        why = KILLED if rule == COMMAND_KILLED else UNANSWERED[rule]
+        if d.by != BY_READ_ONLY:
+            self.policy.unsent(name, args, surface, why, rule)  # outside the upstream lock: it writes the session log
+            self.refused(name, args, why)
+        return why, None
+
+    def _send_upstream(self, ticket: Ticket, d: Decision, name: str, args: dict, call) -> tuple[str | None, object]:
+        """(None, Connect's answer), or (the rule that kept the call from being sent, None): the kill, and the turn of
+        a call the user approved, are checked under the upstream lock, right before the send."""
+        epoch, command, turn = ticket
         rid = args.get("request_id") if isinstance(args, dict) else None
         with self._lock:
+            if d.by == BY_USER and self.policy.closed(turn):
+                return TURN_ENDED, None
             with self._count_lock:
                 killed = self.epoch != epoch
                 if not killed:
                     self._sending = (name, rid, command)
             if killed:
-                return False, None
-            res, ok, lost, tx = None, False, False, None
+                return COMMAND_KILLED, None
+            res, settled, lost, freed, tx = None, False, False, False, None
             try:
                 res = call()
                 failed = isinstance(res, dict) and res.get("isError")
-                ok = name in VALUE_TOOLS and not failed
-                if ok:
-                    tx = tx_hash_of(res)
-                elif failed and name in VALUE_TOOLS and send_unknown(text := decode_tool_result(res)):
-                    lost, tx = True, hash_in(text)  # Connect's answer: the transaction may have been sent
+                if name in VALUE_TOOLS and not failed:
+                    settled, tx = True, tx_hash_of(res)
+                elif name in VALUE_TOOLS:  # Connect's own answer may say that it was sent, or paid
+                    text = result_text(res)
+                    unknown, reverted = send_unknown(text), reverted_tx(name, text)
+                    settled = reverted is not None
+                    tx = hash_in(text) if unknown else reverted
+                    lost = not settled and (unknown or unworded(name, text) or mech_paid(name, text))
+                    freed = mech_deposited(name, args, text) or send_failed(name, text)  # a repeat is a new send
             except BaseException as e:
-                lost = name in VALUE_TOOLS and not refused_by_connect(e)  # it may have run: its outcome is unknown
+                lost = name in VALUE_TOOLS and not ran_nothing(e)  # it may have run: its outcome is unknown
                 tx = hash_in(str(e)) if lost else None
+                freed = isinstance(e, ConnectError) and not e.unsent and send_failed(name, str(e))
                 raise
             finally:
+                if settled or lost:
+                    self.policy.sent(name, args)
                 self._after_send()  # a test's hook: between the answer and the bookkeeping below
                 with self._count_lock:  # one step: the call is never in neither place for a kill to miss
                     self._sending = None
-                    # sent (answered, or its outcome unknown): named in the kill note, even if the kill came while it
-                    # was sent; only in its own command's list, not in one started since it arrived
-                    self.value_sends += ok or lost
-                    if (ok or lost) and self._command == command:
-                        self._sent.append((name, rid, tx, ok))
-            return True, res
+                    went_out = settled or lost or freed  # recorded even if the kill came during the send
+                    self.value_sends += went_out
+                    if went_out and self._command == command:
+                        self._sent.append(Sent(name, rid, tx, settled))
+            return None, res
 
     def _after_send(self) -> None:
         """Nothing; tests replace it to land a kill between Connect's answer and the bookkeeping."""
@@ -357,23 +451,24 @@ class Broker:
 
         def listed(calls) -> str:
             return "; ".join(
-                name
-                + (f" (request_id {rid}" if rid is not None else " (no request_id")
-                + (f", tx {tx})" if tx else ")")
-                for name, rid, tx, _ in calls
+                c.tool
+                + (f" (request_id {c.request_id}" if c.request_id is not None else " (no request_id")
+                + (f", tx {c.tx})" if c.tx else ")")
+                for c in calls
             )
 
         notes = []
-        if answered := [c for c in sent if c[3]]:
+        if settled := [c for c in sent if c.settled]:
             notes.append(
                 "broker: the killed command had already sent these calls to Connect, which answered them: "
-                f"{listed(answered)}. Check their outcomes before doing any of them again"
+                f"{listed(settled)}. Check their outcomes before doing any of them again"
             )
-        if lost := [c for c in sent if not c[3]]:
+        if lost := [c for c in sent if not c.settled]:
             notes.append(
                 "broker: the killed command sent these calls to Connect, but their outcome is unknown (no answer, an "
-                "internal or server error, or Connect said the transaction may have been sent), so they may have "
-                f"run: {listed(lost)}. Check their outcomes before doing any of them again"
+                "internal, server or RPC error, or Connect said that the transaction, or a payment, deposit or token "
+                f"approval for the mech, went out or may have), so they may have moved funds: {listed(lost)}. Check "
+                "their outcomes before doing any of them again"
             )
         if sending is not None:
             name, rid, _ = sending

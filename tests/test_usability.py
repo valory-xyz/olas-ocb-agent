@@ -2,6 +2,7 @@
 declined, resume recaps and session listings, one-line errors, the kept tail of a cut reply, the brief protected in
 plain folders, and ~/.operate and the user's caches closed as a whole."""
 
+import http.client
 import json
 import os
 import platform
@@ -20,7 +21,7 @@ from olas_ocb_agent.caps import PROBE_TTL_S, auto_native_cap, session_tokens
 from olas_ocb_agent.chains import fmt_amount, fmt_usd, native_symbol, parse_prices
 from olas_ocb_agent.connect_client import ConnectClient
 from olas_ocb_agent.model import LitellmModel, ModelError, ScriptedModel
-from olas_ocb_agent.policy import Policy, SessionCaps, summarize
+from olas_ocb_agent.policy import SessionCaps
 from olas_ocb_agent.runtime import SessionNotFound, build, list_sessions, session_started, token_lookup
 from olas_ocb_agent.shell import PersistentShell
 from olas_ocb_agent.workspace import Workspace, build_system_prompt
@@ -118,13 +119,21 @@ def test_amounts_read_like_money():
 
 
 def test_the_agents_reason_is_one_bounded_line_without_terminal_escapes():
-    from olas_ocb_agent.policy import REASON_MAX, clean_reason
+    from olas_ocb_agent.call_view import TEXT_MAX, clean_cut
 
-    assert clean_reason(None) == "" and clean_reason("  ") == ""
-    assert clean_reason("pay\nthe\tmech\x07 \x1b[2J\x1b[31mnow\x1b[0m") == "pay the mech now"
-    assert clean_reason("a\x1b]0;title\x07b \x9b31mc ‮evil") == "ab c evil"  # OSC, C1 CSI, bidi override
-    long = clean_reason("x" * 500)
-    assert len(long) == REASON_MAX and long.endswith("...")
+    assert clean_cut(None) == "" and clean_cut("  ") == ""
+    assert clean_cut("pay\nthe\tmech\x07 \x1b[2J\x1b[31mnow\x1b[0m") == "pay the mech [2J [31mnow [0m"
+    assert clean_cut("a\x1b]0;title\x07b \x9b31mc ‮evil") == "a ]0;title b 31mc evil"  # OSC, C1 CSI, bidi override
+    for end in ("", "\x07", "\x1b\\"):
+        assert clean_cut("\x1b]rate limit exceeded" + end).startswith("]rate limit exceeded")
+        assert clean_cut("pay \x1b]" + "x" * 5000 + end) == "pay ]" + "x" * 195 + f"... ({5006 + len(end)} characters)"
+    assert clean_cut("pay \x1b[500 USDC") == "pay [500 USDC" and clean_cut("pay \x9b500 USDC") == "pay 500 USDC"
+    assert clean_cut("x" * TEXT_MAX) == "x" * TEXT_MAX
+    assert clean_cut("x" * 500) == "x" * TEXT_MAX + "... (500 characters)"
+    assert clean_cut("\x1b" + "x" * 500) == "x" * TEXT_MAX + "... (501 characters)"  # the length as it was given
+    address = "0x" + "a" * 40
+    assert clean_cut("x" * 170 + f" to {address}") == "x" * 170 + " to ... (216 characters)"
+    assert clean_cut("x" * 154 + f" to {address} now") == "x" * 154 + f" to {address}... (204 characters)"
 
 
 def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monkeypatch, capsys):
@@ -134,65 +143,30 @@ def test_the_approval_prompt_shows_the_reason_pearl_sends(connect_ws, mock, monk
 
     asked = []
     rt = build(
-        connect_ws, model=ScriptedModel([]), approval="ask", approver=lambda s: asked.append(s) or True, sandbox="none"
+        connect_ws,
+        model=ScriptedModel([]),
+        approval="ask",
+        approver=lambda s, closed: asked.append(s) or True,
+        sandbox="none",
     )
     sent = []
     real = rt.broker.upstream.call_tool_raw
     monkeypatch.setattr(rt.broker.upstream, "call_tool_raw", lambda *a, **k: sent.append((a, k)) or real(*a, **k))
     try:
         monkeypatch.chdir(rt.workspace.agent_dir)  # the agent's shim .mcp.json: through the broker
+        rt.policy.begin_turn()
         call = ["safe_transaction", "chain=gnosis", f"target={EOA}", "value=1"]
         assert pearl_cli.main([*call, "--reason", "top up\nthe EOA \x1b[31mfor gas"]) == 0
-        assert asked[-1].endswith('\n  agent\'s note (unverified): "top up the EOA for gas"')  # its own line, quoted
+        assert asked[-1].endswith('\n    agent\'s note (unverified): "top up the EOA [31mfor gas"')
         assert pearl_cli.main([*call[:-1], "value=2", "--reason=refill"]) == 0
-        assert asked[-1].endswith('\n  agent\'s note (unverified): "refill"') and asked[-1].count("\n") == 1
+        assert asked[-1].endswith('\n    agent\'s note (unverified): "refill"')
         assert pearl_cli.main([*call[:-1], "value=3"]) == 0  # no reason given: none shown
-        assert "agent's note" not in asked[-1] and "\n" not in asked[-1]
+        assert "agent's note" not in asked[-1]
         assert [k for _, k in sent] == [{}, {}, {}] and all("reason" not in json.dumps(a) for a, _ in sent)
     finally:
         rt.close()
     assert pearl_cli.pop_flag(["a=1", "--reason"], "--reason") == (["a=1", "--reason"], None)  # no text: refused later
     assert "--reason '<why>'" in build_system_prompt(Workspace.open(connect_ws), sandbox.SEATBELT, 120)  # the brief
-
-
-def test_the_approval_prompt_shows_tokens_usd_and_the_session_caps():
-    asked = []
-    caps = SessionCaps(native_per_session=10**17, tokens_per_session={USDC: 5_000_000}, mech_per_request=10**4)
-    p = Policy(
-        mode="ask",
-        caps=caps,
-        token_capped=True,
-        approver=lambda s: asked.append(s) or True,
-        default_chain="gnosis",
-        token_lookup=lambda chain, token: (6, "USDC", 1.0),
-        mech_asset_lookup=lambda chain, mech: (6, 1.0, "USDC"),
-    )
-    target = "0x" + "ab" * 20
-    assert p.check("safe_transaction", {"target": target, "value": 10**16}).allowed
-    assert "on gnosis: to 0x" in asked[-1] and "value 0.01 xDAI (about $0.01)" in asked[-1]
-    assert (
-        f"session caps (Connect enforces them): native 0.1 xDAI per session, {USDC} 5000000 base units per session, "
-        "other ERC-20s 0, mech 10000 base units per request, mech 1000000 base units per session" in asked[-1]
-    )
-    rcpt = "cd" * 20
-    tr = "0xa9059cbb" + rcpt.rjust(64, "0") + hex(3_500_000)[2:].rjust(64, "0")
-    assert p.check("safe_transaction", {"target": USDC, "data": tr}).allowed
-    assert f"recipient 0x{rcpt}, amount 3.5 USDC (about $3.50)" in asked[-1]
-    ap = "0x095ea7b3" + rcpt.rjust(64, "0") + "f" * 64
-    assert p.check("safe_transaction", {"target": USDC, "data": ap}).allowed
-    assert f"spender 0x{rcpt}, amount unlimited USDC" in asked[-1] and "selector 0x095ea7b3" in asked[-1]
-    mech = {"prompt": "q", "tool": "t", "max_payment": 10**4, "priority_mech": "0x1"}
-    assert p.check("mech_request", mech).allowed
-    assert "max_payment 0.01 USDC (about $0.01)" in asked[-1]
-
-    def broken(chain, token):
-        raise OSError("rpc down")
-
-    q = Policy(mode="ask", approver=lambda s: asked.append(s) or True, default_chain="gnosis", token_lookup=broken)
-    assert q.check("safe_transaction", {"target": USDC, "data": tr}).allowed
-    assert "amount 3500000 base units" in asked[-1] and asked[-1].endswith("; no session caps")
-    assert "value junk wei" in summarize("safe_transaction", {"value": "junk"}, native=("xDAI", 1.0))
-    assert "max_payment x" in summarize("mech_request", {"max_payment": "x"}, mech=(6, 1.0))
 
 
 def test_token_lookup_reads_decimals_and_symbol_through_the_chain_rpc(mock):
@@ -308,8 +282,7 @@ def test_no_ansi_colours_unless_stdout_is_a_terminal(tmp_path, monkeypatch, caps
 
 
 def test_the_approval_prompt_has_no_colours_in_a_pipe(capsys):
-    cli.new_turn()
-    assert cli.approver("pay 1 xDAI") == cli.NO_APPROVER  # stdin isn't a terminal under pytest
+    assert cli.approver("pay 1 xDAI", lambda: None) == cli.NO_APPROVER  # stdin isn't a terminal under pytest
     assert "\033" not in capsys.readouterr().out
 
 
@@ -424,8 +397,18 @@ def test_ask_mode_without_a_terminal_warns_at_start(connect_ws, mock, monkeypatc
 
 def test_windows_reads_with_a_thread(monkeypatch):
     monkeypatch.setattr(cli.os, "name", "nt")
-    monkeypatch.setattr(cli, "_read_line_thread", lambda end, tick: "y\n")
-    assert cli._read_line("> ", 1) == "y\n"
+    monkeypatch.setattr(cli, "_read_line_thread", lambda end, closed, tick: "y\n")
+    assert cli._read_line("> ", 1, lambda: None) == "y\n"
+
+
+def test_the_starts_errors_are_printed_clean(tmp_path, monkeypatch, capsys):
+    def fails(*a, **k):
+        raise ValueError("a file\x1b[2J can't be read")
+
+    monkeypatch.setattr(cli, "build", fails)
+    args = ["--dir", str(tmp_path), "-p", "hi", "--output"]
+    assert cli.main([*args, "text"]) == 2 and "a file [2J can't be read" in capsys.readouterr().err
+    assert cli.main([*args, "json"]) == 1 and "a file [2J can't be read" in capsys.readouterr().err
 
 
 def test_an_unexpected_error_in_the_repl_is_one_line(tmp_path, monkeypatch, capsys):
@@ -433,7 +416,7 @@ def test_an_unexpected_error_in_the_repl_is_one_line(tmp_path, monkeypatch, caps
 
     class Bad:
         def query(self, messages, on_token=None):
-            raise LookupError("model 'x' not found at the provider")
+            raise LookupError("model 'x' not found\x1b[2J at the provider")
 
     real = cli.build
     monkeypatch.setattr(cli, "build", lambda *a, **k: real(*a, **{**k, "model": Bad()}))
@@ -442,7 +425,9 @@ def test_an_unexpected_error_in_the_repl_is_one_line(tmp_path, monkeypatch, caps
         cli.main([*d, "-p", "hi"])
     replies = iter(["hi", "/exit"])
     monkeypatch.setattr("builtins.input", lambda *a: next(replies))
-    assert cli.main(d) == 0 and "[error] LookupError" in capsys.readouterr().out
+    assert cli.main(d) == 0
+    out = capsys.readouterr().out
+    assert "[error] LookupError" in out and "found [2J at" in out
 
 
 def test_cost_report_with_no_caps(tmp_path, connect_ws, mock):
@@ -491,6 +476,7 @@ def test_the_brief_states_the_safety_defaults(tmp_path, connect_ws):
     assert "no NFT position (a staked service, an LP position) may leave the safe" in prompt
     assert "a grant rule such as 'token-cap-per-session'" in prompt and "'undeclared-recipient'" in prompt
     assert "a rule starting 'token-'" not in prompt  # gate refusals don't
+    assert "Scripts take no reason. Name the `chain` and the `priority_mech` in every mech_request" in prompt
     plain = " ".join(build_system_prompt(Workspace.open(tmp_path), sandbox.SEATBELT, 120).split())
     assert "session caps" not in plain and "The OS sandbox fails closed" in plain  # no Connect: no caps to state
 
@@ -758,7 +744,7 @@ def test_unbounded_caps_mint_nothing_and_say_so(capsys, connect_ws, mock):
         rt.close()
 
 
-def test_caps_on_mint_a_scoped_token_and_drop_the_root_one(connect_ws, mock):
+def test_caps_on_mint_a_scoped_token_and_drop_the_root_one(connect_ws, mock, monkeypatch):
     """The broker, the setup reads and the model each call Connect with a token minted at start; none holds the
     root token. The grants are what the caps say, with an expiry."""
     import time
@@ -783,6 +769,10 @@ def test_caps_on_mint_a_scoped_token_and_drop_the_root_one(connect_ws, mock):
         tokens = {rt.broker.upstream.token, rt.agent.model.token}
         assert mock.token not in tokens and len(tokens) == 2 and all(t in mock.grants for t in tokens)
         assert rt.policy.token_capped and rt.policy.caps.native_per_session == native
+        asked_with = []  # the prompt's lookup gave up the root token too
+        monkeypatch.setattr(ConnectClient, "_rpc", lambda self, *a, **k: asked_with.append(self.token) or {})
+        rt.policy.mech_terms("gnosis", LLM_MECH)
+        assert set(asked_with) == {rt.broker.upstream.token}
     finally:
         rt.close()
 
@@ -1275,12 +1265,26 @@ def test_a_failed_token_lookup_is_tried_again(mock):
     assert look("gnosis", USDC) == (6, "USDC", 1.0)
 
 
-def test_a_null_rpc_result_is_an_unknown_token(monkeypatch):
-    """An RPC that answers {"result": null}: the token is unknown (None), not a TypeError up the pricer."""
-    from olas_ocb_agent import runtime
+@pytest.mark.parametrize("answer", [None, hex(78), http.client.BadStatusLine("x")])
+def test_unreadable_decimals_are_an_unknown_token(monkeypatch, answer):
+    """The token is unknown (None), with a warning, not an exception up the pricer."""
+    from olas_ocb_agent import runtime, token_names
 
-    monkeypatch.setattr(runtime, "_eth_call", lambda rpc, to, data: None)
-    assert token_lookup({"gnosis": {"rpc": "http://rpc"}})("gnosis", USDC) is None
+    said = []
+
+    def eth_call(rpc, to, data, timeout):
+        if data != token_names.DECIMALS:
+            return "0x" + b"USDC".hex().ljust(64, "0")
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    for module in (token_names, runtime):
+        monkeypatch.setattr(module, "eth_call", eth_call)
+    look = token_lookup({"gnosis": {"rpc": "http://rpc"}}, lambda what, why: said.append(why))
+    assert look("gnosis", USDC) is None and isinstance(said[0], token_names.READ_ERRORS)
+    answer = hex(77)
+    assert look("gnosis", USDC) == (77, "USDC", 1.0) and len(said) == 1
 
 
 def test_a_compaction_keeps_the_dropped_tail_on_the_record_only(tmp_path):

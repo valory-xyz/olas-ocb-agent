@@ -16,7 +16,6 @@ import json
 import os
 import re
 import stat
-import sys
 import threading
 import time
 import uuid
@@ -27,6 +26,7 @@ from itertools import accumulate
 from pathlib import Path
 
 from .model import AnswerUnusable, ContextTooLarge
+from .screen import SCREEN
 from .shell import ELIDED, MAX_OUTPUT
 from .workspace import safe_dir, write_file
 
@@ -403,7 +403,7 @@ class TimingLog:
             except OSError as e:
                 if not self._warned:
                     self._warned = True
-                    print(f"ocb-agent: warning: timing log lines dropped: {self.path} ({e})", file=sys.stderr)
+                    SCREEN.warn(f"timing log lines dropped: {self.path} ({e})")
 
 
 @dataclass
@@ -439,6 +439,7 @@ class Agent:
     last_request: str = ""  # the latest of them (first 500 characters), for the recap on --resume
     launch_session_id: str | None = None
     timing_log: TimingLog | None = None
+    turn: Callable = contextlib.nullcontext  # a context manager held around each turn (the policy's, by the runtime)
     # monotonic start of the current turn (of the agent, before its first turn): events log `t` from it
     t0: float = field(default=0.0, init=False, repr=False)
     _summary_after: int = field(default=0, init=False, repr=False)  # after a failed summary: no other before this call
@@ -594,7 +595,10 @@ class Agent:
 
     def send(self, user_text: str, ui: UI | None = None) -> str:
         """One user turn: loop until the model replies without an action. Returns that reply."""
-        ui = ui or UI()
+        with self.turn():
+            return self._send(user_text, ui or UI())
+
+    def _send(self, user_text: str, ui: UI) -> str:
         self.t0 = time.monotonic()  # the turn's events log `t` from here
         self._asked_again = False
         self._check_room({"role": "user", "content": user_text})

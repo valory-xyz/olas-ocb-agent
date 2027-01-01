@@ -1,15 +1,20 @@
 """connect_client, broker, runtime and workspace edges, against the mock Connect server."""
 
+import hashlib
 import json
 import os
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from policy_calls import decide
 
+from olas_ocb_agent.call_view import TEXT_MAX
 from olas_ocb_agent.connect_client import ConnectClient, ConnectError, decode_tool_result, find_mcp_config
 from olas_ocb_agent.model import ScriptedModel
-from olas_ocb_agent.runtime import build, make_model
+from olas_ocb_agent.runtime import build, make_model, timing_log, tool_list
+from olas_ocb_agent.screen import SCREEN
 from olas_ocb_agent.workspace import discover_connect_workspace
 
 # ---- connect_client --------------------------------------------------------------
@@ -241,22 +246,26 @@ def test_a_cap_refusal_in_a_tool_result_is_explained_and_reported():
         b.stop()
 
 
-def test_an_approved_retry_after_a_resume_is_not_asked_again(connect_ws, mock):
+def test_resume_forgets_approvals(connect_ws, mock):
+    """An approved call repeated in a resumed session asks again, also when an older version saved its approval."""
     asked = []
 
-    def yes(summary):
+    def yes(summary, closed):
         asked.append(summary)
         return True
 
     rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=yes, sandbox="none")
     tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 10**15, "request_id": "r1"}
-    assert rt.policy.check("safe_transaction", tx).allowed and len(asked) == 1
+    assert decide(rt.policy, "safe_transaction", tx, sent=True).allowed
+    assert decide(rt.policy, "safe_transaction", tx).allowed and len(asked) == 1  # a repeat in the same session
+    old = hashlib.sha256(json.dumps(["safe_transaction", tx], sort_keys=True).encode()).hexdigest()
+    rt.agent.session.append({"type": "state", "state": {"approved": [["r1", old]]}})  # as older versions saved it
     sid = rt.agent.session.id
-    rt.close()  # a crash right after the approval
+    rt.close()
     rt = build(connect_ws, model=ScriptedModel([]), approval="ask", approver=yes, sandbox="none", resume=sid)
-    assert rt.policy.check("safe_transaction", tx).allowed and len(asked) == 1  # the same call retried: not asked
-    assert rt.policy.check("safe_transaction", {**tx, "value": 2 * 10**15}).allowed  # same id, new arguments
-    assert len(asked) == 2
+    assert decide(rt.policy, "safe_transaction", tx).allowed and len(asked) == 2
+    rt.agent._save_state()
+    assert "approved" not in rt.agent.session.events()[-1]["state"]
     rt.close()
 
 
@@ -300,7 +309,7 @@ def test_make_model_errors_and_kinds(mock):
             make_model(spec, up)  # removed: one line that names its replacement
 
 
-def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
+def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch, capsys):
     from mock_connect.server import LLM_MECH
 
     rt = build(connect_ws, model=f"connect:chat@{LLM_MECH}", approval="auto", sandbox="none", model_budget=0.05)
@@ -311,7 +320,6 @@ def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
         build(connect_ws, model="mech:other", approval="auto", sandbox="none")
     assert len(mock.minted) == minted
     sess = build(connect_ws, model=ScriptedModel(["hi"]), approval="auto", sandbox="none")
-    sess.policy.approved.add(("r1", "h"))  # a call the broker approved during the session
     sess.agent.model.spent = 7  # a model with its own budget
     sess.agent.send("x")
     sid = sess.agent.session.id
@@ -320,7 +328,7 @@ def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
     m.spent = 0
     rt = build(connect_ws, model=m, approval="auto", sandbox="none", resume="last")
     assert rt.agent.session.id == sid
-    assert (rt.policy.approved, m.spent) == ({("r1", "h")}, 7)  # approvals and the model budget continue
+    assert m.spent == 7  # the model budget continues
     rt.close()
     with pytest.raises(FileNotFoundError):
         build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", resume="nope")
@@ -336,6 +344,15 @@ def test_build_budget_resume_and_wallet_failure(connect_ws, mock, monkeypatch):
     assert rt.policy.default_chain is None
     # no chains known: the default native cap is $0.10 at the table's priciest native coin (ETH at $3000)
     assert rt.policy.caps.native_per_session == int(0.10 / 3000 * 10**18) and rt.policy.token_capped
+    rt.close()
+    err = capsys.readouterr().err
+    assert "couldn't read Connect's GET /wallet" in err and "(OSError: down)" in err
+    odd = lambda self, method, path, payload=None: (  # noqa: E731 - one expression
+        {"chains": ["gnosis"]} if path == "/wallet" else real(self, method, path, payload)
+    )
+    monkeypatch.setattr(ConnectClient, "rest", odd)  # chains that aren't an object
+    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
+    assert rt.policy.default_chain is None and "couldn't read Connect's GET /wallet" in capsys.readouterr().err
     rt.close()
 
 
@@ -370,20 +387,22 @@ def test_runtime_reads_read_only_flags_from_connect(connect_ws, mock, monkeypatc
     rt.close()
     assert "warning" not in capsys.readouterr().err
     mock_tools = ConnectClient(mock.url, mock.token).list_tools()
-    real = runtime.read_only_tools
-    monkeypatch.setattr(runtime, "read_only_tools", lambda setup: real(setup, sleep=lambda s: None))  # no 1 s wait
+    real = runtime.tool_list
+    monkeypatch.setattr(runtime, "tool_list", lambda setup: real(setup, sleep=lambda s: None))  # no 1 s wait
     calls = []
 
     def down(self):
         calls.append(1)
-        raise ConnectError("down")
+        raise ConnectError("down\x1b[2J")
 
     monkeypatch.setattr(ConnectClient, "list_tools", down)
     rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
-    assert rt.policy.read_only == set()  # no list, no flags: every call goes through the policy
+    assert (
+        rt.policy.read_only == set() and rt.policy.arguments is None
+    )  # no list, no flags: every call goes through the policy
     rt.close()
     err = capsys.readouterr().err
-    assert len(calls) == 2 and "warning: Connect's tool list failed (ConnectError: down)" in err  # tried twice, said
+    assert len(calls) == 2 and "warning: Connect's tool list failed (ConnectError: down [2J)" in err
     flaky = iter([ConnectError("once")])
 
     def once(self):
@@ -393,20 +412,11 @@ def test_runtime_reads_read_only_flags_from_connect(connect_ws, mock, monkeypatc
 
     monkeypatch.setattr(ConnectClient, "list_tools", once)
     waits = []
-    assert real(ConnectClient(mock.url, mock.token), waits.append) == READ_ONLY
+    client = ConnectClient(mock.url, mock.token)
+    assert real(client, waits.append) == (READ_ONLY, runtime.arguments_from(mock_tools))
     assert waits == [1.0] and "warning" not in capsys.readouterr().err  # the retry read it: nothing to say
-
-
-def test_a_broker_approval_is_saved_at_once_and_survives_a_crash(connect_ws, mock):
-    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none")
-    tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 10**15, "request_id": "r9"}
-    assert rt.policy.check("safe_transaction", tx).allowed  # mid-command, before any state event
-    assert rt.policy.check("safe_transaction", {**tx, "request_id": None}).allowed  # no id: nothing to save
-    sid = rt.agent.session.id
-    rt.close()  # the process "crashes" here: no command end, no model reply
-    rt = build(connect_ws, model=ScriptedModel([]), approval="auto", sandbox="none", resume=sid)
-    assert [rid for rid, _ in rt.policy.approved] == ["r9"]
-    rt.close()
+    monkeypatch.setattr(ConnectClient, "list_tools", lambda self: [{"title": "no name"}])
+    assert real(client, waits.append) is None and "Connect's tool list failed (KeyError" in capsys.readouterr().err
 
 
 def test_a_failed_paid_model_call_is_saved(connect_ws, mock):
@@ -437,11 +447,12 @@ def test_calls_of_a_killed_command_are_not_sent(connect_ws, mock):
     rt = build(connect_ws, model=ScriptedModel([]), approval="ask", sandbox="none")
     try:
 
-        def approve_after_kill(summary):
+        def approve_after_kill(summary, closed):
             rt.shell._kill()  # the shell times the command out while the user is deciding
             return True
 
         rt.policy.approver = approve_after_kill
+        rt.policy.begin_turn()
         base, tok = rt.broker.url.removesuffix("/mcp/"), rt.broker.token
         tx = {"chain": "gnosis", "target": "0x" + "ab" * 20, "value": 10**15}
         body = {
@@ -594,7 +605,7 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
     counts as a hold."""
     import time
 
-    from olas_ocb_agent.broker import Broker, refused_by_connect
+    from olas_ocb_agent.broker import Broker, ran_nothing
     from olas_ocb_agent.policy import Policy
 
     class Upstream:
@@ -652,8 +663,8 @@ def test_the_kill_note_names_sends_whose_answer_was_lost_and_only_under_their_ow
         assert _idle(b) and b.held() - held > 0.04
     finally:
         b.stop()
-    assert refused_by_connect(ConnectError("rule 'token-expired': the session token expired"))
-    assert not refused_by_connect(ConnectError("HTTP 502: bad gateway")) and not refused_by_connect(OSError())
+    assert ran_nothing(ConnectError("rule 'token-expired': the session token expired", unsent=True))
+    assert not ran_nothing(ConnectError("HTTP 502: bad gateway")) and not ran_nothing(OSError())
 
 
 SENT_AS = "0x" + "5" * 64
@@ -671,7 +682,7 @@ SEND_UNKNOWN_TEXTS = {
 def test_the_kill_note_names_a_send_connect_says_may_have_landed(route, words):
     """Connect's error answer that a broadcast may have landed (HTTP 400 over REST, isError over MCP) is no refusal:
     the call is listed with the unknown outcomes, with the hash Connect names. Other error answers ran nothing."""
-    from olas_ocb_agent.broker import Broker, refused_by_connect
+    from olas_ocb_agent.broker import Broker, ran_nothing
     from olas_ocb_agent.policy import Policy
 
     text = SEND_UNKNOWN_TEXTS[words]
@@ -702,7 +713,8 @@ def test_the_kill_note_names_a_send_connect_says_may_have_landed(route, words):
         assert "REFUSED" not in note
     finally:
         b.stop()
-    assert not refused_by_connect(ConnectError(f"HTTP 400: {text}"))
+    assert not ran_nothing(ConnectError(f"HTTP 400: {text}"))
+    assert ran_nothing(ConnectError(f"initialize: {text}", unsent=True))  # it never left, whatever the text says
 
 
 def test_the_timeout_observation_carries_the_brokers_note(tmp_path):
@@ -1003,3 +1015,17 @@ def test_broker_reports_tool_listings(connect_ws, mock):
         assert _req(rt.broker.url, rt.broker.token, "POST", body)[1]["result"]["tools"]
     finally:
         rt.close()
+
+
+def test_the_starts_warnings_wait_for_an_open_question(tmp_path, capsys):
+    def down():
+        raise ConnectError("down" * TEXT_MAX)
+
+    (tmp_path / "file").write_text("")
+    with SCREEN.question():
+        tool_list(SimpleNamespace(list_tools=down), sleep=lambda s: None)
+        assert timing_log(tmp_path / "file" / "logs", "s") is None
+        assert capsys.readouterr().err == ""
+    err = capsys.readouterr().err
+    assert "Connect's tool list failed" in err and "no timing log" in err
+    assert "down" * TEXT_MAX not in err and f"({4 * TEXT_MAX} characters)" in err
